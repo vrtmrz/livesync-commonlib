@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from "vitest";
+import { defaultLogger, LOG_LEVEL_VERBOSE, setGlobalLogFunction } from "octagonal-wheels/common/logger";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import { ConflictManager } from "./ConflictManager";
@@ -1022,6 +1023,9 @@ describe("ConflictManager", () => {
                     { left: sibling, right: winner }
                 );
                 const metadataReads = vi.spyOn(db, "get");
+                const log = vi.fn();
+                setGlobalLogFunction(log);
+                onTestFinished(() => setGlobalLogFunction(defaultLogger));
 
                 const result = await conflictManager.tryAutoMerge(lookup, true);
 
@@ -1033,6 +1037,11 @@ describe("ConflictManager", () => {
                 });
                 expect("rightLeaf" in result && result.rightLeaf && result.rightLeaf.path).toBe(sibling);
                 expect(metadataReads.mock.calls.length).toBeLessThanOrEqual(3);
+                expect(log).toHaveBeenCalledWith(
+                    expect.stringContaining(sibling ? "the recorded paths differ" : "a recorded path is missing"),
+                    LOG_LEVEL_VERBOSE,
+                    undefined
+                );
             }
         );
 
