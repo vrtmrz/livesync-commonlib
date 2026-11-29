@@ -338,9 +338,7 @@ export function isLoadedEntry(doc: DatabaseEntry): doc is LoadedEntry {
     return "type" in doc && (doc.type == "newnote" || doc.type == "plain") && "data" in doc;
 }
 
-export function isDeletedEntry(doc: LoadedEntry): boolean {
-    return doc._deleted || doc.deleted || false;
-}
+export { isDeletedEntry } from "./utils.doc.ts";
 export function createSavingEntryFromLoadedEntry(doc: LoadedEntry): SavingEntry {
     const data = readAsBlob(doc);
     const type = determineType(doc.path, data);

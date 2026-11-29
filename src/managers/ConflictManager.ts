@@ -71,6 +71,31 @@ function compareConflictCandidates(left: ConflictCandidate, right: ConflictCandi
     return 0;
 }
 
+type DiffResultLeafContext = {
+    rev: string;
+    recordedPath: diff_result_leaf["path"];
+};
+
+function createDiffResultLeafFromLoadedEntry(
+    doc: LoadedEntry,
+    { rev, recordedPath }: DiffResultLeafContext
+): diff_result_leaf {
+    let data = getDocData(doc.data);
+    // NO OP for 'plain'. getDocData() already returns its text.
+    if (doc.datatype === "newnote") {
+        data = readString(new Uint8Array(decodeBinary(doc.data)));
+    }
+    return {
+        deleted: doc.deleted || doc._deleted,
+        ctime: doc.ctime,
+        mtime: doc.mtime,
+        rev,
+        data,
+        datatype: doc.datatype,
+        ...(recordedPath ? { path: recordedPath } : {}),
+    };
+}
+
 export type AutoMergeResult = Promise<AutoMergeOutcomeOK | AutoMergeCanBeDoneByDeletingRev | UserActionRequired>;
 
 export interface ConflictManagerOptions {
@@ -88,9 +113,12 @@ export class ConflictManager {
         return this.options.database;
     }
 
-    private haveMatchingPaths(left: string | undefined, right: string | undefined): boolean {
+    private areRecordedRevisionPathsEqual(
+        leftRecordedPath: string | undefined,
+        rightRecordedPath: string | undefined
+    ): boolean {
         const { pathNormalizationVersion } = this.options.settingService.currentSettings();
-        return haveMatchingRevisionPaths(left, right, pathNormalizationVersion);
+        return haveMatchingRevisionPaths(leftRecordedPath, rightRecordedPath, pathNormalizationVersion);
     }
 
     async getConflictedDoc(path: FilePathWithPrefix, rev: string): Promise<false | diff_result_leaf> {
@@ -103,19 +131,7 @@ export class ConflictManager {
             if (!doc) {
                 return false;
             }
-            let data = getDocData(doc.data);
-            if (doc.datatype == "newnote") {
-                data = readString(new Uint8Array(decodeBinary(doc.data)));
-            }
-            return {
-                deleted: doc.deleted || doc._deleted,
-                ctime: doc.ctime,
-                mtime: doc.mtime,
-                rev: rev,
-                data: data,
-                datatype: doc.datatype,
-                ...(entry.path ? { path: entry.path } : {}),
-            };
+            return createDiffResultLeafFromLoadedEntry(doc, { rev, recordedPath: entry.path });
         } catch {
             return false;
         }
@@ -137,7 +153,7 @@ export class ConflictManager {
             // Either one is deleted
             return false;
         }
-        if (!this.haveMatchingPaths(leftLeaf.path, rightLeaf.path)) {
+        if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
             return false;
         }
         // diff between base and each revision
@@ -331,7 +347,7 @@ export class ConflictManager {
                 Logger(`Either is deleted`, LOG_LEVEL_VERBOSE);
                 return false;
             }
-            if (!this.haveMatchingPaths(leftLeaf.path, rightLeaf.path)) {
+            if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
                 return false;
             }
             const baseObj = { data: tryParseJSON(baseLeaf.data, {}) } as Record<string | number | symbol, unknown>;
@@ -388,7 +404,7 @@ export class ConflictManager {
                 this.database.get<EntryDoc>(documentId, { rev: conflictedRev, revs_info: true }),
             ]);
             const currentPath = tryGetFilePath(currentBranch) as FilePathWithPrefix | undefined;
-            if (!currentPath || !this.haveMatchingPaths(currentPath, tryGetFilePath(conflictedBranch))) {
+            if (!currentPath || !this.areRecordedRevisionPathsEqual(currentPath, tryGetFilePath(conflictedBranch))) {
                 return false;
             }
             mergePath = currentPath;
@@ -467,12 +483,15 @@ export class ConflictManager {
         const leftLeaf = await this.getConflictedDoc(path, test._rev!);
         const rightLeaf = conflictCandidates[0].leaf;
         const conflict = { leftRev: test._rev!, rightRev: conflicts[0], leftLeaf, rightLeaf };
-        if (
-            !leftLeaf ||
-            !rightLeaf ||
-            !this.haveMatchingPaths(leftLeaf.path, rightLeaf.path) ||
-            (leftLeaf.data === rightLeaf.data && leftLeaf.deleted === rightLeaf.deleted)
-        ) {
+        if (!leftLeaf || !rightLeaf) {
+            return conflict;
+        }
+        if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
+            return conflict;
+        }
+        const sameContentAndDeletionState =
+            leftLeaf.data === rightLeaf.data && leftLeaf.deleted === rightLeaf.deleted;
+        if (sameContentAndDeletionState) {
             return conflict;
         }
         if ((isSensibleMargeApplicable(path) || isObjectMargeApplicable(path)) && enableMarkdownAutoMerge) {

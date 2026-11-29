@@ -9,7 +9,7 @@ import {
     type FilePathWithPrefixLC,
     type ObsidianLiveSyncSettings,
 } from "@lib/common/types";
-import { compareMTime } from "@lib/common/utils";
+import { compareMTime, isDeletedEntry } from "@lib/common/utils";
 import { BASE_IS_NEW, EVEN, TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
 import { stripAllPrefixes } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
@@ -43,10 +43,6 @@ import {
     type FilePairAction,
     type FilePairProcessResult,
 } from "./types";
-
-function isDeletedEntry(entry: MetaEntry): boolean {
-    return entry.deleted || entry._deleted || false;
-}
 
 /**
  * Classify the storage and retained-Metadata observations of one pair.

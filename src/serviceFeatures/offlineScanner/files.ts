@@ -1,4 +1,5 @@
 import { isReflectionCompleted } from "@lib/interfaces/FileHandler";
+import { isDeletedEntry } from "@lib/common/utils.doc";
 import {
     LOG_LEVEL_DEBUG,
     LOG_LEVEL_INFO,
@@ -18,11 +19,29 @@ import { hasSameParentFilenameCaseConflict } from "@lib/conflicts/filenameCaseCo
 import { BASE_IS_NEW, EVEN, TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
 import { shouldBeIgnored, stripAllPrefixes } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
+import type { IServiceHub } from "@lib/services/base/IService";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { VaultScanOptions } from "@lib/services/base/VaultScanResult";
 import { inspectMetadataDocumentIdentity } from "./metadata";
 import { getPathFromEntry, convertCase } from "./paths";
 import { FilePairProcessResults, MetadataDocumentIdentityStatuses, type FilePairProcessResult } from "./types";
+
+function shouldCheckFilenameCaseBeforeFreshness(
+    filePath: UXFileInfoStub["path"],
+    documentPath: FilePathWithPrefix,
+    document: MetaEntry,
+    services: Pick<IServiceHub, "setting">
+): boolean {
+    if (filePath === documentPath || isDeletedEntry(document)) {
+        return false;
+    }
+    const settings = services.setting.currentSettings();
+    return (
+        !!settings &&
+        !settings.handleFilenameCaseSensitive &&
+        hasSameParentFilenameCaseConflict(filePath, documentPath, getPathNormalizationVersion(settings))
+    );
+}
 
 /** Finalise one selected scan reflection, including failures which reject. */
 async function reflectScannedEntry(
@@ -70,12 +89,7 @@ export async function syncFileBetweenDBandStorage(
         throw new Error(`Missing doc:${docPath}`);
     }
 
-    const filenameChanged = file.path !== docPath && !doc.deleted && !doc._deleted;
-    const settings = filenameChanged ? host.services.setting.currentSettings() : undefined;
-    const compareFilename =
-        settings &&
-        !settings.handleFilenameCaseSensitive &&
-        hasSameParentFilenameCaseConflict(file.path, docPath, getPathNormalizationVersion(settings));
+    const compareFilename = shouldCheckFilenameCaseBeforeFreshness(file.path, docPath, doc, host.services);
     // A different local spelling has to be checked before age can choose a direction.
     const compareResult = compareFilename ? TARGET_IS_NEW : host.services.path.compareFileFreshness(file, doc);
     switch (compareResult) {

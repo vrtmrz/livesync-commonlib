@@ -1,10 +1,10 @@
 import { withFileEventPaths } from "./locking";
-import { isFolderInfo } from "./storage";
+import { isFileAtExactPath, isFolderInfo } from "./storage";
 
 import { LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
 import type { FilePathWithPrefix, UXFileInfo } from "@lib/common/types";
-import { displayRev, isDocContentSame, readContent } from "@lib/common/utils";
+import { displayRev, isDeletedEntry, isDocContentSame, readContent } from "@lib/common/utils";
 
 import { computeFileContentHash } from "@lib/common/fileContentHash";
 
@@ -44,7 +44,7 @@ export async function getProvenance(
         const record = await ctx.provenance.get(getProvenancePath(ctx, path));
         if (!record) return undefined;
         const entry = await ctx.host.db().readEntryMeta(path, record.revision, true);
-        if (entry && !entry._deleted && !entry.deleted) {
+        if (entry && !isDeletedEntry(entry)) {
             return record;
         }
         if (!hasContentHash(record)) await ctx.provenance.delete(getProvenancePath(ctx, path));
@@ -383,7 +383,7 @@ export async function currentStorageSnapshotMatches(
     requireReadableProvenance = false
 ): Promise<boolean> {
     const current = await ctx.host.storage().getStub(file.path);
-    if (!current || isFolderInfo(current) || current.path !== file.path) return false;
+    if (!isFileAtExactPath(current, file.path)) return false;
     const readCurrent = await ctx.host.readFileFromStub(current);
     return (
         readCurrent.path === file.path &&
@@ -516,12 +516,12 @@ async function classifyRecordedStorageContent(
     }
     if (!base) {
         const meta = await ctx.host.db().readEntryMeta(file, recordedRevision, true);
-        if (requireReadableContent && meta && !meta.deleted && !meta._deleted) {
+        if (requireReadableContent && meta && !isDeletedEntry(meta)) {
             throw new Error(
                 `Could not read the recorded file revision ${displayRev(recordedRevision)} for ${file.path}`
             );
         }
-        if ((!meta || meta.deleted || meta._deleted) && !hasContentHash(recorded)) await deleteProvenance(ctx, path);
+        if ((!meta || isDeletedEntry(meta)) && !hasContentHash(recorded)) await deleteProvenance(ctx, path);
     }
     return undefined;
 }
@@ -542,8 +542,7 @@ async function classifyLiveStorageContent(
     const db = ctx.host.db();
     if (
         currentEntry &&
-        !currentEntry.deleted &&
-        !currentEntry._deleted &&
+        !isDeletedEntry(currentEntry) &&
         !ctx.setting.currentSettings().handleFilenameCaseSensitive &&
         db.readRevisionPath
     ) {
@@ -611,8 +610,7 @@ export async function inspectCurrentFileProvenance(
         return (
             !!current &&
             current._rev === revision &&
-            !current.deleted &&
-            !current._deleted &&
+            !isDeletedEntry(current) &&
             (await currentStorageSnapshotMatches(ctx, file, recorded, true))
         );
     });

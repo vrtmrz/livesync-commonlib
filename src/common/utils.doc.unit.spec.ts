@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { isNotFoundError } from "./utils.doc";
+import { isDeletedEntry, isNotFoundError, isTombstoneRevision } from "./utils.doc";
+
+describe("revision deletion markers", () => {
+    it.each([
+        { entry: {}, tombstone: false, deleted: false },
+        { entry: { _deleted: false, deleted: true }, tombstone: false, deleted: true },
+        { entry: { _deleted: true, deleted: false }, tombstone: true, deleted: true },
+        { entry: { _deleted: true, deleted: true }, tombstone: true, deleted: true },
+    ])("classifies the raw markers $entry", ({ entry, tombstone, deleted }) => {
+        expect(isTombstoneRevision(entry)).toBe(tombstone);
+        expect(isDeletedEntry(entry)).toBe(deleted);
+    });
+});
 
 describe("isNotFoundError", () => {
     it("returns true when status is 404", () => {

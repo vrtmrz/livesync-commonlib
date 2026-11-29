@@ -83,3 +83,11 @@ export async function infoToStub<T extends UXFileInfoStub | UXFileInfo | UXInter
 export function isFolderInfo(info: UXFileInfoStub | UXFolderInfo | null): info is UXFolderInfo {
     return info?.isFolder === true;
 }
+
+/** Check whether the observed storage item is a file with this exact path spelling. */
+export function isFileAtExactPath(
+    info: UXFileInfoStub | UXFolderInfo | null,
+    path: FilePathWithPrefix
+): info is UXFileInfoStub {
+    return !!info && !isFolderInfo(info) && info.path === path;
+}

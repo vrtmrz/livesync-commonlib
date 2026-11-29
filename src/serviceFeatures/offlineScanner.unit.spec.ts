@@ -990,7 +990,7 @@ describe("syncFileBetweenDBandStorage", () => {
         logger = createLogger("TestLogger");
     });
 
-    it("should sync from storage to database when storage is newer", async () => {
+    it("stores a newer file at the same path without reading filename settings", async () => {
         const storeFileToDBMock = vi.fn().mockResolvedValue(true);
         const getPathMock = vi.fn().mockReturnValue("test.md");
 
@@ -1004,8 +1004,8 @@ describe("syncFileBetweenDBandStorage", () => {
                     compareFileFreshness: vi.fn().mockReturnValue(BASE_IS_NEW),
                     getPath: getPathMock,
                 },
-                setting: {
-                    currentSettings: () => ({}),
+                get setting() {
+                    throw new Error("An exact path match should skip the filename settings check");
                 },
             },
             serviceModules: {

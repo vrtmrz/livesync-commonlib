@@ -8,7 +8,7 @@ import {
     type ReflectionOperationContext,
 } from "@lib/interfaces/FileHandler";
 import { withFileEventPaths, queueConflictCheckFor } from "./locking";
-import { infoToStub, isFolderInfo } from "./storage";
+import { infoToStub, isFileAtExactPath, isFolderInfo } from "./storage";
 import {
     captureRenameProvenance,
     commitRenamedProvenance,
@@ -26,7 +26,7 @@ import type { LoadedEntry, ObsidianLiveSyncSettings } from "@lib/common/types";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
 import type { FilePath, FilePathWithPrefix, MetaEntry, UXFileInfo, UXFileInfoStub } from "@lib/common/types";
-import { createBlob, isDocContentSame, readContent } from "@lib/common/utils";
+import { createBlob, isDeletedEntry, isDocContentSame, readContent } from "@lib/common/utils";
 
 import { getStoragePathFromUXFileInfo } from "@lib/common/typeUtils";
 import { EVEN } from "@lib/common/models/shared.const.symbols";
@@ -34,6 +34,7 @@ import { tryGetFilePath } from "@lib/common/utils.doc";
 import { getPathNormalizationVersion, normalisePathForIdentity } from "@lib/common/pathNormalization";
 import {
     getParentPath,
+    hasFilenameCaseConflict,
     hasSameParentFilenameCaseConflict,
     haveMatchingRevisionPaths,
 } from "@lib/conflicts/filenameCaseConflict";
@@ -209,7 +210,7 @@ export async function dbToStorageCore(
 /** Recover the exact filename when a metadata read projects the caller's lookup spelling. */
 async function withStoredFilename(ctx: FileHandlerContext, entry: MetaEntry): Promise<MetaEntry> {
     const settings = ctx.setting.currentSettings();
-    if (settings.handleFilenameCaseSensitive || !entry._rev || entry.deleted || entry._deleted) {
+    if (settings.handleFilenameCaseSensitive || !entry._rev || isDeletedEntry(entry)) {
         return entry;
     }
     const stored = await ctx.host.db().readRevisionPath?.(entry._id, entry._rev);
@@ -259,7 +260,7 @@ export async function applyDatabaseEntryToStorage(
             return FILE_REFLECTION_POLICY;
         }
     }
-    const existOnDB = !(docEntry._deleted || docEntry.deleted);
+    const existOnDB = !isDeletedEntry(docEntry);
     let existDoc = await ctx.host.storage().getStub(path);
     if (
         existOnDB &&
@@ -532,7 +533,7 @@ async function applyIncomingDeletion(
                 throw new IncompleteFileReflectionError("Reflection could not establish a safe current result");
             }
             const resolvedForRead = await ctx.host.storage().getStub(path);
-            if (!resolvedForRead || isFolderInfo(resolvedForRead) || resolvedForRead.path !== observedPath) {
+            if (!isFileAtExactPath(resolvedForRead, observedPath)) {
                 throw new IncompleteFileReflectionError("Reflection could not establish a safe current result");
             }
             const readResolved = await ctx.host.readFileFromStub(resolvedForRead);
@@ -548,9 +549,7 @@ async function applyIncomingDeletion(
         // Keep the final path/type/stat observation adjacent to the destructive boundary.
         const resolvedTarget = await ctx.host.storage().getStub(path);
         if (
-            !resolvedTarget ||
-            isFolderInfo(resolvedTarget) ||
-            resolvedTarget.path !== observedPath ||
+            !isFileAtExactPath(resolvedTarget, observedPath) ||
             (safeDeletionSnapshot &&
                 (resolvedTarget.stat.mtime !== safeDeletionSnapshot.file.stat.mtime ||
                     resolvedTarget.stat.size !== safeDeletionSnapshot.file.stat.size))
@@ -622,13 +621,14 @@ async function reconcileStoragePath(
             return false;
         }
         const oldPath = existDoc.path;
-        let recorded: FileReflectionProvenanceRecord | undefined;
-        if (
+        const shouldVerifyLocalSpellingBeforeRename =
             !force &&
             !settings.writeDocumentsIfConflicted &&
             !settings.handleFilenameCaseSensitive &&
-            hasSameParentFilenameCaseConflict(oldPath, path, pathNormalizationVersion)
-        ) {
+            hasFilenameCaseConflict(oldPath, path, pathNormalizationVersion);
+        let recorded: FileReflectionProvenanceRecord | undefined;
+        if (shouldVerifyLocalSpellingBeforeRename) {
+            // Renaming can overwrite a local spelling change even when the file bytes are identical.
             recorded = await readProvenanceSnapshot(ctx, oldPath, true);
             const recordedName = recorded && (await ctx.host.db().readRevisionPath?.(incoming._id, recorded.revision));
             if (!haveMatchingRevisionPaths(oldPath, recordedName, pathNormalizationVersion)) {
@@ -644,9 +644,7 @@ async function reconcileStoragePath(
             // The database read may have let storage or its recorded branch change.
             const current = await ctx.host.storage().getStub(oldPath);
             if (
-                !current ||
-                isFolderInfo(current) ||
-                current.path !== oldPath ||
+                !isFileAtExactPath(current, oldPath) ||
                 !sameProvenance(renameProvenance?.sourceRecord, recorded)
             ) {
                 return false;

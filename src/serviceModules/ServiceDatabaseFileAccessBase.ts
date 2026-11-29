@@ -24,7 +24,7 @@ import { EVENT_FILE_SAVED } from "@lib/events/coreEvents";
 import { getDatabasePathFromUXFileInfo, getStoragePathFromUXFileInfo, isInternalMetadata } from "@lib/common/typeUtils";
 import { createBlob, createTextBlob, determineTypeFromBlob, isDocContentSame, readContent } from "@lib/common/utils";
 import { ICHeader } from "@lib/common/models/fileaccess.const";
-import { tryGetFilePath } from "@lib/common/utils.doc";
+import { isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
 import { haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
 
@@ -522,7 +522,7 @@ export class ServiceDatabaseFileAccessBase
             });
         }
         return leaves.flatMap(({ ok }) => {
-            if (!ok?._rev || ok.deleted || ok._deleted) {
+            if (!ok?._rev || isDeletedEntry(ok)) {
                 return [];
             }
             if (
@@ -555,7 +555,7 @@ export class ServiceDatabaseFileAccessBase
                 true,
                 true
             );
-            if (entry && !entry.deleted && !entry._deleted && (await isDocContentSame(readContent(entry), content))) {
+            if (entry && !isDeletedEntry(entry) && (await isDocContentSame(readContent(entry), content))) {
                 matches.push(revision);
             }
         }
