@@ -17,6 +17,7 @@ import {
     SuffixDatabaseName,
 } from "@lib/common/types.ts";
 import { isErrorOfMissingDoc } from "./utils_couchdb.ts";
+import { isTombstoneRevision } from "@lib/common/utils.doc.ts";
 
 import { EVENT_CHUNK_FETCHED } from "@lib/managers/ChunkFetcher.ts";
 import type { LiveSyncEventHub } from "@lib/hub/hub.ts";
@@ -390,10 +391,8 @@ export class LiveSyncLocalDB {
                 // console.log(`${change.seq}: ${change.id} ${change.deleted ? "deleted" : ""}`);
                 const doc = change.doc as EntryDoc | EntryLeaf;
                 if (doc.type == "leaf") {
-                    if (doc._deleted) {
-                        if (!includeDeleted) {
-                            continue;
-                        }
+                    if (isTombstoneRevision(doc) && !includeDeleted) {
+                        continue;
                     }
                     existing.set(doc._id, doc);
                 }

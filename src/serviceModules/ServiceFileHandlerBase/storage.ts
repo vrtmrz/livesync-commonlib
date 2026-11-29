@@ -74,18 +74,6 @@ export async function infoToStub<T extends UXFileInfoStub | UXFileInfo | UXInter
 }
 
 /**
- * Extract a parent directory using storage path separators.
- *
- * @param path - The affected file or provenance path.
- * @returns The parent path, or the empty root path.
- * @remarks This helper acquires no document lock. Storage and path access retain the dynamic public host seams where the original operation used them.
- */
-export function getParentPath(path: string): string {
-    const lastSeparator = path.lastIndexOf("/");
-    return lastSeparator < 0 ? "" : path.slice(0, lastSeparator);
-}
-
-/**
  * Narrow a nullable storage observation to a folder.
  *
  * @param info - The supplied file observation or path.
@@ -94,4 +82,12 @@ export function getParentPath(path: string): string {
  */
 export function isFolderInfo(info: UXFileInfoStub | UXFolderInfo | null): info is UXFolderInfo {
     return info?.isFolder === true;
+}
+
+/** Check whether the observed storage item is a file with this exact path spelling. */
+export function isFileAtExactPath(
+    info: UXFileInfoStub | UXFolderInfo | null,
+    path: FilePathWithPrefix
+): info is UXFileInfoStub {
+    return !!info && !isFolderInfo(info) && info.path === path;
 }

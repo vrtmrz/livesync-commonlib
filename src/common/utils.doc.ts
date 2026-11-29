@@ -2,7 +2,17 @@
 // There may be a few redundant or duplicated functions during the migration,
 // but for the most part, the code in this file should be correct as things stand.
 
-import type { MetaEntry } from "./models/db.type";
+import type { DatabaseEntry, LoadedEntry, MetaEntry } from "./models/db.type";
+
+/** Check the CouchDB tombstone marker on a raw revision. */
+export function isTombstoneRevision(revision: Pick<DatabaseEntry, "_deleted">): boolean {
+    return !!revision._deleted;
+}
+
+/** Check whether CouchDB marked the revision as a tombstone or LiveSync marked the file as deleted. */
+export function isDeletedEntry(entry: Pick<LoadedEntry, "_deleted" | "deleted">): boolean {
+    return isTombstoneRevision(entry) || entry.deleted || false;
+}
 
 export function isErrorOf(ex: unknown, statusCode: number): boolean {
     if (!ex || typeof ex !== "object") {

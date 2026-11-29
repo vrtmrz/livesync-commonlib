@@ -1,4 +1,5 @@
 import { isReflectionCompleted } from "@lib/interfaces/FileHandler";
+import { isDeletedEntry } from "@lib/common/utils.doc";
 import {
     LOG_LEVEL_DEBUG,
     LOG_LEVEL_INFO,
@@ -13,20 +14,40 @@ import {
     type FilePathWithPrefixLC,
     type LOG_LEVEL,
 } from "@lib/common/types";
+import { getPathNormalizationVersion } from "@lib/common/pathNormalization";
+import { hasSameParentFilenameCaseConflict } from "@lib/conflicts/filenameCaseConflict";
 import { BASE_IS_NEW, EVEN, TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
 import { shouldBeIgnored, stripAllPrefixes } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
+import type { IServiceHub } from "@lib/services/base/IService";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { VaultScanOptions } from "@lib/services/base/VaultScanResult";
 import { inspectMetadataDocumentIdentity } from "./metadata";
 import { getPathFromEntry, convertCase } from "./paths";
 import { FilePairProcessResults, MetadataDocumentIdentityStatuses, type FilePairProcessResult } from "./types";
 
+function shouldCheckFilenameCaseBeforeFreshness(
+    filePath: UXFileInfoStub["path"],
+    documentPath: FilePathWithPrefix,
+    document: MetaEntry,
+    services: Pick<IServiceHub, "setting">
+): boolean {
+    if (filePath === documentPath || isDeletedEntry(document)) {
+        return false;
+    }
+    const settings = services.setting.currentSettings();
+    return (
+        !!settings &&
+        !settings.handleFilenameCaseSensitive &&
+        hasSameParentFilenameCaseConflict(filePath, documentPath, getPathNormalizationVersion(settings))
+    );
+}
+
 /** Finalise one selected scan reflection, including failures which reject. */
 async function reflectScannedEntry(
     host: NecessaryServices<never, "fileHandler">,
     entry: MetaEntry,
-    file: FilePath | null,
+    file: UXFileInfoStub | FilePath | null,
     force: boolean,
     options?: VaultScanOptions
 ): Promise<FilePairProcessResult> {
@@ -68,8 +89,9 @@ export async function syncFileBetweenDBandStorage(
         throw new Error(`Missing doc:${docPath}`);
     }
 
-    // const settings = host.services.setting.currentSettings();
-    const compareResult = host.services.path.compareFileFreshness(file, doc);
+    const compareFilename = shouldCheckFilenameCaseBeforeFreshness(file.path, docPath, doc, host.services);
+    // A different local spelling has to be checked before age can choose a direction.
+    const compareResult = compareFilename ? TARGET_IS_NEW : host.services.path.compareFileFreshness(file, doc);
     switch (compareResult) {
         case BASE_IS_NEW:
             if (!host.services.vault.isFileSizeTooLarge(file.stat.size)) {
@@ -85,9 +107,13 @@ export async function syncFileBetweenDBandStorage(
                 return FilePairProcessResults.SKIPPED;
             }
         case TARGET_IS_NEW:
-            if (!host.services.vault.isFileSizeTooLarge(doc.size)) {
+            if (
+                !host.services.vault.isFileSizeTooLarge(doc.size) &&
+                (!compareFilename || !host.services.vault.isFileSizeTooLarge(file.stat.size))
+            ) {
                 log("STORAGE <- DB :" + docPath);
-                const reflection = await reflectScannedEntry(host, doc, stripAllPrefixes(docPath), false, scanOptions);
+                const observed = compareFilename ? file : stripAllPrefixes(docPath);
+                const reflection = await reflectScannedEntry(host, doc, observed, false, scanOptions);
                 if (reflection === FilePairProcessResults.COMPLETED) {
                     host.services.context.events.emitEvent("event-file-changed", {
                         file: file.path,

@@ -1,6 +1,8 @@
 import { isReflectionCancelled } from "@lib/interfaces/FileHandler";
 import { ContentReadError } from "@lib/common/LSError.ts";
 import { isFolderInfo, infoToStub } from "./storage";
+import { getPathNormalizationVersion } from "@lib/common/pathNormalization";
+import { hasSameParentFilenameCaseConflict, haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict";
 import { withFileEventPaths, queueConflictCheckFor } from "./locking";
 import {
     setProvenance,
@@ -32,7 +34,7 @@ import { displayRev, getDocDataAsArray, isDocContentSame, readContent } from "@l
 import type { StoreFileOptions } from "@lib/interfaces/FileHandler";
 import { getStoragePathFromUXFileInfo } from "@lib/common/typeUtils";
 import { EVEN } from "@lib/common/models/shared.const.symbols";
-import { tryGetFilePath } from "@lib/common/utils.doc";
+import { isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
 
 import type { FileReflectionProvenanceRecord } from "@lib/interfaces/FileReflectionProvenance";
 import type { FileHandlerContext } from "./context";
@@ -153,7 +155,7 @@ async function storeFileToDBWithBaseRevisionCore(
     }
 
     const readFile = await ctx.host.readFileFromStub(file);
-    if (!baseEntry.deleted && !baseEntry._deleted) {
+    if (!isDeletedEntry(baseEntry)) {
         const loadedBase = await ctx.host.db().fetchEntry(file, baseRevision, true, true);
         if (loadedBase && (await isDocContentSame(getDocDataAsArray(loadedBase.data), readFile.body))) {
             await setProvenance(ctx, file.path, baseRevision, readFile.stat.mtime, readFile.body);
@@ -218,12 +220,12 @@ export async function storeFileToDBFromRevision(
     }
     const save = await observeStorageSave(ctx, file, preferredBasePath, retryIfStorageChanges);
     const currentEntry = save.currentEntry;
-    const currentIsLive = currentEntry && !currentEntry.deleted && !currentEntry._deleted;
+    const currentIsLive = currentEntry && !isDeletedEntry(currentEntry);
     if (!force && (currentIsLive || retryIfStorageChanges)) {
         return await saveClassifiedStorage(ctx, save, preferredBasePath, retryIfStorageChanges, snapshotRetry);
     }
     if (save.isConflicted) return await saveConflictedStorage(ctx, save, force, preferredBasePath);
-    if (!currentEntry || currentEntry.deleted || currentEntry._deleted)
+    if (!currentEntry || isDeletedEntry(currentEntry))
         return await createStorageRevision(ctx, save, preferredBasePath);
     return await saveCurrentStorage(ctx, save, currentEntry, force, onlyChunks, preferredBasePath);
 }
@@ -291,7 +293,7 @@ async function saveClassifiedStorage(
     snapshotRetry: number
 ): Promise<boolean> {
     const { entry, currentEntry } = save;
-    const currentIsLive = currentEntry && !currentEntry.deleted && !currentEntry._deleted;
+    const currentIsLive = currentEntry && !isDeletedEntry(currentEntry);
     if (retryIfStorageChanges && currentIsLive && !entry) {
         const revision = currentEntry._rev ? displayRev(currentEntry._rev) : "unknown";
         ctx.host.log(
@@ -492,12 +494,13 @@ async function observeClassifiedStorage(
     retryIfStorageChanges: boolean
 ): Promise<ClassifiedStorageEvidence> {
     const { readFile, observedProvenance, entry, currentEntry } = save;
+    const recorded = preferredBasePath ? observedProvenance : await selectProvenanceForStorageFilename(ctx, save);
     const classification = await classifyStorageContent(
         ctx,
         readFile,
         currentEntry,
         preferredBasePath,
-        observedProvenance,
+        recorded,
         entry ? { _rev: entry._rev, data: readContent(entry) } : undefined,
         retryIfStorageChanges
     );
@@ -508,6 +511,38 @@ async function observeClassifiedStorage(
             : undefined;
 
     return { classification, upgradeCurrentRecord, evidence };
+}
+
+function hasLiveRevision(
+    entry: StorageSaveObservation["currentEntry"]
+): entry is (MetaEntry | LoadedEntry) & { _rev: string } {
+    return !!entry && !!entry._rev && !isDeletedEntry(entry);
+}
+
+/** Keep the recorded revision for a case-only filename difference when it accounts for the local spelling. */
+async function selectProvenanceForStorageFilename(
+    ctx: FileHandlerContext,
+    save: StorageSaveObservation
+): Promise<FileReflectionProvenanceRecord | undefined> {
+    const { readFile, observedProvenance, currentEntry } = save;
+    const settings = ctx.setting.currentSettings();
+    const db = ctx.host.db();
+    if (!observedProvenance || !hasLiveRevision(currentEntry)) {
+        return observedProvenance;
+    }
+    if (settings.handleFilenameCaseSensitive || !db.readRevisionPath) {
+        return observedProvenance;
+    }
+    const currentName = await db.readRevisionPath(currentEntry._id, currentEntry._rev);
+    const version = getPathNormalizationVersion(settings);
+    if (!currentName || !hasSameParentFilenameCaseConflict(readFile.path, currentName, version)) {
+        return observedProvenance;
+    }
+    const recordedName =
+        observedProvenance.revision === currentEntry._rev
+            ? currentName
+            : await db.readRevisionPath(currentEntry._id, observedProvenance.revision);
+    return haveMatchingRevisionPaths(readFile.path, recordedName, version) ? observedProvenance : undefined;
 }
 
 /**
@@ -523,8 +558,7 @@ function shouldUpgradeSavedRecord(save: StorageSaveObservation, classification: 
         classification.kind === "unchanged" &&
         !isConflicted &&
         currentEntry &&
-        !currentEntry.deleted &&
-        !currentEntry._deleted &&
+        !isDeletedEntry(currentEntry) &&
         classification.revision === currentEntry._rev &&
         !hasContentHash(observedProvenance)
     );
@@ -558,7 +592,7 @@ async function finishUnchangedStorageSave(
         return await retryCurrentStorage(ctx, file.path, preferredBasePath, snapshotRetry);
     if (isConflicted) {
         await queueConflictCheckFor(ctx, file.path);
-    } else if (!currentEntry || currentEntry.deleted || currentEntry._deleted || revision !== currentEntry._rev) {
+    } else if (!currentEntry || isDeletedEntry(currentEntry) || revision !== currentEntry._rev) {
         if (!currentEntry) return false;
         return !isReflectionCancelled(await dbToStorageCore(ctx, file.path as FilePathWithPrefix, file));
     } else {

@@ -1,10 +1,10 @@
 import { withFileEventPaths } from "./locking";
-import { isFolderInfo } from "./storage";
+import { isFileAtExactPath, isFolderInfo } from "./storage";
 
 import { LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
 import type { FilePathWithPrefix, UXFileInfo } from "@lib/common/types";
-import { displayRev, isDocContentSame, readContent } from "@lib/common/utils";
+import { displayRev, isDeletedEntry, isDocContentSame, readContent } from "@lib/common/utils";
 
 import { computeFileContentHash } from "@lib/common/fileContentHash";
 
@@ -44,7 +44,7 @@ export async function getProvenance(
         const record = await ctx.provenance.get(getProvenancePath(ctx, path));
         if (!record) return undefined;
         const entry = await ctx.host.db().readEntryMeta(path, record.revision, true);
-        if (entry && !entry._deleted && !entry.deleted) {
+        if (entry && !isDeletedEntry(entry)) {
             return record;
         }
         if (!hasContentHash(record)) await ctx.provenance.delete(getProvenancePath(ctx, path));
@@ -383,9 +383,10 @@ export async function currentStorageSnapshotMatches(
     requireReadableProvenance = false
 ): Promise<boolean> {
     const current = await ctx.host.storage().getStub(file.path);
-    if (!current || isFolderInfo(current) || current.path !== file.path) return false;
+    if (!isFileAtExactPath(current, file.path)) return false;
     const readCurrent = await ctx.host.readFileFromStub(current);
     return (
+        readCurrent.path === file.path &&
         readCurrent.stat.mtime === file.stat.mtime &&
         (await isDocContentSame(readCurrent.body, file.body)) &&
         sameProvenance(await readProvenanceSnapshot(ctx, file.path, requireReadableProvenance), revision)
@@ -515,12 +516,12 @@ async function classifyRecordedStorageContent(
     }
     if (!base) {
         const meta = await ctx.host.db().readEntryMeta(file, recordedRevision, true);
-        if (requireReadableContent && meta && !meta.deleted && !meta._deleted) {
+        if (requireReadableContent && meta && !isDeletedEntry(meta)) {
             throw new Error(
                 `Could not read the recorded file revision ${displayRev(recordedRevision)} for ${file.path}`
             );
         }
-        if ((!meta || meta.deleted || meta._deleted) && !hasContentHash(recorded)) await deleteProvenance(ctx, path);
+        if ((!meta || isDeletedEntry(meta)) && !hasContentHash(recorded)) await deleteProvenance(ctx, path);
     }
     return undefined;
 }
@@ -538,8 +539,37 @@ async function classifyLiveStorageContent(
     file: UXFileInfo,
     currentEntry: { _rev?: string; deleted?: boolean; _deleted?: boolean } | false
 ): Promise<StorageContentClassification> {
-    const matches = currentEntry ? await ctx.host.db().readLiveContentRevisions(file, file.body) : [];
-    if (matches.length) {
+    const db = ctx.host.db();
+    if (
+        currentEntry &&
+        !isDeletedEntry(currentEntry) &&
+        !ctx.setting.currentSettings().handleFilenameCaseSensitive &&
+        db.readRevisionPath
+    ) {
+        return await classifyMatchingFilenameLeaf(ctx, file);
+    }
+    const matches = currentEntry ? await db.readLiveContentRevisions(file, file.body) : [];
+    return classifyMatchingLeaves(matches);
+}
+
+/** Use existing live-content matches only when the same filename is also recorded. */
+export async function classifyMatchingFilenameLeaf(
+    ctx: FileHandlerContext,
+    file: UXFileInfo
+): Promise<StorageContentClassification> {
+    const db = ctx.host.db();
+    if (!db.readRevisionPath) {
+        return { kind: "unknown" };
+    }
+    const matches = await db.readLiveContentRevisions(file, file.body, {
+        path: file.path,
+        normalizationVersion: getPathNormalizationVersion(ctx.setting.currentSettings()),
+    });
+    return classifyMatchingLeaves(matches);
+}
+
+function classifyMatchingLeaves(matches: string[]): StorageContentClassification {
+    if (matches.length > 0) {
         return { kind: "matching-leaf", revision: matches.length === 1 ? matches[0] : undefined };
     }
     return { kind: "unknown" };
@@ -580,8 +610,7 @@ export async function inspectCurrentFileProvenance(
         return (
             !!current &&
             current._rev === revision &&
-            !current.deleted &&
-            !current._deleted &&
+            !isDeletedEntry(current) &&
             (await currentStorageSnapshotMatches(ctx, file, recorded, true))
         );
     });
