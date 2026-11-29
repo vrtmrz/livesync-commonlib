@@ -59,7 +59,7 @@ remote objects remain available and readable. See the
 [Journal receive failures and recovery](docs/journal-receive-recovery.md) for
 the receive, skip, and replay boundaries.
 
-The `/replication` entry includes an unreleased host-backed result queue store.
+Commonlib 0.8.1 adds a host-backed result queue store to the `/replication` entry.
 See [saving replication results in a CLI host](docs/storage-events-and-reflection.md#saving-replication-results-in-a-cli-host)
 for SQLite integration, legacy queue migration, and reset handling.
 
