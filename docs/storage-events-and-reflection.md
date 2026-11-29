@@ -409,8 +409,8 @@ an atomic filesystem transaction.
 
 ## Saving replication results in a CLI host
 
-The unreleased `createReplicationResultQueueStore()` API in
-`@vrtmrz/livesync-commonlib/replication` stores each queued or processing item
+The `createReplicationResultQueueStore()` API, introduced in Commonlib 0.8.1, is available from
+`@vrtmrz/livesync-commonlib/replication`. It stores each queued or processing item
 under its own key. It also stores retained reflection failures and retry
 reservations as individual records. Commonlib owns the versioned row format,
 ordered reads, the legacy queue migration, and atomic delta submission. The

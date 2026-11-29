@@ -1,10 +1,20 @@
 # Updates
 
-## Unreleased
+## 0.8.1
+
+29th November, 2026
 
 ### Fixed
 
-- With case-insensitive document IDs, ordinary synchronisation preserves an untracked filename spelling and its content for manual selection. This includes files whose contents match. Automatic three-way merge requires matching revision paths under the configured Unicode normalisation policy. Merged text keeps the recorded spelling when it identifies the same document. If that spelling now identifies another document, the result uses the original lookup path.
+- With case-insensitive document IDs, synchronisation preserves both filename spellings and their contents when it cannot establish which spelling to keep. For example, `Note.md` and `note.md` remain available for manual selection even when their contents match. Automatic three-way merge requires both revisions to record matching paths under the configured Unicode normalisation policy. [Commonlib #242](https://github.com/vrtmrz/livesync-commonlib/pull/242)
+
+### Improved
+
+- Hosts can save changes to individual replication result queue entries with `createReplicationResultQueueStore()` from `@vrtmrz/livesync-commonlib/replication`. The store migrates an existing queue snapshot in one atomic batch and preserves replay order. [Commonlib #241](https://github.com/vrtmrz/livesync-commonlib/pull/241)
+
+### Compatibility
+
+- When `tryAutoMerge()` returns merged text, use the returned `path` to save it. The path keeps the recorded spelling when it still identifies the same document and falls back to the original lookup path otherwise. Custom implementations and typed test doubles that return merged text must include `path` alongside `result` and `conflictedRev`.
 
 ## 0.8.0
 
