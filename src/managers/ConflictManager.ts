@@ -71,6 +71,14 @@ function compareConflictCandidates(left: ConflictCandidate, right: ConflictCandi
     return 0;
 }
 
+function describeRevisionPathMismatch(currentPath: string | undefined, conflictedPath: string | undefined): string {
+    const reason = currentPath && conflictedPath ? "the recorded paths differ" : "a recorded path is missing";
+    return (
+        `Skipping automatic merge because ${reason} ` +
+        `(current=${JSON.stringify(currentPath)}, conflicted=${JSON.stringify(conflictedPath)}).`
+    );
+}
+
 type DiffResultLeafContext = {
     rev: string;
     recordedPath: diff_result_leaf["path"];
@@ -118,17 +126,7 @@ export class ConflictManager {
         rightRecordedPath: string | undefined
     ): boolean {
         const { pathNormalizationVersion } = this.options.settingService.currentSettings();
-        if (haveMatchingRevisionPaths(leftRecordedPath, rightRecordedPath, pathNormalizationVersion)) {
-            return true;
-        }
-        const reason =
-            leftRecordedPath && rightRecordedPath ? "the recorded paths differ" : "a recorded path is missing";
-        Logger(
-            `Skipping automatic merge because ${reason} ` +
-                `(current=${JSON.stringify(leftRecordedPath)}, conflicted=${JSON.stringify(rightRecordedPath)}).`,
-            LOG_LEVEL_VERBOSE
-        );
-        return false;
+        return haveMatchingRevisionPaths(leftRecordedPath, rightRecordedPath, pathNormalizationVersion);
     }
 
     async getConflictedDoc(path: FilePathWithPrefix, rev: string): Promise<false | diff_result_leaf> {
@@ -164,6 +162,7 @@ export class ConflictManager {
             return false;
         }
         if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
+            Logger(describeRevisionPathMismatch(leftLeaf.path, rightLeaf.path), LOG_LEVEL_VERBOSE);
             return false;
         }
         // diff between base and each revision
@@ -358,6 +357,7 @@ export class ConflictManager {
                 return false;
             }
             if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
+                Logger(describeRevisionPathMismatch(leftLeaf.path, rightLeaf.path), LOG_LEVEL_VERBOSE);
                 return false;
             }
             const baseObj = { data: tryParseJSON(baseLeaf.data, {}) } as Record<string | number | symbol, unknown>;
@@ -421,7 +421,9 @@ export class ConflictManager {
                 );
                 return false;
             }
-            if (!this.areRecordedRevisionPathsEqual(currentPath, tryGetFilePath(conflictedBranch))) {
+            const conflictedPath = tryGetFilePath(conflictedBranch);
+            if (!this.areRecordedRevisionPathsEqual(currentPath, conflictedPath)) {
+                Logger(describeRevisionPathMismatch(currentPath, conflictedPath), LOG_LEVEL_VERBOSE);
                 return false;
             }
             mergePath = currentPath;
@@ -483,10 +485,8 @@ export class ConflictManager {
             false,
             true
         );
-        // Only a successful read can establish whether the document has conflicts.
         if (test === false) return { ok: MISSING_OR_ERROR };
         if (test == null) return { ok: MISSING_OR_ERROR };
-        // PouchDB may omit the conflict list when there are no other live leaves.
         if (!test._conflicts) return { ok: NOT_CONFLICTED };
         if (test._conflicts.length == 0) return { ok: NOT_CONFLICTED };
         const conflictCandidates = await Promise.all(
@@ -503,17 +503,18 @@ export class ConflictManager {
         const rightLeaf = conflictCandidates[0].leaf;
         const conflict = { leftRev: test._rev!, rightRev: conflicts[0], leftLeaf, rightLeaf };
         if (!leftLeaf || !rightLeaf) {
-            // A merge needs both bodies. Return the revision IDs even if a body could not be read.
+            // Both bodies are needed for a merge.
             return conflict;
         }
         if (!this.areRecordedRevisionPathsEqual(leftLeaf.path, rightLeaf.path)) {
-            // The host must choose the filename even if the bodies happen to match.
+            // Let the host choose the filename.
+            Logger(describeRevisionPathMismatch(leftLeaf.path, rightLeaf.path), LOG_LEVEL_VERBOSE);
             return conflict;
         }
         const sameContentAndDeletionState =
             leftLeaf.data === rightLeaf.data && leftLeaf.deleted === rightLeaf.deleted;
         if (sameContentAndDeletionState) {
-            // The host can discard the duplicate leaf without writing merged content.
+            // Let the host collapse the duplicate.
             return conflict;
         }
         if ((isSensibleMargeApplicable(path) || isObjectMargeApplicable(path)) && enableMarkdownAutoMerge) {
@@ -522,7 +523,6 @@ export class ConflictManager {
                 return autoMergeResult;
             }
         }
-        // No enabled merge strategy produced a result. Leave both revisions available to the host.
         return conflict;
     }
 }
