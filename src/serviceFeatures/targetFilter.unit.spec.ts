@@ -1,6 +1,6 @@
-import { describe, it, expect, beforeAll } from "vitest";
+import { describe, it, expect, beforeAll, vi } from "vitest";
 
-import { isAcceptedAlwaysFactory } from "./targetFilter";
+import { isAcceptedAlwaysFactory, useTargetFilters } from "./targetFilter";
 import { type LogFunction, createInstanceLogFunction } from "@lib/services/lib/logUtils";
 import { handlers } from "@lib/services/lib/HandlerUtils";
 import type { IVaultService } from "@lib/services/base/IService";
@@ -15,6 +15,58 @@ const APIServiceMock = {
 function createLogger(name: string): LogFunction {
     return createInstanceLogFunction(name, APIServiceMock as any);
 }
+describe("useTargetFilters", () => {
+    function setup() {
+        const isTargetFile = handlers<IVaultService>().bailFirstFailure("isTargetFile");
+        const findPathIdentityCandidates = vi.fn(async () => []);
+        const isLocalDBTarget = vi.fn(() => true);
+        useTargetFilters({
+            services: {
+                API: { addLog: vi.fn() },
+                vault: {
+                    isTargetFile,
+                    isIgnoredByIgnoreFile: handlers<IVaultService>().bailFirstFailure("isIgnoredByIgnoreFile"),
+                    shouldCheckCaseInsensitively: () => false,
+                },
+                setting: {
+                    currentSettings: () => ({ ignoreFiles: "", useIgnoreFiles: false }),
+                    onSettingRealised: { addHandler: vi.fn() },
+                },
+                appLifecycle: { onLoaded: { addHandler: vi.fn() } },
+                database: { localDatabase: { isTargetFile: isLocalDBTarget } },
+                databaseEvents: {
+                    onDatabaseHasReady: { addHandler: (handler: () => Promise<boolean>) => void handler() },
+                    onUnloadDatabase: { addHandler: vi.fn() },
+                },
+            },
+            serviceModules: { storageAccess: { findPathIdentityCandidates } },
+        } as unknown as Parameters<typeof useTargetFilters>[0]);
+        return { isTargetFile, findPathIdentityCandidates, isLocalDBTarget };
+    }
+
+    it("rejects external file paths before consulting storage or the local database", async () => {
+        const { isTargetFile, findPathIdentityCandidates, isLocalDBTarget } = setup();
+        const file: UXFileInfoStub = {
+            name: "external.md",
+            path: "FiLe:/outside/vault/external.md" as FilePath,
+            stat: { size: 10, mtime: 0, ctime: 0, type: "file" },
+        };
+
+        await expect(isTargetFile("file:/outside/vault/external.md")).resolves.toBe(false);
+        await expect(isTargetFile(file)).resolves.toBe(false);
+        expect(findPathIdentityCandidates).not.toHaveBeenCalled();
+        expect(isLocalDBTarget).not.toHaveBeenCalled();
+    });
+
+    it("preserves a valid Vault path containing a colon", async () => {
+        const { isTargetFile, isLocalDBTarget } = setup();
+        const path = "meeting:notes.md";
+
+        await expect(isTargetFile(path)).resolves.toBe(true);
+        expect(isLocalDBTarget).toHaveBeenCalledWith(path, undefined);
+    });
+});
+
 describe("isAcceptedAlways", () => {
     let logger: LogFunction;
     beforeAll(() => {
