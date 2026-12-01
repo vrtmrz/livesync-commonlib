@@ -17,6 +17,7 @@ import { getConfiguredFunctionsForEncryption } from "../pouchdb/encryption.ts";
 import { path2id_base } from "../string_and_binary/path.ts";
 import { createCouchDBDiagnosticSource } from "./couchdb.ts";
 import { analyseDatabaseIntegrity } from "./integrity.ts";
+import { inspectChunkCandidates } from "./index.ts";
 
 function loadEnvironment() {
     const loadEnvFile = (path: string) => (existsSync(path) ? parseEnv(readFileSync(path, "utf-8")) : {});
@@ -61,6 +62,113 @@ async function readDatabaseInfo(): Promise<{ update_seq?: string | number }> {
 }
 
 describe("CouchDB diagnostic reader integration", () => {
+    it("inspects GC V4 candidates from the body-free changes feed and exact revision reads", async () => {
+        await expectHttpSuccess(
+            await fetch(databaseUrl, { method: "PUT", headers: jsonHeaders }),
+            "CouchDB candidate fixture database"
+        );
+        try {
+            const id = "candidate-fixture.md";
+            const revisionHashes = ["1", "2", "3", "4"].map((digit) => digit.repeat(32));
+            const refs = ["h:anchor", "h:head", "h:previous", "h:agreed", "h:orphan"];
+            const revisions = [
+                { hashes: [revisionHashes[0]], children: ["h:previous"] },
+                { hashes: [revisionHashes[1], revisionHashes[0]], children: ["h:agreed"] },
+                { hashes: [revisionHashes[2], revisionHashes[1], revisionHashes[0]], children: ["h:head"] },
+                {
+                    hashes: [revisionHashes[3], revisionHashes[1], revisionHashes[0]],
+                    children: ["h:anchor"],
+                    _deleted: true,
+                },
+            ].map(({ hashes, ...body }) => ({
+                _id: id,
+                _rev: `${hashes.length}-${hashes[0]}`,
+                _revisions: { start: hashes.length, ids: hashes },
+                type: "plain",
+                path: id,
+                ...body,
+            }));
+            const stored = await fetch(`${databaseUrl}/_bulk_docs`, {
+                method: "POST",
+                headers: jsonHeaders,
+                body: JSON.stringify({
+                    new_edits: false,
+                    docs: [
+                        ...revisions,
+                        ...refs.map((_id) => ({
+                            _id,
+                            _rev: `1-${revisionHashes[0]}`,
+                            _revisions: { start: 1, ids: [revisionHashes[0]] },
+                            type: "leaf",
+                            data: _id,
+                        })),
+                    ],
+                }),
+            });
+            await expectHttpSuccess(stored, "CouchDB candidate fixture documents");
+            expect(((await stored.json()) as { error?: unknown }[]).every((row) => !row.error)).toBe(true);
+            const sequence = (await readDatabaseInfo()).update_seq;
+            const source = createCouchDBDiagnosticSource({
+                settings: {
+                    ...DEFAULT_SETTINGS,
+                    couchDB_URI: hostname,
+                    couchDB_DBNAME: databaseName,
+                    couchDB_USER: username,
+                    couchDB_PASSWORD: password,
+                    encrypt: false,
+                },
+                async fetch(request, options) {
+                    expect(options.method).toBe("GET");
+                    const url = new URL(request);
+                    expect(decodeURIComponent(url.pathname)).not.toContain("/h:");
+                    if (url.pathname.endsWith("/_changes")) {
+                        expect(url.searchParams.get("style")).toBe("all_docs");
+                        expect(url.searchParams.has("include_docs")).toBe(false);
+                    }
+                    return await fetch(request, options);
+                },
+            });
+            try {
+                const result = await inspectChunkCandidates({
+                    source,
+                    participants: [
+                        {
+                            id: "fixture-device",
+                            evidence: {
+                                coverage: { status: "complete" },
+                                files: [
+                                    {
+                                        id,
+                                        anchor: `3-${revisionHashes[3]}`,
+                                        agreements: {
+                                            latest: `2-${revisionHashes[1]}`,
+                                            previous: `1-${revisionHashes[0]}`,
+                                        },
+                                    },
+                                ],
+                            },
+                        },
+                    ],
+                });
+                expect(result).toMatchObject({
+                    status: "complete",
+                    protected: ["h:agreed", "h:anchor", "h:head", "h:previous"],
+                    candidates: ["h:orphan"],
+                    held: [],
+                    issues: [],
+                });
+                expect((await readDatabaseInfo()).update_seq).toBe(sequence);
+            } finally {
+                await source.close();
+            }
+        } finally {
+            await expectHttpSuccess(
+                await fetch(databaseUrl, { method: "DELETE", headers: jsonHeaders }),
+                "CouchDB candidate fixture cleanup"
+            );
+        }
+    });
+
     it("reduces HTTP requests while preserving the full individual-read inspection", async () => {
         let created = false;
         try {

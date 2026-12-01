@@ -7,6 +7,14 @@ export type {
     DatabaseUsageError,
 } from "./usage.ts";
 export { analyseDatabaseIntegrity } from "./integrity.ts";
+export { inspectChunkCandidates } from "./chunkCandidates.ts";
+export type {
+    ChunkCandidateOptions,
+    ChunkCandidateResult,
+    ChunkCandidateIssue,
+    ChunkCandidateParticipant,
+    ChunkCandidateFileEvidence,
+} from "./chunkCandidates.ts";
 export { createLocalDiagnosticSource } from "./local.ts";
 export { createCouchDBDiagnosticSource } from "./couchdb.ts";
 export type { CouchDBDiagnosticSourceOptions } from "./couchdb.ts";
@@ -35,6 +43,7 @@ export type {
     DiagnosticReadOptions,
     DiagnosticDocumentReadResult,
     DiagnosticDatabaseSource,
+    DiagnosticDocumentLeaves,
     DiagnosticError,
     DiagnosticContent,
     DiagnosticCoverage,

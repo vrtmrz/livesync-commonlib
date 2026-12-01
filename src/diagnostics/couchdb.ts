@@ -6,6 +6,7 @@ import { isPathProbablyObfuscated } from "octagonal-wheels/encryption/encryption
 import { decompressDoc } from "../pouchdb/compress.ts";
 import { AuthorizationHeaderGenerator, generateCredentialObject } from "../replication/httplib.ts";
 import { base64ToArrayBuffer } from "../string_and_binary/convert.ts";
+import { DIAGNOSTIC_LEAF_PAGE_SIZE, enumerateDiagnosticLeaves } from "./documentLeaves.ts";
 import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentReadResult } from "./types.ts";
 
 const MAX_BULK_DOCUMENTS = 64;
@@ -119,9 +120,19 @@ export function createCouchDBDiagnosticSource({
     };
     const source: DiagnosticDatabaseSource & { close(): Promise<void> } = {
         async info() {
-            const info = (await readJSON("")) as { update_seq?: string | number; doc_count?: number };
-            return { update_seq: info.update_seq, doc_count: info.doc_count };
+            const { update_seq, purge_seq, doc_count } = (await readJSON("")) as Awaited<
+                ReturnType<DiagnosticDatabaseSource["info"]>
+            >;
+            return { update_seq, doc_count, ...(purge_seq === undefined ? {} : { purge_seq }) };
         },
+        enumerateLeaves: () =>
+            enumerateDiagnosticLeaves((since) =>
+                readJSON("/_changes", {
+                    since: String(since),
+                    limit: String(DIAGNOSTIC_LEAF_PAGE_SIZE),
+                    style: "all_docs",
+                })
+            ),
         async *enumerateIds() {
             let previous: string | undefined;
             while (true) {
