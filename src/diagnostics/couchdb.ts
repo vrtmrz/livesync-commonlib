@@ -38,6 +38,10 @@ function unreadableRevision({ id, rev }: DiagnosticRevisionRequest, missing = fa
     return { id, rev, error: new DiagnosticReadError("document-unreadable", missing) };
 }
 
+function isMissingRevisionError(error: unknown): boolean {
+    return isRecord(error) && error.error === "not_found" && error.reason === "missing";
+}
+
 function matchRevisionRows(
     batch: PouchDB.Core.BulkGetResponse<EntryDoc>,
     requested: ReadonlyMap<string, DiagnosticRevisionRequest>,
@@ -74,18 +78,12 @@ function matchRevisionRows(
             }
             if (matchesRevisionIdentity(document, request)) {
                 const transformError = transformOutcomes.get(document);
-                matched.set(
-                    key,
-                    transformError ? { ...request, error: transformError } : { ...request, document }
-                );
+                matched.set(key, transformError ? { ...request, error: transformError } : { ...request, document });
                 continue;
             }
             const missing =
                 !("ok" in row) &&
-                ((!("missing" in row) &&
-                    error?.id === request.id &&
-                    error.error === "not_found" &&
-                    error.reason === "missing") ||
+                ((!("missing" in row) && error?.id === request.id && isMissingRevisionError(error)) ||
                     (!("error" in row) && row.missing === request.rev));
             matched.set(key, unreadableRevision(request, missing));
         }
@@ -143,7 +141,15 @@ export function createCouchDBDiagnosticSource({
     };
     const readJSON = async (path: string, parameters: Record<string, string> = {}): Promise<unknown> => {
         const response = await fetchRead(requestURL(path, parameters), { method: "GET" });
-        if (!response.ok) throw new DiagnosticReadError("document-unreadable", response.status === 404);
+        if (!response.ok) {
+            let missing = response.status === 404;
+            if (missing && parameters.rev !== undefined) {
+                const error: unknown = await response.json().catch((): undefined => undefined);
+                checkCancelled();
+                missing = isMissingRevisionError(error);
+            }
+            throw new DiagnosticReadError("document-unreadable", missing);
+        }
         const result: unknown = await response.json();
         checkCancelled();
         return result;

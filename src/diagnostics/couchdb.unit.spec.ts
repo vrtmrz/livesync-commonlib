@@ -380,6 +380,26 @@ describe("CouchDB diagnostic reader", () => {
         }
     });
 
+    it("requires an explicit missing revision when a caller uses individual GETs", async () => {
+        for (const [reason, missing] of [
+            ["missing", true],
+            ["Database does not exist.", false],
+        ] as const) {
+            const source = createCouchDBDiagnosticSource({
+                settings,
+                fetch: async () => json({ error: "not_found", reason }, 404),
+            });
+            try {
+                await expect(source.get("file.md", { rev: "1-old" })).rejects.toMatchObject({
+                    reason: "document-unreadable",
+                    missing,
+                });
+            } finally {
+                await source.close();
+            }
+        }
+    });
+
     it("rejects encrypted Metadata left undecoded when its stored ID has lost the encryption prefix", async () => {
         const doc = { _id: "wrong-id", _rev: "1-meta", type: "plain", path: "/\\:ciphertext", children: [] };
         const source = createCouchDBDiagnosticSource({
