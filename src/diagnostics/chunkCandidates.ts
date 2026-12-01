@@ -1,7 +1,7 @@
+import { parseRevisionIdentifier } from "../pouchdb/revisionIdentity.ts";
 import {
     inspectFileChunkReferences,
     isChunkId,
-    revisionGeneration,
     type AgreementPoints,
     type FileRetentionEvidence,
     type FileRetentionIssue,
@@ -120,7 +120,7 @@ function collectParticipantEvidence(participants: ChunkCandidateOptions["partici
                 for (const chunkId of known) {
                     protectedIds.add(chunkId);
                 }
-                if (known.length !== chunkIds.length || revisionGeneration(revision) === undefined) {
+                if (known.length !== chunkIds.length || parseRevisionIdentifier(revision) === undefined) {
                     markCoverage(id);
                     continue;
                 }

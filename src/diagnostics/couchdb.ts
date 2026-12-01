@@ -1,13 +1,21 @@
 import { DOCID_SYNC_PARAMETERS, type EntryDoc, type RemoteDBSettings } from "../common/types.ts";
 import { isObfuscatedEntry, parseHeaderValues } from "../common/utils.ts";
 import { getConfiguredFunctionsForEncryption, isEncryptedMeta } from "../pouchdb/encryption.ts";
+import { PouchDB } from "../pouchdb/pouchdb-http.ts";
+import { matchesRevisionIdentity } from "../pouchdb/revisionIdentity.ts";
 import { isUnencryptedContentRejectedError } from "../replication/UnencryptedContentRejectedError.ts";
 import { isPathProbablyObfuscated } from "octagonal-wheels/encryption/encryption";
 import { decompressDoc } from "../pouchdb/compress.ts";
 import { AuthorizationHeaderGenerator, generateCredentialObject } from "../replication/httplib.ts";
 import { base64ToArrayBuffer } from "../string_and_binary/convert.ts";
 import { DIAGNOSTIC_LEAF_PAGE_SIZE, enumerateDiagnosticLeaves } from "./documentLeaves.ts";
-import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentReadResult } from "./types.ts";
+import {
+    DiagnosticReadError,
+    type DiagnosticDatabaseSource,
+    type DiagnosticDocumentReadResult,
+    type DiagnosticRevisionReadResult,
+    type DiagnosticRevisionRequest,
+} from "./types.ts";
 
 const MAX_BULK_DOCUMENTS = 64;
 const MAX_BULK_URL_LENGTH = 6000;
@@ -18,10 +26,76 @@ export interface CouchDBDiagnosticSourceOptions {
     signal?: AbortSignal;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+    return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function revisionKey({ id, rev }: DiagnosticRevisionRequest): string {
+    return JSON.stringify([id, rev]);
+}
+
+function unreadableRevision({ id, rev }: DiagnosticRevisionRequest, missing = false): DiagnosticRevisionReadResult {
+    return { id, rev, error: new DiagnosticReadError("document-unreadable", missing) };
+}
+
+function matchRevisionRows(
+    batch: PouchDB.Core.BulkGetResponse<EntryDoc>,
+    requested: ReadonlyMap<string, DiagnosticRevisionRequest>,
+    transformOutcomes: WeakMap<EntryDoc, DiagnosticRevisionReadResult["error"]>
+): Map<string, DiagnosticRevisionReadResult> {
+    const matched = new Map<string, DiagnosticRevisionReadResult>();
+    if (!isRecord(batch) || !Array.isArray(batch.results)) {
+        return matched;
+    }
+    for (const result of batch.results) {
+        if (!isRecord(result) || typeof result.id !== "string" || !Array.isArray(result.docs)) {
+            continue;
+        }
+        // CouchDB returns an error object. PouchDB's open_revs fallback can return { missing: rev }.
+        const rows: readonly { ok?: EntryDoc; error?: unknown; missing?: string }[] = result.docs;
+        for (const row of rows) {
+            if (!isRecord(row)) {
+                continue;
+            }
+            const error = isRecord(row.error) ? row.error : undefined;
+            const document = isRecord(row.ok) ? row.ok : undefined;
+            const rev = document?._rev ?? error?.rev ?? row.missing;
+            if (typeof rev !== "string") {
+                continue;
+            }
+            const key = revisionKey({ id: result.id, rev });
+            const request = requested.get(key);
+            if (!request) {
+                continue;
+            }
+            if (matched.has(key)) {
+                matched.set(key, unreadableRevision(request));
+                continue;
+            }
+            if (matchesRevisionIdentity(document, request)) {
+                const transformError = transformOutcomes.get(document);
+                matched.set(
+                    key,
+                    transformError ? { ...request, error: transformError } : { ...request, document }
+                );
+                continue;
+            }
+            const missing =
+                !("ok" in row) &&
+                ((!("missing" in row) &&
+                    error?.id === request.id &&
+                    error.error === "not_found" &&
+                    error.reason === "missing") ||
+                    (!("error" in row) && row.missing === request.rev));
+            matched.set(key, unreadableRevision(request, missing));
+        }
+    }
+    return matched;
+}
+
 /**
- * Open an operation-owned HTTP reader. All requests are GETs, including the
- * Security Seed lookup; the replication connection and its setup paths are
- * deliberately absent from this boundary.
+ * Open an operation-owned HTTP reader. Exact batches use POST /_bulk_get.
+ * Other reads, including the lookup of an existing Security Seed, use GET.
  */
 export function createCouchDBDiagnosticSource({
     settings: originalSettings,
@@ -43,7 +117,7 @@ export function createCouchDBDiagnosticSource({
     else signal?.addEventListener("abort", abort, { once: true });
     const auth = new AuthorizationHeaderGenerator();
     const credentials = generateCredentialObject(settings);
-    const headers = new Headers(parseHeaderValues(settings.couchDB_CustomHeaders));
+    const customHeaders = new Headers(parseHeaderValues(settings.couchDB_CustomHeaders));
     const checkCancelled = () => {
         if (controller.signal.aborted) throw new DOMException("Diagnostic cancelled", "AbortError");
     };
@@ -52,17 +126,23 @@ export function createCouchDBDiagnosticSource({
         for (const [key, value] of Object.entries(parameters)) requestURL.searchParams.set(key, value);
         return requestURL.toString();
     };
-    const readJSON = async (path: string, parameters: Record<string, string> = {}): Promise<unknown> => {
+    const fetchRead = async (request: string, options: RequestInit): Promise<Response> => {
         checkCancelled();
+        const headers = new Headers(options.headers);
+        customHeaders.forEach((value, key) => headers.set(key, value));
         headers.set("authorization", await auth.getAuthorizationHeader(credentials));
         checkCancelled();
-        const response = await fetch(requestURL(path, parameters), {
-            method: "GET",
+        const response = await fetch(request, {
+            ...options,
             headers,
             cache: "no-store",
             signal: controller.signal,
         });
         checkCancelled();
+        return response;
+    };
+    const readJSON = async (path: string, parameters: Record<string, string> = {}): Promise<unknown> => {
+        const response = await fetchRead(requestURL(path, parameters), { method: "GET" });
         if (!response.ok) throw new DiagnosticReadError("document-unreadable", response.status === 404);
         const result: unknown = await response.json();
         checkCancelled();
@@ -96,6 +176,17 @@ export function createCouchDBDiagnosticSource({
               settings.acceptUnencryptedContent
           ).outgoing
         : async (doc: EntryDoc) => doc;
+    const decodeDocument = async (document: EntryDoc): Promise<EntryDoc> => {
+        const decoded = await decompressDoc(await decrypt(document));
+        if (
+            ("e_" in decoded && decoded.e_ === true) ||
+            ("path" in decoded &&
+                typeof decoded.path === "string" &&
+                (isEncryptedMeta(decoded) || (isObfuscatedEntry(decoded) && isPathProbablyObfuscated(decoded.path))))
+        )
+            throw new DiagnosticReadError("document-unreadable");
+        return decoded;
+    };
     const decode = async (id: string, value: unknown): Promise<EntryDoc> => {
         if (
             !value ||
@@ -107,16 +198,65 @@ export function createCouchDBDiagnosticSource({
         ) {
             throw new DiagnosticReadError("document-unreadable");
         }
-        const decoded = await decompressDoc(await decrypt(value as EntryDoc));
-        if (
-            ("e_" in decoded && decoded.e_ === true) ||
-            ("path" in decoded &&
-                typeof decoded.path === "string" &&
-                (isEncryptedMeta(decoded) || (isObfuscatedEntry(decoded) && isPathProbablyObfuscated(decoded.path))))
-        )
-            throw new DiagnosticReadError("document-unreadable");
+        const decoded = await decodeDocument(value as EntryDoc);
         checkCancelled();
         return decoded;
+    };
+    let revisionDB: PouchDB.Database<EntryDoc> | undefined;
+    const transformOutcomes = new WeakMap<EntryDoc, DiagnosticRevisionReadResult["error"]>();
+    const openRevisionDB = () => {
+        const db = new PouchDB<EntryDoc>(root, {
+            adapter: "http",
+            skip_setup: true,
+            fetch: async (input, options) => {
+                const request = typeof input === "string" ? input : input.url;
+                const target = new URL(request);
+                const method = options?.method ?? "GET";
+                const isBulkRead = method === "POST" && target.pathname === `${url.pathname}/_bulk_get`;
+                const isRevisionRead =
+                    method === "GET" &&
+                    target.pathname.startsWith(`${url.pathname}/`) &&
+                    target.searchParams.has("open_revs");
+                if (target.origin !== url.origin || !(isBulkRead || isRevisionRead)) {
+                    throw new DiagnosticReadError("document-unreadable");
+                }
+                const response = await fetchRead(request, {
+                    method,
+                    headers: options?.headers,
+                    body: options?.body,
+                });
+                // The adapter can fall back to GET with open_revs. Its shim expects an array.
+                if (!response.ok || (method === "GET" && !Array.isArray(await response.clone().json()))) {
+                    throw new DiagnosticReadError("document-unreadable");
+                }
+                checkCancelled();
+                return response;
+            },
+        });
+        db.transform({
+            async outgoing(document: EntryDoc) {
+                // The bulkGet shim may already have transformed a document through get().
+                if (transformOutcomes.has(document)) {
+                    return document;
+                }
+                try {
+                    checkCancelled();
+                    const decoded = await decodeDocument(document);
+                    transformOutcomes.set(decoded, undefined);
+                    return decoded;
+                } catch (error) {
+                    // Keep the failed row associated with its revision without rejecting the whole batch.
+                    transformOutcomes.set(
+                        document,
+                        error instanceof DiagnosticReadError || isUnencryptedContentRejectedError(error)
+                            ? error
+                            : new DiagnosticReadError("document-unreadable")
+                    );
+                    return document;
+                }
+            },
+        });
+        return db;
     };
     const source: DiagnosticDatabaseSource & { close(): Promise<void> } = {
         async info() {
@@ -244,10 +384,32 @@ export function createCouchDBDiagnosticSource({
             checkCancelled();
             return result;
         },
-        close() {
+        async getRevisions(requests) {
+            checkCancelled();
+            const results: DiagnosticRevisionReadResult[] = [];
+            for (let offset = 0; offset < requests.length; offset += MAX_BULK_DOCUMENTS) {
+                const pending = requests.slice(offset, offset + MAX_BULK_DOCUMENTS);
+                const unique = new Map(pending.map(({ id, rev }) => [revisionKey({ id, rev }), { id, rev }]));
+                try {
+                    revisionDB ??= openRevisionDB();
+                    const batch = await revisionDB.bulkGet({ docs: [...unique.values()], revs: true });
+                    const matched = matchRevisionRows(batch, unique, transformOutcomes);
+                    results.push(
+                        ...pending.map((request) => matched.get(revisionKey(request)) ?? unreadableRevision(request))
+                    );
+                } catch {
+                    results.push(...pending.map((request) => unreadableRevision(request)));
+                }
+                checkCancelled();
+            }
+            return results;
+        },
+        async close() {
             signal?.removeEventListener("abort", abort);
             controller.abort();
-            return Promise.resolve();
+            const db = revisionDB;
+            revisionDB = undefined;
+            await db?.close();
         },
     };
     return source;

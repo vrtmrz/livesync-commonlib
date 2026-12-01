@@ -61,6 +61,16 @@ async function readDatabaseInfo(): Promise<{ update_seq?: string | number }> {
     return await getJSON<{ update_seq?: string | number }>(databaseUrl);
 }
 
+async function insertRevisions(docs: object[]): Promise<void> {
+    const response = await fetch(`${databaseUrl}/_bulk_docs`, {
+        method: "POST",
+        headers: jsonHeaders,
+        body: JSON.stringify({ new_edits: false, docs }),
+    });
+    await expectHttpSuccess(response, "CouchDB fixture revisions");
+    expect(((await response.json()) as { error?: string }[]).every((row) => !row.error)).toBe(true);
+}
+
 describe("CouchDB diagnostic reader integration", () => {
     it("inspects GC V4 candidates from the body-free changes feed and exact revision reads", async () => {
         await expectHttpSuccess(
@@ -88,26 +98,17 @@ describe("CouchDB diagnostic reader integration", () => {
                 path: id,
                 ...body,
             }));
-            const stored = await fetch(`${databaseUrl}/_bulk_docs`, {
-                method: "POST",
-                headers: jsonHeaders,
-                body: JSON.stringify({
-                    new_edits: false,
-                    docs: [
-                        ...revisions,
-                        ...refs.map((_id) => ({
-                            _id,
-                            _rev: `1-${revisionHashes[0]}`,
-                            _revisions: { start: 1, ids: [revisionHashes[0]] },
-                            type: "leaf",
-                            data: _id,
-                        })),
-                    ],
-                }),
-            });
-            await expectHttpSuccess(stored, "CouchDB candidate fixture documents");
-            expect(((await stored.json()) as { error?: unknown }[]).every((row) => !row.error)).toBe(true);
+            await insertRevisions([
+                ...revisions,
+                ...refs.map((_id) => ({
+                    _id,
+                    _rev: `1-${revisionHashes[0]}`,
+                    type: "leaf",
+                    data: _id,
+                })),
+            ]);
             const sequence = (await readDatabaseInfo()).update_seq;
+            const batches: { id: string; rev: string }[][] = [];
             const source = createCouchDBDiagnosticSource({
                 settings: {
                     ...DEFAULT_SETTINGS,
@@ -118,8 +119,16 @@ describe("CouchDB diagnostic reader integration", () => {
                     encrypt: false,
                 },
                 async fetch(request, options) {
-                    expect(options.method).toBe("GET");
                     const url = new URL(request);
+                    if (url.pathname.endsWith("/_bulk_get")) {
+                        expect(options.method).toBe("POST");
+                        expect(url.searchParams.get("revs")).toBe("true");
+                        const { docs } = JSON.parse(String(options.body)) as { docs: { id: string; rev: string }[] };
+                        batches.push(docs);
+                        expect(docs.every((doc) => doc.id === id && doc.rev)).toBe(true);
+                    } else {
+                        expect(options.method).toBe("GET");
+                    }
                     expect(decodeURIComponent(url.pathname)).not.toContain("/h:");
                     if (url.pathname.endsWith("/_changes")) {
                         expect(url.searchParams.get("style")).toBe("all_docs");
@@ -157,6 +166,7 @@ describe("CouchDB diagnostic reader integration", () => {
                     held: [],
                     issues: [],
                 });
+                expect(batches.some((docs) => new Set(docs.map((doc) => doc.rev)).size > 1)).toBe(true);
                 expect((await readDatabaseInfo()).update_seq).toBe(sequence);
             } finally {
                 await source.close();
@@ -165,6 +175,121 @@ describe("CouchDB diagnostic reader integration", () => {
             await expectHttpSuccess(
                 await fetch(databaseUrl, { method: "DELETE", headers: jsonHeaders }),
                 "CouchDB candidate fixture cleanup"
+            );
+        }
+    });
+
+    it("protects encrypted historical and deletion references when a linear body is missing and another file has a bare tombstone", async () => {
+        await expectHttpSuccess(
+            await fetch(databaseUrl, { method: "PUT", headers: jsonHeaders }),
+            "GC fixture database"
+        );
+        try {
+            const passphrase = "gc-diagnostics-fixture";
+            const salt = new Uint8Array(16).fill(23);
+            await putDocument(DOCID_SYNC_PARAMETERS, {
+                ...DEFAULT_SYNC_PARAMETERS,
+                pbkdf2salt: Buffer.from(salt).toString("base64"),
+            });
+            const { incoming } = getConfiguredFunctionsForEncryption(
+                passphrase,
+                false,
+                false,
+                async () => salt,
+                E2EEAlgorithms.V2,
+                false,
+                () => {}
+            );
+            const chunkIds = ["h:+past", "h:+head", "h:+deletion", "h:+orphan"] as DocumentID[];
+            const encryptMetadata = async (path: string, child: DocumentID) =>
+                incoming({
+                    _id: await path2id_base(path as FilePathWithPrefix, passphrase, false),
+                    path: path as FilePathWithPrefix,
+                    type: "plain",
+                    children: [child],
+                    ctime: 1,
+                    mtime: 2,
+                    size: 3,
+                    eden: {},
+                });
+            const [root, stub, head] = ["a", "b", "c"].map((digit) => digit.repeat(32));
+            const bareId = await path2id_base("bare.md" as FilePathWithPrefix, passphrase, false);
+            await insertRevisions([
+                { ...(await encryptMetadata("linear.md", chunkIds[0])), _rev: `1-${root}` },
+                {
+                    ...(await encryptMetadata("linear.md", chunkIds[1])),
+                    _rev: `3-${head}`,
+                    _revisions: { start: 3, ids: [head, stub, root] },
+                },
+                { ...(await encryptMetadata("removed.md", chunkIds[2])), _rev: `1-${root}`, _deleted: true },
+                { _id: bareId, _rev: `1-${root}`, _deleted: true },
+                ...(await Promise.all(
+                    chunkIds.map(async (_id) => ({
+                        ...(await incoming({ _id, type: "leaf", data: _id })),
+                        _rev: `1-${root}`,
+                    }))
+                )),
+            ]);
+            const sequence = (await readDatabaseInfo()).update_seq;
+            const source = createCouchDBDiagnosticSource({
+                settings: {
+                    ...DEFAULT_SETTINGS,
+                    couchDB_URI: hostname,
+                    couchDB_DBNAME: databaseName,
+                    couchDB_USER: username,
+                    couchDB_PASSWORD: password,
+                    encrypt: true,
+                    passphrase,
+                    E2EEAlgorithm: E2EEAlgorithms.V2,
+                },
+                fetch,
+            });
+            try {
+                const result = await inspectChunkCandidates({ source, participants: [] });
+                expect(result).toMatchObject({
+                    status: "complete",
+                    protected: ["h:+deletion", "h:+head", "h:+past"],
+                    candidates: ["h:+orphan"],
+                    held: [],
+                    issues: [],
+                });
+                const file = {
+                    id: await path2id_base("linear.md" as FilePathWithPrefix, passphrase, false),
+                    anchor: `2-${stub}`,
+                };
+                const coverage = { status: "complete" } as const;
+                const required = await inspectChunkCandidates({
+                    source,
+                    participants: [{ id: "observer", evidence: { coverage, files: [file] } }],
+                });
+                expect(required).toMatchObject({
+                    status: "partial",
+                    candidates: [],
+                    held: ["h:+orphan"],
+                    issues: [{ reason: "revision-unavailable", id: file.id, revision: file.anchor }],
+                });
+                const exact = { revision: file.anchor, chunkIds: [chunkIds[3]] };
+                const covered = await inspectChunkCandidates({
+                    source,
+                    participants: [
+                        { id: "observer", evidence: { coverage, files: [{ ...file, revisions: [exact] }] } },
+                    ],
+                });
+                expect(covered).toMatchObject({
+                    status: "complete",
+                    protected: [...chunkIds].sort(),
+                    candidates: [],
+                    held: [],
+                    issues: [],
+                });
+                expect((await readDatabaseInfo()).update_seq).toBe(sequence);
+            } finally {
+                await source.close();
+            }
+        } finally {
+            await expectHttpSuccess(
+                await fetch(databaseUrl, { method: "DELETE", headers: jsonHeaders }),
+                "GC fixture cleanup"
             );
         }
     });

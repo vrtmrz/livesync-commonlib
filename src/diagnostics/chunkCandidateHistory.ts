@@ -1,7 +1,9 @@
 import { EntryTypes, IDPrefixes, type EntryDoc } from "../common/types.ts";
 import type { CHeader } from "../common/models/fileaccess.const.ts";
 import { isChunk } from "../common/typeUtils.ts";
-import type { DiagnosticDatabaseSource, DiagnosticDocumentLeaves } from "./types.ts";
+import { isTombstoneRevision } from "../common/utils.doc.ts";
+import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "../pouchdb/revisionIdentity.ts";
+import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentLeaves } from "./types.ts";
 
 export interface AgreementPoints {
     latest: string;
@@ -24,7 +26,10 @@ export interface FileRetentionIssue {
     revision: string;
 }
 
-type History = { rev: string; status: "available" | "missing" | "deleted" }[];
+type HistoryStatus = "available" | "missing" | "deleted" | "unknown";
+type History = { rev: string; status: HistoryStatus }[];
+
+type ExactRevisionRead = { kind: "body"; body: EntryDoc } | { kind: "missing" } | { kind: "unavailable" };
 
 const NON_CHUNK_RECORD_TYPES = new Set<unknown>([
     EntryTypes.CHUNK,
@@ -49,29 +54,34 @@ export function isChunkId(value: unknown): value is `${typeof CHeader}${string}`
     return typeof value === "string" && value.length > IDPrefixes.Chunk.length && isChunk(value);
 }
 
-export function revisionGeneration(value: unknown): number | undefined {
-    const match = typeof value === "string" && /^([1-9][0-9]*)-.+$/.exec(value);
-    const generation = match ? Number(match[1]) : undefined;
-    return Number.isSafeInteger(generation) ? generation : undefined;
-}
-
 function readHistory(document: EntryDoc): History | undefined {
-    const history = (document as { _revs_info?: unknown })._revs_info;
-    if (!Array.isArray(history) || history[0]?.rev !== document._rev || history[0].status === "missing") {
-        return undefined;
+    const revision = parseRevisionIdentifier(document._rev);
+    if (!revision) return undefined;
+    const { _revisions, _revs_info } = document as { _revisions?: unknown; _revs_info?: unknown };
+    const hashes = readRevisionAncestry(_revisions, revision);
+    if (_revisions !== undefined && !hashes) return undefined;
+    const path = hashes?.map((hash, index) => `${revision.generation - index}-${hash}`);
+    if (path && !path.every(parseRevisionIdentifier)) return undefined;
+
+    if (_revs_info === undefined) {
+        // A CouchDB revision path identifies the ancestors without reporting which bodies remain.
+        return path?.map((rev) => ({ rev, status: "unknown" }));
     }
-    const start = revisionGeneration(document._rev);
     if (
-        start === undefined ||
-        !history.every(
+        !Array.isArray(_revs_info) ||
+        _revs_info[0]?.rev !== document._rev ||
+        _revs_info[0].status === "missing" ||
+        (path && path.length !== _revs_info.length) ||
+        !_revs_info.every(
             (node, index) =>
-                revisionGeneration(node?.rev) === start - index &&
+                parseRevisionIdentifier(node?.rev)?.generation === revision.generation - index &&
+                (!path || node.rev === path[index]) &&
                 (node.status === "available" || node.status === "missing" || node.status === "deleted")
         )
     ) {
         return undefined;
     }
-    return history as History;
+    return _revs_info as History;
 }
 
 function readReferences(document: EntryDoc): { chunkIds: string[]; complete: boolean } {
@@ -114,10 +124,10 @@ function latestCommonPoint(
     )?.rev;
 }
 
-function retainAvailableHistory(needed: Set<string>, branch: History, through?: string): void {
+function planBranchReads(revisions: Set<string>, branch: History, through?: string): void {
     for (const { rev, status } of branch) {
         if (status !== "missing") {
-            needed.add(rev);
+            revisions.add(rev);
         }
         if (rev === through) {
             break;
@@ -125,30 +135,130 @@ function retainAvailableHistory(needed: Set<string>, branch: History, through?: 
     }
 }
 
-function retainConflictHistory(needed: Set<string>, heads: History[]): void {
-    for (const [index, branch] of heads.entries()) {
-        const available = new Set(branch.filter(({ status }) => status === "available").map(({ rev }) => rev));
-        for (const other of heads.slice(index + 1)) {
-            const ancestor = other.find(({ rev, status }) => status === "available" && available.has(rev));
-            retainAvailableHistory(needed, branch, ancestor?.rev);
-            retainAvailableHistory(needed, other, ancestor?.rev);
-        }
+function classifyExactBody(document: EntryDoc, id: string, rev: string): ExactRevisionRead {
+    if (
+        matchesRevisionIdentity(document, { id, rev }) &&
+        (document._deleted === undefined || typeof document._deleted === "boolean")
+    ) {
+        return { kind: "body", body: document };
     }
+    return { kind: "unavailable" };
 }
 
-async function readExactRevision(
-    source: DiagnosticDatabaseSource,
-    id: string,
-    revision: string,
-    withHistory: boolean
-): Promise<EntryDoc | undefined> {
-    try {
-        const document = await source.get(id, { rev: revision, ...(withHistory ? { revs_info: true } : {}) });
-        if (document._id === id && document._rev === revision) {
-            return document;
+function classifyExactError(error: unknown, acceptLocalMissing = false): ExactRevisionRead {
+    if (error instanceof DiagnosticReadError) {
+        return { kind: error.missing ? "missing" : "unavailable" };
+    }
+    if (
+        acceptLocalMissing &&
+        typeof error === "object" &&
+        error !== null &&
+        "status" in error &&
+        error.status === 404 &&
+        "name" in error &&
+        error.name === "not_found" &&
+        "message" in error &&
+        error.message === "missing"
+    ) {
+        return { kind: "missing" };
+    }
+    return { kind: "unavailable" };
+}
+
+function createExactRevisionReader(source: DiagnosticDatabaseSource, id: string, signal?: AbortSignal) {
+    const reads = new Map<string, ExactRevisionRead>();
+    const read = async (revisions: Iterable<string>, withHistory = false) => {
+        const requested = [...revisions].filter((rev) => !reads.has(rev));
+        if (requested.length === 0 || signal?.aborted) return;
+        if (source.getRevisions) {
+            try {
+                const results = await source.getRevisions(requested.map((rev) => ({ id, rev })));
+                if (results.length === requested.length) {
+                    for (const [index, rev] of requested.entries()) {
+                        const result = results[index];
+                        if (result?.id !== id || result.rev !== rev) continue;
+                        const read =
+                            result.document === undefined
+                                ? classifyExactError(result.error)
+                                : classifyExactBody(result.document, id, rev);
+                        reads.set(rev, read);
+                    }
+                }
+            } catch {
+                // An unsuccessful batch gives no exact evidence about any unreturned revision.
+            }
+            for (const rev of requested) {
+                if (!reads.has(rev)) reads.set(rev, { kind: "unavailable" });
+            }
+        } else {
+            for (const rev of requested) {
+                if (signal?.aborted) break;
+                try {
+                    const document = await source.get(id, {
+                        rev,
+                        ...(withHistory ? { revs: true, revs_info: true } : {}),
+                    });
+                    reads.set(rev, classifyExactBody(document, id, rev));
+                } catch (error) {
+                    reads.set(rev, classifyExactError(error, true));
+                }
+            }
         }
-    } catch {
-        // Exact participant references may still supply this body.
+    };
+    return { reads, read };
+}
+
+async function findConflictBase(
+    commonAncestors: History,
+    required: Set<string>,
+    exactReferences: FileRetentionEvidence["exactReferences"],
+    reader: ReturnType<typeof createExactRevisionReader>,
+    signal?: AbortSignal
+): Promise<string | undefined> {
+    let nearestMissing: string | undefined;
+    let hasExactEvidence = false;
+    for (const { rev, status } of commonAncestors) {
+        if (signal?.aborted) return;
+        if (!reader.reads.has(rev) && status !== "missing") {
+            // A base can be older than the retained agreement range. Stop reading at the first usable one.
+            await reader.read([rev]);
+        }
+        const result = reader.reads.get(rev);
+        if (result?.kind === "body") {
+            if (isTombstoneRevision(result.body)) continue;
+            return rev;
+        }
+        if (result?.kind === "unavailable") {
+            required.add(rev);
+        } else {
+            nearestMissing ??= rev;
+        }
+        hasExactEvidence ||= exactReferences.has(rev);
+    }
+    if (nearestMissing && !hasExactEvidence) required.add(nearestMissing);
+}
+
+async function retainConflictHistory(
+    liveBranches: History[],
+    planned: Set<string>,
+    required: Set<string>,
+    exactReferences: FileRetentionEvidence["exactReferences"],
+    reader: ReturnType<typeof createExactRevisionReader>,
+    signal?: AbortSignal
+): Promise<void> {
+    for (const [index, branch] of liveBranches.entries()) {
+        const byRevision = new Map(branch.map((node) => [node.rev, node.status]));
+        for (const other of liveBranches.slice(index + 1)) {
+            const commonAncestors: History = [];
+            for (const { rev, status } of other) {
+                const branchStatus = byRevision.get(rev);
+                if (branchStatus === undefined || branchStatus === "deleted" || status === "deleted") continue;
+                commonAncestors.push({ rev, status: branchStatus === "missing" ? "missing" : status });
+            }
+            const base = await findConflictBase(commonAncestors, required, exactReferences, reader, signal);
+            planBranchReads(planned, branch, base);
+            planBranchReads(planned, other, base);
+        }
     }
 }
 
@@ -198,33 +308,37 @@ export async function inspectFileChunkReferences({
 
     const allBranches: History[] = [];
     const liveBranches: History[] = [];
-    const readLeaves = new Map<string, EntryDoc | undefined>();
-    const observedLiveLeaves: string[] = [];
-    for (const revision of new Set(leaves?.revisions)) {
+    const reader = createExactRevisionReader(source, id, signal);
+    const leafRevisions = new Set(leaves?.revisions);
+    await reader.read(leafRevisions, true);
+    let observedLeaves = 0;
+    let observedLiveLeaves = 0;
+    for (const revision of leafRevisions) {
         if (signal?.aborted) {
             break;
         }
-        const body = await readExactRevision(source, id, revision, true);
-        readLeaves.set(revision, body);
-        if (body && !body._deleted) {
-            observedLiveLeaves.push(revision);
+        const result = reader.reads.get(revision);
+        const body = result?.kind === "body" ? result.body : undefined;
+        if (body) {
+            observedLeaves++;
+            if (!isTombstoneRevision(body)) observedLiveLeaves++;
         }
         const history = body && readHistory(body);
         if (!history) {
             issues.push({ reason: "revision-history-unavailable", id, revision });
         } else {
             allBranches.push(history);
-            if (!body?._deleted) {
+            if (body && !isTombstoneRevision(body)) {
                 liveBranches.push(history);
             }
         }
-        if (!body || !body._deleted || leaves?.deleted || needed.has(revision)) {
+        if (!body || !isTombstoneRevision(body) || leaves?.deleted) {
             needed.add(revision);
         }
     }
 
-    if (leaves && readLeaves.size > 0 && [...readLeaves.values()].every((body) => body !== undefined)) {
-        if (leaves.deleted !== (observedLiveLeaves.length === 0)) {
+    if (leaves && observedLeaves > 0 && observedLeaves === leafRevisions.size) {
+        if (leaves.deleted !== (observedLiveLeaves === 0)) {
             issues.push({ reason: "revision-history-unavailable", id, revision: leaves.revisions[0] });
         }
     }
@@ -250,19 +364,21 @@ export async function inspectFileChunkReferences({
             ? undefined
             : latestCommonPoint(relevantBranches, evidence.agreements, participantCount);
     const retainedBranches = anchorHistoryUnknown ? allBranches : relevantBranches;
+    const planned = new Set(needed);
     for (const branch of retainedBranches) {
-        retainAvailableHistory(needed, branch, commonPoint);
+        planBranchReads(planned, branch, commonPoint);
     }
-    retainConflictHistory(needed, liveBranches);
+    if (leaves) {
+        await reader.read(planned);
+        await retainConflictHistory(liveBranches, planned, needed, evidence.exactReferences, reader, signal);
+        await reader.read(planned);
+    }
 
-    for (const revision of needed) {
-        if (signal?.aborted) {
-            break;
-        }
-        const body = readLeaves.has(revision)
-            ? readLeaves.get(revision)
-            : leaves && (await readExactRevision(source, id, revision, false));
-        protect(revision, body);
+    for (const revision of new Set([...planned, ...needed])) {
+        if (signal?.aborted) break;
+        const result = reader.reads.get(revision);
+        if (result?.kind === "missing" && !needed.has(revision)) continue;
+        protect(revision, result?.kind === "body" ? result.body : undefined);
     }
     return { chunkIds, issues, retainedAllHistory: !commonPoint && retainedBranches.length > 0 };
 }

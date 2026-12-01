@@ -2,7 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import type { DocumentID, EntryDoc } from "../common/types.ts";
-import { createLocalDiagnosticSource, inspectChunkCandidates, type ChunkCandidateFileEvidence } from "./index.ts";
+import {
+    DiagnosticReadError,
+    createLocalDiagnosticSource,
+    inspectChunkCandidates,
+    type ChunkCandidateFileEvidence,
+    type DiagnosticDatabaseSource,
+    type DiagnosticRevisionRequest,
+    type DiagnosticRevisionReadResult,
+} from "./index.ts";
 
 PouchDB.plugin(MemoryAdapter);
 
@@ -41,6 +49,147 @@ describe("GC V4 candidate inspection", () => {
         await remote.bulkDocs(revisions, { new_edits: false });
         await remote.bulkDocs(chunks.map((id) => ({ _id: id as DocumentID, type: "leaf" as const, data: id })));
     }
+
+    function sourceWithRevisionPaths(overrides: Record<string, DiagnosticReadError> = {}) {
+        async function readExact({ id, rev }: DiagnosticRevisionRequest): Promise<EntryDoc> {
+            if (overrides[rev]) throw overrides[rev];
+            try {
+                return await remote.get(id, { rev, revs: true });
+            } catch (error) {
+                if (typeof error === "object" && error !== null && "status" in error && error.status === 404) {
+                    throw new DiagnosticReadError("revision-unavailable", true);
+                }
+                throw error;
+            }
+        }
+        const getRevisions = vi.fn(
+            async (requests: readonly DiagnosticRevisionRequest[]) =>
+                await Promise.all(
+                    requests.map(async (request): Promise<DiagnosticRevisionReadResult> => {
+                        try {
+                            return { ...request, document: await readExact(request) };
+                        } catch (error) {
+                            return { ...request, error };
+                        }
+                    })
+                )
+        );
+        return {
+            ...createLocalDiagnosticSource(remote),
+            getRevisions,
+            get: vi.fn<DiagnosticDatabaseSource["get"]>((id, options) => readExact({ id, rev: options?.rev ?? "" })),
+        };
+    }
+
+    it("reads CouchDB revision paths in batches and skips only confirmed missing intermediates", async () => {
+        const id = "couchdb.md";
+        const hashes = ["discarded", "previous", "agreed", "compacted", "intermediate", "head"];
+        const chunkIds = hashes.map((hash) => `h:${hash}`);
+        await store(
+            hashes.flatMap((hash, index) =>
+                hash === "compacted" ? [] : [revision(id, hashes.slice(0, index + 1), [chunkIds[index]])]
+            ),
+            [...chunkIds, "h:orphan"]
+        );
+        const agreements = { latest: "3-agreed", previous: "2-previous" };
+        const participants = [participant("A", [{ id, agreements }])];
+        const source = sourceWithRevisionPaths();
+
+        expect(await inspectChunkCandidates({ source, participants })).toMatchObject({
+            status: "complete",
+            protected: ["h:agreed", "h:head", "h:intermediate", "h:previous"],
+            candidates: ["h:compacted", "h:discarded", "h:orphan"],
+            held: [],
+        });
+        expect(source.get).not.toHaveBeenCalled();
+        const batches = source.getRevisions.mock.calls.map(([batch]) => batch.map(({ rev }) => rev).sort());
+        expect(batches).toEqual([["6-head"], ["2-previous", "3-agreed", "4-compacted", "5-intermediate"]]);
+        expect(source.getRevisions.mock.calls.every(([batch]) => batch.every((request) => request.id === id))).toBe(
+            true
+        );
+
+        const denied = sourceWithRevisionPaths({ "5-intermediate": new DiagnosticReadError("document-unreadable") });
+        expect(await inspectChunkCandidates({ source: denied, participants })).toMatchObject({
+            status: "partial",
+            candidates: [],
+            held: ["h:compacted", "h:discarded", "h:intermediate", "h:orphan"],
+            issues: [{ reason: "revision-unavailable", id, revision: "5-intermediate" }],
+        });
+    });
+
+    it("protects the nearest readable shared revision below a compacted common point", async () => {
+        const id = "compacted-conflict.md";
+        const path = ["discarded", "previous", "olderBase", "compactedBase"];
+        await store(
+            [
+                revision(id, path.slice(0, 1), ["h:discarded"]),
+                revision(id, path.slice(0, 2), ["h:previous"]),
+                revision(id, path.slice(0, 3), ["h:older-base"]),
+                revision(id, [...path, "left"], ["h:left"]),
+                revision(id, [...path, "right"], ["h:right"]),
+            ],
+            ["h:discarded", "h:previous", "h:older-base", "h:compacted-base", "h:left", "h:right", "h:orphan"]
+        );
+        const source = sourceWithRevisionPaths();
+        expect(
+            await inspectChunkCandidates({
+                source,
+                participants: [
+                    participant("A", [
+                        {
+                            id,
+                            agreements: { latest: "4-compactedBase", previous: "2-previous" },
+                            revisions: [{ revision: "4-compactedBase", chunkIds: ["h:compacted-base"] }],
+                        },
+                    ]),
+                ],
+            })
+        ).toMatchObject({
+            status: "complete",
+            protected: ["h:compacted-base", "h:left", "h:older-base", "h:previous", "h:right"],
+            candidates: ["h:discarded", "h:orphan"],
+        });
+        const batches = source.getRevisions.mock.calls.map(([batch]) => batch.map(({ rev }) => rev).sort());
+        expect(batches).toEqual([["5-left", "5-right"], ["2-previous", "4-compactedBase"], ["3-olderBase"]]);
+    });
+
+    it("holds when the known shared ancestry has no readable body or exact participant references", async () => {
+        const id = "unavailable-base.md";
+        await store(
+            [revision(id, ["root", "base", "left"], ["h:left"]), revision(id, ["root", "base", "right"], ["h:right"])],
+            ["h:base", "h:left", "h:right", "h:orphan"]
+        );
+        const source = sourceWithRevisionPaths();
+        expect(await inspectChunkCandidates({ source, participants: [participant("A")] })).toMatchObject({
+            status: "partial",
+            protected: ["h:left", "h:right"],
+            candidates: [],
+            held: ["h:base", "h:orphan"],
+            issues: [{ reason: "revision-unavailable", id, revision: "2-base" }],
+        });
+        expect(
+            await inspectChunkCandidates({
+                source,
+                participants: [participant("A", [{ id, revisions: [{ revision: "2-base", chunkIds: ["h:base"] }] }])],
+            })
+        ).toMatchObject({ status: "complete", protected: ["h:base", "h:left", "h:right"], candidates: ["h:orphan"] });
+    });
+
+    it("holds alternatives when an exact head has a malformed revision path", async () => {
+        const id = "malformed-ancestry.md";
+        const head = revision(id, ["root", "head"], ["h:head"]);
+        await store([head], ["h:head", "h:orphan"]);
+        const source = sourceWithRevisionPaths();
+        const malformed = { ...head, _revisions: { start: 2, ids: ["wrong", "root"] } };
+        source.getRevisions.mockResolvedValueOnce([{ id, rev: "2-head", document: malformed }]);
+        expect(await inspectChunkCandidates({ source, participants: [] })).toMatchObject({
+            status: "partial",
+            protected: ["h:head"],
+            candidates: [],
+            held: ["h:orphan"],
+            issues: [{ reason: "revision-history-unavailable", id, revision: "2-head" }],
+        });
+    });
 
     it("uses the observers' distinct agreements and reads references outside the output range", async () => {
         const id = "a.md";

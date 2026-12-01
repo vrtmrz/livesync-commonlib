@@ -42,6 +42,8 @@ export type {
     DiagnosticReason,
     DiagnosticReadOptions,
     DiagnosticDocumentReadResult,
+    DiagnosticRevisionRequest,
+    DiagnosticRevisionReadResult,
     DiagnosticDatabaseSource,
     DiagnosticDocumentLeaves,
     DiagnosticError,
