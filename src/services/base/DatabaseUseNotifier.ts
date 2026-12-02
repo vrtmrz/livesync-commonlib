@@ -1,5 +1,5 @@
 import { promiseWithResolvers, type PromiseWithResolvers } from "octagonal-wheels/promises";
-import type { DatabaseUse, DatabaseUseControl, DatabaseUseResult } from "./IService";
+import type { DatabaseUse, DatabaseReadinessGate, DatabaseUseResult } from "./IService";
 
 type ReadinessWait = PromiseWithResolvers<boolean>;
 type ReadinessHold = {
@@ -20,7 +20,12 @@ type DatabaseUseNotifierOptions = {
 
 const unavailable = Promise.resolve(false);
 
-export class DatabaseUseNotifier implements DatabaseUseControl {
+/**
+ * Own the promises and reference identity for consumer admission to one database service.
+ * @remarks The database service supplies readiness and selection checks. This notifier owns no physical database,
+ * and settling a waiter never joins or cancels the physical database operation.
+ */
+export class DatabaseUseNotifier implements DatabaseReadinessGate {
     private use = this.createUse();
     private hidden = false;
     private stopped = false;
@@ -54,6 +59,11 @@ export class DatabaseUseNotifier implements DatabaseUseControl {
         return use;
     }
 
+    /**
+     * Recheck admission after every wait before invoking the operation.
+     * @remarks A second hold can begin after an earlier wait resolves. Run the callback in the same turn as
+     * the final check so a new hold cannot interleave between checking readiness and starting work.
+     */
     private async runWhenReady<T>(use: DatabaseUse, operation: () => T | Promise<T>): Promise<DatabaseUseResult<T>> {
         while (use.isCurrent() && this.canUse()) {
             const waiting = this.readinessHold?.waiting ?? this.transition?.waiting;
@@ -104,6 +114,11 @@ export class DatabaseUseNotifier implements DatabaseUseControl {
         return attempt.promise;
     }
 
+    /**
+     * Resolve the waiting consumers only if the check still owns its hold.
+     * @remarks An explicit open or reset provides its result in place of a separate foreground probe.
+     * Recovery within a foreground check can itself start a physical transition.
+     */
     private async checkReadiness(
         check: (isCurrent: () => boolean) => Promise<boolean>,
         isCurrent: () => boolean
@@ -128,6 +143,9 @@ export class DatabaseUseNotifier implements DatabaseUseControl {
         this.invalidate();
     }
 
+    /**
+     * Retire the current selection reference and resolve its pending checks and waits as unavailable.
+     */
     invalidate(): void {
         this.use = this.createUse();
         this.finishHold(false);
@@ -135,6 +153,11 @@ export class DatabaseUseNotifier implements DatabaseUseControl {
         this.transition = undefined;
     }
 
+    /**
+     * Release the consumers waiting when a manual reset is requested.
+     * @remarks The operation holding the lifecycle lock retains its result and selection reference.
+     * A hidden host holds subsequent consumers again while the reset waits for the lock.
+     */
     cancelPendingUse(): void {
         this.finishHold(false);
         this.transition?.waiting.resolve(false);
@@ -150,6 +173,13 @@ export class DatabaseUseNotifier implements DatabaseUseControl {
         hold?.waiting.resolve(ready);
     }
 
+    /**
+     * Expose the result of a physical open, reset, or reopen to waiting consumers.
+     * @param kind - Explicit changes can satisfy a foreground check. Recovery leaves any foreground hold in charge.
+     * @param operation - The lifecycle operation, with locking supplied by the database service.
+     * @returns The physical operation's result even if consumer waits were settled separately.
+     * @throws Errors from the lifecycle operation.
+     */
     async trackTransition(kind: ReadinessTransition["kind"], operation: () => Promise<boolean>): Promise<boolean> {
         const transition = { kind, waiting: promiseWithResolvers<boolean>() };
         this.transition = transition;

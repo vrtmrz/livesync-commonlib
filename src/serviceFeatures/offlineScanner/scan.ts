@@ -142,8 +142,17 @@ export async function processFilePair(
     return await processFilePairWithContext(host, log, pair, { options });
 }
 
+/**
+ * Settings and optional database admission for file-pair processing.
+ * @remarks Standalone callers supply settings. A full scan also supplies operations from its current attempt.
+ */
 type FilePairContext = { options: FullScanOptions; scan?: ScanFileOperations };
 
+/**
+ * Reconcile an admitted pair and record the completed observations for its backing store.
+ * @returns Whether the pair completed, was skipped, or failed.
+ * @throws Scan interruptions propagate to scoped iteration so it can stop admitting work.
+ */
 async function processFilePairWithContext(
     host: NecessaryServices<"setting" | "vault" | "path" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
@@ -272,14 +281,14 @@ async function processFilePairWithContext(
  * Run one scan at a time for each backing-store owner.
  * @param host - Borrowed scan services and file-operation capabilities.
  * @param log - Operation-local diagnostics and progress reporting.
- * @param errorManager - Existing scan error-reporting boundary.
+ * @param _errorManager - Retained for compatibility with existing callers. File failures are reported through the scan result and log.
  * @param options - Freshness, explicit-policy, suspension, and failure handling options.
  * @returns The aggregate result after required bookkeeping has been attempted.
  * @remarks File processing retains ten scanner slots; deletion recovery shares
- * its separate three-file admission limit. The scan reuses one collection.
+ * its separate three-file admission limit. Each attempt reuses one collection.
  * Enabled recovery awaits the final map write; other policies retain their
  * existing scheduled-save contract.
- * @throws If preparation or collection fails before a per-file result can be reported.
+ * @throws If preparation or collection fails on the current connection before a per-file result can be reported.
  */
 export async function synchroniseAllFilesBetweenDBandStorage(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -298,6 +307,7 @@ export async function synchroniseAllFilesBetweenDBandStorage(
 
 /**
  * Join one storage listing and one Metadata collection by comparison identity.
+ * @param run - Recheck the database connection after the asynchronous storage listing.
  * @returns Selected pairs with unresolved identities quarantined.
  * @remarks A quarantined path must not become a storage-only database write.
  */
@@ -395,6 +405,10 @@ type ScanProgress = {
     failed: number;
 };
 
+/**
+ * Count a settled file outcome and emit the corresponding scan diagnostics.
+ * @remarks An interruption is handled before this function and contributes no file outcome.
+ */
 function recordFilePairResult(
     progress: ScanProgress,
     result: FilePairProcessResult,
@@ -426,6 +440,9 @@ function recordFilePairResult(
     }
 }
 
+/**
+ * Decide completeness from file and bookkeeping failures under the caller's partial-failure policy.
+ */
 function getScanResult(
     failedCount: number,
     maintenanceFailures: number,
@@ -442,9 +459,12 @@ function getScanResult(
 
 /**
  * Finish interrupted cleanup before reconciling the remaining collected pairs.
- * @returns The existing aggregate scan result, including bookkeeping failures.
- * @remarks Observed absence and provenance completion are separate effects.
- * Recovery changes are coalesced into the final ordered last-seen write.
+ * @param options - File reconciliation policy and handling of partial failures.
+ * @returns The aggregate result and a deferred report, which the caller emits after confirming readiness.
+ * @remarks On interruption, file iteration stops admitting work and drains admitted files before it
+ * unwinds. Observed absence and provenance completion are separate effects. Recovery changes are
+ * coalesced into the final ordered last-seen write.
+ * @throws A scan interruption if the selection or physical connection can no longer admit work.
  */
 export async function synchroniseFilePairs(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,

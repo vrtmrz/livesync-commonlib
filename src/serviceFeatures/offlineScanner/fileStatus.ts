@@ -44,6 +44,10 @@ export async function loadFileStatus(host: NecessaryServices<"keyValueDB", never
         state.loaded = true;
     });
 }
+/**
+ * Write captured observations under the persistence lock if their original store is still selected.
+ * @throws Write errors from the current store. A closed or replaced store skips the write.
+ */
 async function _saveFileStatus(
     host: NecessaryServices<"keyValueDB", never>,
     state: FileStatusState,
@@ -65,7 +69,7 @@ async function _saveFileStatus(
 /**
  * Cancel the scheduled callback and await an ordered last-seen write.
  * @param host - Owner of the map and backing store.
- * @returns After the store write settles successfully.
+ * @returns After writing to the current store, or after skipping a captured store which has since retired.
  * @throws If persistence fails; physical file effects are not rolled back.
  */
 export async function flushFileStatus(host: NecessaryServices<"keyValueDB", never>) {
@@ -109,7 +113,8 @@ export async function clearOfflineScannerLastSeen(
  * @param host - Owner of the observations to save.
  * @param immediate - Replace pending work with a zero-delay callback when true.
  * @remarks Ordinary updates keep the first pending deadline; this is not a
- * debounce. Use flushFileStatus when completion depends on the ordered write.
+ * debounce. The callback writes only to the store captured when scheduled and logs write failures at
+ * verbose level. Use flushFileStatus when completion depends on the ordered write.
  */
 export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, immediate = false) {
     const state = fileStatus(host);

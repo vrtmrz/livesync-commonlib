@@ -162,31 +162,67 @@ export interface openDatabaseParameters {
     replicator: ReplicatorService;
     databaseEvents: DatabaseEventService;
 }
+/**
+ * Control what happens to waiting consumers during an explicit reset.
+ */
 export interface DatabaseResetOptions {
     /** Release consumers of the current selection even if the reset must wait for another open or reset. */
     cancelPendingUse?: boolean;
 }
+/**
+ * Configure reopening the same database after a connection failure.
+ */
 export interface DatabaseRecoveryOptions {
     /** During startup, physical recovery can run without pausing application-level replication work. */
     prepareForRecovery?: boolean;
-    /** Permission from the host's current foreground check. */
+    /** Recheck this foreground attempt after waiting for the lifecycle lock or host preparation. */
     isCurrent?: () => boolean;
 }
 
+/**
+ * Report whether a readiness check admitted and ran an operation.
+ * @typeParam T - The return value of the admitted operation.
+ * @remarks A ready result records admission. Check the captured selection again before publishing results after a wait.
+ */
 export type DatabaseUseResult<T> = { ready: true; value: T } | { ready: false };
 
+/**
+ * Reference to one logical database selection.
+ * @remarks Recovery can replace its physical connection while this reference remains current. A consumer
+ * holding connection-specific data also checks the physical owner before reusing that data.
+ */
 export interface DatabaseUse {
-    /** Whether this handle still represents the logical database selection. */
+    /** Check whether this reference still represents the logical selection. This check performs no I/O. */
     isCurrent(): boolean;
-    /** Start an operation when ready. An unavailable or retired selection prevents admission. */
+    /**
+     * Wait for readiness and start the callback as part of the final readiness check.
+     * @typeParam T - The value produced by the operation.
+     * @param operation - Work to start on the captured selection.
+     * @returns The callback's value if admitted, or an unavailable result if the callback was skipped.
+     * @throws The callback's error if admitted work rejects.
+     * @remarks Close, replacement, or shutdown can retire the selection while work is already running.
+     * The callback remains responsible for completing or cleaning up its admitted work.
+     */
     runWhenReady<T>(operation: () => T | Promise<T>): Promise<DatabaseUseResult<T>>;
 }
 
-export interface DatabaseUseControl {
-    /** Capture a stable handle for the current logical selection. */
+/**
+ * Gate admission of consumer work on the selected database's readiness.
+ * @remarks The database service retains ownership of the physical connection and its lifecycle lock.
+ */
+export interface DatabaseReadinessGate {
+    /** Return the same reference while this logical selection remains current. */
     capture(): DatabaseUse;
+    /**
+     * Suspend admission and invalidate the in-flight foreground check.
+     * @remarks Consumers already waiting continue to wait for a later check.
+     */
     hold(): void;
-    /** Check readiness for the current foreground attempt. A new hold invalidates the attempt. */
+    /**
+     * Share the current foreground check or join an explicit lifecycle transition.
+     * @param check - Inspect the connection. Call the supplied predicate after a wait to verify the check is current.
+     * @returns Whether this attempt confirmed readiness. Another hold, invalidation, or failure resolves it to false.
+     */
     resume(check: (isCurrent: () => boolean) => Promise<boolean>): Promise<boolean>;
     /** End consumer waits while leaving the physical database available for flushing. */
     stop(): void;
@@ -196,7 +232,10 @@ export interface IDatabaseService {
     localDatabase: LiveSyncLocalDB;
     /** Current physical owner, without constructing a database or throwing before open. */
     readonly localDatabaseDirect: LiveSyncLocalDB | null;
-    readonly databaseUse: DatabaseUseControl;
+    /**
+     * Control consumer admission independently of physical database readiness.
+     */
+    readonly databaseUse: DatabaseReadinessGate;
     createPouchDBInstance<T extends object>(
         name?: string,
         options?: PouchDB.Configuration.DatabaseConfiguration
@@ -204,6 +243,13 @@ export interface IDatabaseService {
 
     openDatabase(params: openDatabaseParameters): Promise<boolean>;
 
+    /**
+     * Reopen the failed physical connection for the same logical selection.
+     * @param database - The failed physical owner expected to remain current.
+     * @param params - Services needed to initialise the reopened database.
+     * @param options - Host preparation and currency checks for this recovery.
+     * @returns Whether recovery opened and initialised the replacement. An outdated request returns false.
+     */
     reopenDatabase(
         database: LiveSyncLocalDB,
         params: openDatabaseParameters,
@@ -213,6 +259,11 @@ export interface IDatabaseService {
     closeDatabase(): Promise<void>;
     onLocalDatabaseError?(database: LiveSyncLocalDB, error: unknown): Promise<boolean>;
 
+    /**
+     * Reset the selected physical database under the lifecycle lock.
+     * @param options - Whether to release current waiters even while the lock is held by another transition.
+     * @returns Whether reset succeeded or no database was selected. A request whose owner was replaced returns false.
+     */
     resetDatabase(options?: DatabaseResetOptions): Promise<boolean>;
 
     resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean>;

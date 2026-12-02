@@ -430,10 +430,11 @@ export async function repairMetadataDocumentIdentity(
 }
 
 /**
- * Collect deleted files that have expired according to retention policy.
- * @param host Services container
- * @param log Logging function
- * @returns Array of expired deletion history
+ * Expire deletion history older than the configured retention period.
+ * @param host - Owner of the selected database and its retention settings.
+ * @param log - Receive retention diagnostics.
+ * @returns After eligible deleted Metadata has been marked for removal.
+ * @throws Database read or write errors.
  */
 export async function collectDeletedFiles(
     host: NecessaryServices<"setting" | "database" | "path", never>,
@@ -442,6 +443,14 @@ export async function collectDeletedFiles(
     return await collectDeletedFilesWithRunner(host, log);
 }
 
+/**
+ * Expire deletion history using the connection on which it was collected.
+ * @param host - Owner of the database and retention settings.
+ * @param log - Receive retention diagnostics.
+ * @param runOnDatabase - When scanning, check readiness and owner identity before each write.
+ * @remarks Unresolved Metadata identities remain eligible for manual inspection. A new connection must
+ * collect the deletion candidates again.
+ */
 export async function collectDeletedFilesWithRunner(
     host: NecessaryServices<"setting" | "database" | "path", never>,
     log: LogFunction,

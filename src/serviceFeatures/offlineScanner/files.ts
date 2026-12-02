@@ -44,12 +44,19 @@ function shouldCheckFilenameCaseBeforeFreshness(
     );
 }
 
+/**
+ * Reconciliation policy and the operations supplied for an admitted scan file.
+ */
 type FileReconciliationContext = {
     options: VaultScanOptions | undefined;
     scan?: Omit<ScanFileOperations, "isOwnerCurrent">;
 };
 
-/** Finalise one selected scan reflection, including failures which reject. */
+/**
+ * Run one reflection and route any rejection to the applicable failure handlers.
+ * @remarks Offer the read failure to the database owner before awaiting the caller's reflection-failure hook.
+ * @throws A rejection from the caller's reflection-failure hook propagates as a separate failure.
+ */
 async function reflectScannedEntry(
     host: NecessaryServices<never, "fileHandler">,
     log: LogFunction,
@@ -99,6 +106,10 @@ export async function syncFileBetweenDBandStorage(
     return await syncFileWithContext(host, log, file, doc, { options: scanOptions });
 }
 
+/**
+ * Choose the reconciliation direction for an admitted file using freshness and filename spelling.
+ * @remarks Equal-time files can require multiple document operations. Their follow-up operations recheck readiness.
+ */
 async function syncFileWithContext(
     host: NecessaryServices<"setting" | "vault" | "path", "storageAccess" | "fileHandler">,
     log: LogFunction,
@@ -179,6 +190,12 @@ async function syncFileWithContext(
     }
 }
 
+/**
+ * Check unchanged Metadata, then try recording provenance or comparing and saving content.
+ * @remarks Each document operation releases its own lock. During a scan, verify readiness before the next operation.
+ * A verified Metadata read can also qualify the scanner to report another local read failure.
+ * @throws A scan interruption or a local database read failure from the earlier inspection steps.
+ */
 async function reconcileEqualTimeFiles(
     host: NecessaryServices<never, "fileHandler">,
     log: LogFunction,
@@ -373,6 +390,10 @@ export async function updateToStorage(
     return await updateToStorageWithContext(host, log, logLevel, w, { options: scanOptions });
 }
 
+/**
+ * Reflect an admitted database-only entry into storage using the scan's failure handling.
+ * @returns The reflection outcome. A failed reflection leaves the path eligible for a later scan.
+ */
 export async function updateToStorageWithContext(
     host: NecessaryServices<"vault" | "path", "fileHandler">,
     log: LogFunction,
@@ -426,6 +447,10 @@ export async function syncStorageAndDatabase(
     return await syncStorageAndDatabaseWithContext(host, log, file, logLevel, doc, { options: scanOptions });
 }
 
+/**
+ * Check eligibility and reconcile an admitted storage file and its database entry.
+ * @remarks The context supplies the scan's readiness and per-file failure handling when called from a full scan.
+ */
 export async function syncStorageAndDatabaseWithContext(
     host: NecessaryServices<"setting" | "vault" | "path", "storageAccess" | "fileHandler">,
     log: LogFunction,

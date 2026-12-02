@@ -29,7 +29,8 @@ import type { FileHandlerContext } from "./context";
  * @param expected - The database metadata expected by this scan.
  * @param propagateLocalReadError - Let the scan distinguish local database read failures from an unproven hint.
  * @returns Whether the scan may skip this unchanged metadata observation.
- * @remarks The scan acquires the document lock before certifying evidence. Ordinary inspection failures return false. No document revision or storage content is written.
+ * @remarks Acquires the document lock for the inspection. Leaves document revisions, storage content, and provenance intact.
+ * @throws A local database read failure when the caller opts in. Other inspection failures return false.
  */
 export async function canSkipUnchangedFile(
     ctx: FileHandlerContext,
@@ -79,7 +80,9 @@ export async function canSkipUnchangedFile(
  * @param expectedRevision - The exact revision the scan expects to remain current.
  * @param propagateLocalReadError - Let the scan distinguish local database read failures from an unproven revision.
  * @returns Whether the exact still-current revision was recorded without writing file content.
- * @remarks The scan acquires the document lock before certifying evidence and may retrieve missing Chunks through the settings-controlled path. It writes no Metadata revision or storage content; inspection failures return false.
+ * @remarks Acquires the document lock. Missing Chunks follow the configured retrieval policy.
+ * Records only provenance, after verifying that the local observation and live revision remain current.
+ * @throws A local database read failure when the caller opts in. Other inspection or store failures return false.
  */
 export async function tryRecordUntrackedFileRevision(
     ctx: FileHandlerContext,

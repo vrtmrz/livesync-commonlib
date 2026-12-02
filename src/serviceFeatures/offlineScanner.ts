@@ -132,9 +132,10 @@ export function normaliseFullScanOptions(
  * @param host Services container
  * @param log Logging function
  * @param errorManager Error manager
- * @param showingNoticeOrOptions Full-scan options, or the legacy notice flag
- * @param ignoreSuspending Legacy suspension flag used with the notice flag
- * @returns The scan outcome, including accepted individual file failures
+ * @param options - Scan policy, including suspension, freshness, and partial failure handling.
+ * @returns The aggregate scan outcome, including accepted individual file failures.
+ * @remarks Policy blockers remain visible through the unresolved error manager. After admission, the scan
+ * waits for database readiness and can repeat collection once after recovery of the same selection.
  */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -142,6 +143,7 @@ export async function performFullScan(
     errorManager: UnresolvedErrorManager,
     options?: Partial<FullScanOptions>
 ): Promise<VaultScanResult>;
+/** Run the same full scan using the legacy notice and suspension flags. */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
@@ -166,6 +168,11 @@ export async function performFullScan(
     return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, options, attempt));
 }
 
+/**
+ * Restore persisted events, expire old deletion history, and reconcile one attempt's files.
+ * @remarks The caller holds the scan lock. Recheck readiness before each database stage and before writing
+ * the initialisation marker or reporting completion. An interrupted attempt never reaches later stages.
+ */
 async function scanFullVault(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,

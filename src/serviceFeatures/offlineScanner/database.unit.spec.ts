@@ -8,6 +8,8 @@ import {
     reportScanReadFailure,
     runScannedFile,
     runWhenScanOwnerReady,
+    ScanDatabaseConnectionReplacedError,
+    ScanDatabaseUnavailableError,
     ScanInterruptedError,
     type RunOnScanDatabase,
     type ScanReadFailureState,
@@ -42,7 +44,9 @@ describe("offline scan connection admission", () => {
                 expect(operation).toHaveBeenCalledOnce();
             } else {
                 await expect(result).rejects.toBeInstanceOf(ScanInterruptedError);
-                await expect(result).rejects.toMatchObject({ reason: status });
+                const interruption =
+                    status === "replaced" ? ScanDatabaseConnectionReplacedError : ScanDatabaseUnavailableError;
+                await expect(result).rejects.toBeInstanceOf(interruption);
                 expect(operation).not.toHaveBeenCalled();
             }
         }

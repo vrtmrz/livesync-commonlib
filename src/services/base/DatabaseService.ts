@@ -2,7 +2,7 @@ import { withLock } from "octagonal-wheels/concurrency/lock";
 import type {
     DatabaseRecoveryOptions,
     DatabaseResetOptions,
-    DatabaseUseControl,
+    DatabaseReadinessGate,
     IDatabaseService,
     IPathService,
     IVaultService,
@@ -60,7 +60,10 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         isSelectionCurrent: () => !this.databaseSelection || this.isSelectedDatabase(this.databaseSelection),
         reportCheckError: (error) => this._log(error, LOG_LEVEL_VERBOSE),
     });
-    readonly databaseUse: DatabaseUseControl = this.useNotifier;
+    /**
+     * Expose consumer readiness while keeping physical lifecycle operations in this service.
+     */
+    readonly databaseUse: DatabaseReadinessGate = this.useNotifier;
 
     /** Observes a failed local operation; handlers must not retry that operation. */
     readonly onLocalDatabaseError = handlers<IDatabaseService>().allSettled("onLocalDatabaseError");
@@ -131,6 +134,10 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         return current.name === selection.name && current.options.adapter === selection.options.adapter;
     }
 
+    /**
+     * Open and initialise the settings-selected local database under the lifecycle lock.
+     * @remarks An explicit open replacing a selection retires the previous consumer reference.
+     */
     async openDatabase(params: openDatabaseParameters): Promise<boolean> {
         if (this.databaseSelection || this.useNotifier.hasTransition || this.closingRequested) {
             this.useNotifier.invalidate();
@@ -146,7 +153,14 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         );
     }
 
-    /** Replace only the failed lifetime; a queued duplicate cannot close its replacement. */
+    /**
+     * Replace the failed physical owner while preserving the current logical selection.
+     * @param database - The failed owner to replace if it is still current.
+     * @param params - Services used to initialise the replacement owner.
+     * @param options - Host recovery hooks and the active foreground check.
+     * @returns True once recovery has reopened and initialised the database. A stale request returns false.
+     * @remarks Recheck ownership after the host's prepare hook, since a queued lifecycle request may have retired it.
+     */
     async reopenDatabase(
         database: LiveSyncLocalDB,
         params: openDatabaseParameters,
@@ -267,6 +281,11 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         }
     }
 
+    /**
+     * Reset only the physical owner selected when reset was requested.
+     * @param options - Whether to release current waiters while another operation still holds the lifecycle lock.
+     * @returns False if another operation replaced the selected owner before reset could start.
+     */
     async resetDatabase(options?: DatabaseResetOptions): Promise<boolean> {
         const selected = this._localDatabase;
         const resetSelected = () =>
