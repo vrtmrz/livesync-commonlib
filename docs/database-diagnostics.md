@@ -68,6 +68,19 @@ CouchDB. The callback receives the exact Metadata ID and revision. Readable
 bodies use the existing source. Pending saves and transfers require
 separate device evidence.
 
+The CouchDB replicator also reconciles a verified, completed GC generation
+before sending dependent Metadata. It checks all live file leaves, including
+unsent conflicts. Only references to confirmed deletions or outstanding
+local rechecks require current remote Chunk reads. A device with a verified
+Chunk body can restore it through the Vault's configured transforms.
+
+A host can handle `onCouchDBGcApplied` to publish the durable position
+even while background preparation is paused. Recheck `readAppliedGC()` in
+the session for the same remote, device, and physical database, then call
+`publishAppliedDeviceSyncSummary`. This preserves the owner's recorded
+anchors and observation position. A later admission can retry an
+interrupted publication.
+
 ### Compact Integrity Markdown report
 
 Integrity Markdown retains its status, name mode, versions, settings, scope, coverage, and count summary, with separate counts for content and Vault checks which were not performed. **State counts** count observations, not unique files; each local or remote observation contributes to its state total. The **Review index** lists references to observations which match review conditions, before **Findings**. Those conditions are identity mismatches, current conflicts, case- or NFC-equivalent paths, non-NFC paths, a missing group in the other inspected source, missing or unreadable content or Vault files, unavailable Chunks, different or unavailable comparisons, non-zero measured differences, and absent Metadata. These are review candidates, not findings of corruption. An observation outside the index is still present in **Findings**, and unchecked content or Vault state is not evidence of health.

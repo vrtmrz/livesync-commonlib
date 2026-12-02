@@ -37,6 +37,7 @@ export interface DeviceSyncSummarySession {
     deviceIds: readonly string[];
     store: DeviceSyncSummaryStore;
     readAgreementAuthority?(): Promise<DeviceAgreementAuthority>;
+    readAppliedGC?(): Promise<number | null>;
     publishForReadmission?(
         evidence: DeviceSyncSummaryReadmissionEvidence,
         previous?: DeviceSyncSummaryFingerprint,
@@ -216,7 +217,35 @@ export async function publishDeviceSyncSummary(
     if (!validRoster(session)) {
         return undefined;
     }
-    return await publishOwnerSummary(session, evidence, previous);
+    return await publishOwnerSummary(session, evidence, { previous });
+}
+
+/** Advance the owner's applied GC position using its existing positive evidence when available. */
+export async function publishAppliedDeviceSyncSummary(
+    session: DeviceSyncSummarySession,
+    applied: Pick<DeviceSyncSummaryReadmissionEvidence, "databaseId" | "lastAppliedGC">,
+    initial: () => Promise<Omit<DeviceSyncSummaryEvidence, "lastAppliedGC">>,
+    previous?: DeviceSyncSummaryFingerprint
+): Promise<DeviceSyncSummaryFingerprint | undefined> {
+    try {
+        requireValid(validRoster(session));
+        const { databaseId, lastAppliedGC } = applied;
+        requireValid(isNonEmptyString(databaseId) && isNonNegativeSafeInteger(lastAppliedGC));
+
+        const { deviceId, remoteId, store } = session;
+        const owner = summaryOwner(SUMMARY_PROTOCOL, remoteId, deviceId);
+        const current = await readHead(store, owner, previous);
+        requireValid(current !== undefined || previous === undefined);
+        const evidence = current?.evidence ?? (await initial());
+        requireValid(evidence.databaseId === databaseId);
+        return await publishOwnerSummary(
+            { deviceId, remoteId, store },
+            { ...evidence, lastAppliedGC },
+            { previous, observed: { head: current } }
+        );
+    } catch {
+        return undefined;
+    }
 }
 
 /** Advances the owner's Head and verifies the new publication for a separate readmission decision. */
@@ -250,7 +279,7 @@ export async function publishOwnerSummaryForReadmission(
     previous: DeviceSyncSummaryFingerprint | undefined,
     verification: ReadmissionVerification
 ): Promise<DeviceSyncSummaryFingerprint | undefined> {
-    return await publishOwnerSummary(session, evidence, previous, verification);
+    return await publishOwnerSummary(session, evidence, { previous, readmission: verification });
 }
 
 function guardStore(store: DeviceSyncSummaryStore, check: () => void): DeviceSyncSummaryStore {
@@ -280,8 +309,15 @@ function guardStore(store: DeviceSyncSummaryStore, check: () => void): DeviceSyn
 async function publishOwnerSummary(
     session: OwnerSession,
     evidence: DeviceSyncSummaryEvidence,
-    previous?: DeviceSyncSummaryFingerprint,
-    readmission?: ReadmissionVerification
+    {
+        previous,
+        readmission,
+        observed,
+    }: {
+        previous?: DeviceSyncSummaryFingerprint;
+        readmission?: ReadmissionVerification;
+        observed?: { head: LoadedHead | undefined };
+    }
 ): Promise<DeviceSyncSummaryFingerprint | undefined> {
     const { deviceId, remoteId } = session;
     const store = readmission?.check ? guardStore(session.store, readmission.check) : session.store;
@@ -293,7 +329,7 @@ async function publishOwnerSummary(
         requireValid(!readmission || header.lastAppliedGC !== null);
         const anchors = decodeAnchors(evidence.anchors);
         const fingerprint = fingerprintEvidence({ ...header, anchors });
-        const current = await readHead(store, owner, previous);
+        const current = observed ? observed.head : await readHead(store, owner, previous);
         requireValid(current !== undefined || previous === undefined);
         requireValid(current === undefined || current.fingerprint.databaseId === header.databaseId);
         const applied = current?.evidence.lastAppliedGC;

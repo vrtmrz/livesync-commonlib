@@ -3,6 +3,12 @@ import { NFC_PATH_IDENTITY_FEATURE, REMOTE_FEATURE_GENERATION } from "@lib/pouch
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 import { EventEmitter } from "node:events";
+import { createHash } from "node:crypto";
+import { HashManager } from "@lib/managers/HashManager/HashManager.ts";
+import type { ISettingService } from "@lib/services/base/IService.ts";
+import { digestGcResult, gcResultPageId } from "./gcGeneration.ts";
+import { readGcLocalState, writeGcLocalState } from "./gcGenerationState.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
 import { assert, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
@@ -11,15 +17,21 @@ import HttpAdapter from "pouchdb-adapter-http";
 import Checkpointer from "pouchdb-checkpointer";
 import generateReplicationId from "pouchdb-generate-replication-id";
 import {
+    DEFAULT_SETTINGS,
     DEFAULT_SYNC_PARAMETERS,
     DEVICE_ID_PREFERRED,
     E2EEAlgorithms,
     MILESTONE_DOCID,
+    NODEINFO_DOCID,
     VER,
     VERSIONING_DOCID,
     type EntryDoc,
     type DocumentID,
     type EntryLeaf,
+    type EntryMilestoneInfo,
+    type EntryNodeInfo,
+    type FilePathWithPrefix,
+    type PlainEntry,
     type ObsidianLiveSyncSettings,
     type RemoteDBSettings,
 } from "@lib/common/types.ts";
@@ -115,7 +127,202 @@ describe("LiveSyncCouchDBReplicator logging", () => {
     });
 });
 
+function gcMilestone(deviceId: string, created: number): EntryMilestoneInfo {
+    return {
+        _id: MILESTONE_DOCID,
+        type: "milestoneinfo",
+        created,
+        node_info: {
+            [deviceId]: {
+                app_version: "test",
+                plugin_version: "test",
+                vault_name: "test",
+                device_name: deviceId,
+                progress: "0",
+                last_connected: 1,
+            },
+        },
+        node_chunk_info: {},
+        tweak_values: {},
+        accepted_nodes: [],
+        locked: false,
+    };
+}
+
+function gcMetadata(path: string, children: string[], size = 1): PlainEntry {
+    return {
+        _id: path as DocumentID,
+        path: path as FilePathWithPrefix,
+        type: "plain",
+        children,
+        size,
+        mtime: 1,
+        ctime: 1,
+        eden: {},
+    };
+}
+
 describe("LiveSyncCouchDBReplicator initialisation", () => {
+    it("leaves ordinary transfer closed when the CouchDB GC control is unreadable", async () => {
+        const remote = {
+            close: vi.fn().mockResolvedValue(undefined),
+            type: () => "http",
+            allDocs: vi.fn().mockResolvedValue({
+                rows: [{ key: "livesync-gc-control-v1", id: "livesync-gc-control-v1", value: {}, doc: {} }],
+            }),
+        };
+        const replicator = createOneShotReplicator(remote);
+        const transfer = vi.spyOn(operations(replicator), "runSyncTransfer").mockResolvedValue({ action: "DONE" });
+
+        await expect(replicator.openOneShotReplication({} as RemoteDBSettings, false, false, "sync")).resolves.toBe(
+            false
+        );
+        expect(transfer).not.toHaveBeenCalled();
+        expect(remote.close).toHaveBeenCalledOnce();
+    });
+
+    it("repairs the losing Metadata leaf before pull and checks a later edit at the actual Pouch target", async () => {
+        const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remoteWire: PouchDB.Database = remote;
+        const settings = { ...DEFAULT_SETTINGS, encrypt: false };
+        const settingService = { currentSettings: () => settings } as ISettingService;
+        const hashManager = new HashManager({ settingService });
+        const nodeId = "enrolled";
+        const created = 1;
+        const id = (pouch: PouchDB.Database) => (pouch as PouchDB.Database & { id(): Promise<string> }).id();
+        const databaseId = await id(local);
+        const remoteId = createHash("sha256")
+            .update(JSON.stringify([await id(remote), created]))
+            .digest("hex");
+        const binding = { remoteId, deviceId: nodeId, databaseId };
+        const controlId = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+        const docId = "example.md" as DocumentID;
+        const laterDocId = "later.md" as DocumentID;
+        const log: string[] = [];
+        const chunks = new Map<DocumentID, string>();
+
+        try {
+            await hashManager.initialise();
+            for (const data of ["losing leaf body", "late body", "unused body"]) {
+                const chunkId = `h:${await hashManager.computeHashWithoutEncryption(data)}` as DocumentID;
+                chunks.set(chunkId, data);
+            }
+            const [losing, late, unused] = [...chunks.keys()];
+            const deletions: { id: string; rev: string }[] = [];
+            for (const [chunkId, data] of chunks) {
+                const document: EntryLeaf = { _id: chunkId, type: "leaf", data };
+                const original = await remote.put(document);
+                if (chunkId !== late) {
+                    await local.bulkDocs([{ ...document, _rev: original.rev }], { new_edits: false });
+                }
+                const deletion = await remote.remove(chunkId, original.rev);
+                deletions.push({ id: chunkId, rev: deletion.rev });
+            }
+            await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: nodeId });
+            await remote.put<EntryMilestoneInfo>(gcMilestone(nodeId, created));
+            const result = {
+                pageCount: 1,
+                deletionCount: deletions.length,
+                digest: digestGcResult(remoteId, 1, deletions),
+            };
+            await remoteWire.put({
+                _id: gcResultPageId(remoteId, 1, 0),
+                version: 1,
+                remoteId,
+                generation: 1,
+                index: 0,
+                result,
+                deletions,
+            });
+            await remoteWire.put({
+                _id: controlId,
+                version: 1,
+                remoteId,
+                members: [{ deviceId: nodeId, databaseId }],
+                gc: { state: "open", completedGeneration: 1, result },
+            });
+            await writeGcLocalState(local, binding, undefined, { lastAppliedGC: 0, rechecks: new Map() });
+
+            await local.bulkDocs<PlainEntry & Pick<PouchDB.Core.GetMeta, "_revisions">>(
+                [
+                    { ...gcMetadata(docId, [losing]), _rev: "2-a", _revisions: { start: 2, ids: ["a", "common"] } },
+                    { ...gcMetadata(docId, []), _rev: "2-z", _revisions: { start: 2, ids: ["z", "common"] } },
+                ],
+                { new_edits: false }
+            );
+
+            const get = remote.get.bind(remote);
+            type BulkDocument = PouchDB.Core.PutDocument<EntryDoc>;
+            type BulkBody = BulkDocument[] | { docs: BulkDocument[]; new_edits?: boolean };
+            const bulk = remote.bulkDocs.bind(remote) as (
+                body: BulkBody,
+                options?: PouchDB.Core.BulkDocsOptions
+            ) => Promise<(PouchDB.Core.Response | PouchDB.Core.Error)[]>;
+            const allDocs = remote.allDocs.bind(remote);
+            const request = vi.fn(async (body: BulkBody, options?: PouchDB.Core.BulkDocsOptions) => {
+                const docs = Array.isArray(body) ? body : body.docs;
+                for (const doc of docs) {
+                    if (doc._id === docId && doc._rev === "2-a") {
+                        expect((await get<EntryLeaf>(losing)).data).toBe(chunks.get(losing));
+                        log.push("send losing leaf");
+                    }
+                    if (doc._id === laterDocId) {
+                        expect((await get<EntryLeaf>(late)).data).toBe(chunks.get(late));
+                        log.push("send late reference");
+                    }
+                }
+                return await bulk(body, options);
+            });
+            Object.assign(remote, { type: () => "http", bulkDocs: request });
+            const chunkChecks = vi.fn(async (options: PouchDB.Core.AllDocsWithKeysOptions) => {
+                for (const key of options.keys) {
+                    expect(key).not.toBe(unused);
+                }
+                return await allDocs(options);
+            });
+            Object.assign(remote, { allDocs: chunkChecks });
+            const replicator = createOneShotReplicator({ close: async () => {} });
+            Object.assign(replicator.env.services, {
+                database: {
+                    localDatabase: {
+                        ...localDatabaseOwner(local),
+                        managers: { hashManager, chunkManager: { getCachedChunk: () => false, clearCaches: vi.fn() } },
+                    },
+                },
+                replication: { parseSynchroniseResult: vi.fn(async () => undefined) },
+                remote: { hadLastPostFailedBySize: false },
+            });
+            vi.mocked(operations(replicator).openReplicationConnection).mockResolvedValue({
+                db: remote,
+                info: await remote.info(),
+                close: async () => {},
+                syncOptionBase: { batch_size: 1 },
+            } as never);
+            const sync = local.sync.bind(local);
+            let laterSave: Promise<PouchDB.Core.Response> | undefined;
+            vi.spyOn(local, "sync").mockImplementation((target, options) => {
+                // This edit starts after the scan, while ordinary pull and push can race.
+                const body = chunks.get(late)!;
+                laterSave = local
+                    .put({ _id: late, type: "leaf", data: body })
+                    .then(() => local.put<PlainEntry>(gcMetadata(laterDocId, [late])));
+                return sync(target, options);
+            });
+
+            await expect(replicator.openOneShotReplication(settings, false, false, "sync")).resolves.toBe(true);
+            await laterSave;
+            expect(log).toEqual(["send losing leaf", "send late reference"]);
+            const position = await readGcLocalState(local, binding);
+            expect(position?.lastAppliedGC).toBe(1);
+            expect([...position!.rechecks.keys()]).toEqual([unused]);
+            expect((await remote.get(docId, { conflicts: true }))._conflicts).toEqual(["2-a"]);
+            expect(chunkChecks.mock.calls.flatMap(([options]) => options.keys)).toContain(late);
+        } finally {
+            await Promise.all([local.destroy(), remote.destroy()]);
+        }
+    });
+
     it.each([false, true])(
         "rejects NFC remote identity with legacy settings even when checks are skipped (%s)",
         async (skipCheck) => {
@@ -939,6 +1146,61 @@ function stubContinuousRemoteCompatibility(negotiationModule = negotiation, comp
 }
 
 describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
+    it("reopens through checked catch-up when the control changes during a live push", async () => {
+        const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remoteWire: PouchDB.Database = remote;
+        const id = (pouch: PouchDB.Database) => (pouch as PouchDB.Database & { id(): Promise<string> }).id();
+        const deviceId = "continuous-test";
+        const databaseId = await id(local);
+        const remoteId = createHash("sha256")
+            .update(JSON.stringify([await id(remote), 1]))
+            .digest("hex");
+        const binding = { remoteId, deviceId, databaseId };
+        const controlId = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+        const metadataId = "after-control.md" as DocumentID;
+        const { replicator } = createContinuousTestReplicator(local);
+        const { openCouchDBConnection } = connectContinuousTestReplicator(replicator, remote);
+        const restoreCompatibility = stubContinuousRemoteCompatibility();
+        const started = promiseWithResolvers<void>();
+        let session: Promise<boolean> | undefined;
+        try {
+            await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: deviceId });
+            await remote.put<EntryMilestoneInfo>(gcMilestone(deviceId, 1));
+            const control = { _id: controlId, version: 1, remoteId, members: [{ deviceId, databaseId }] };
+            const initialControl = await remoteWire.put(control);
+            await writeGcLocalState(local, binding, undefined, { lastAppliedGC: 0, rechecks: new Map() });
+            Object.assign(remote, { type: () => "http" });
+            Object.assign(replicator.env.services, {
+                replication: { parseSynchroniseResult: vi.fn(async () => undefined) },
+            });
+
+            session = replicator.openContinuousReplication(continuousSettings(), false, false, (outcome) => {
+                if (outcome.status === "started") {
+                    started.resolve();
+                } else {
+                    started.reject(new Error(`Unexpected Continuous outcome: ${outcome.status}`));
+                }
+            });
+            await started.promise;
+            await remoteWire.put({
+                ...control,
+                _rev: initialControl.rev,
+                gc: { state: "open", completedGeneration: 0 },
+            });
+            await local.put<PlainEntry>(gcMetadata(metadataId, [], 0));
+            await vi.waitFor(() => expect(openCouchDBConnection).toHaveBeenCalledTimes(4));
+            await vi.waitFor(async () => {
+                await expect(remote.get(metadataId)).resolves.toMatchObject({ _id: metadataId });
+            });
+        } finally {
+            await replicator.terminateSync();
+            await session;
+            restoreCompatibility();
+            await Promise.all([local.destroy(), remote.destroy()]);
+        }
+    });
+
     it("settles joined starts at live handle handoff before the transfer ends", async () => {
         const catchUpHandle = replicationHandle();
         const liveHandle = replicationHandle();
@@ -1086,11 +1348,28 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
 
     it("reports a reset during the HTTP 200 response body of the initial pull", async () => {
         const localDatabase = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        await localDatabase.put<EntryNodeInfo>({
+            _id: NODEINFO_DOCID,
+            type: "nodeinfo",
+            nodeid: "continuous-test",
+        });
         const { replicator } = createContinuousTestReplicator(localDatabase);
         connectContinuousTestReplicator(replicator, localDatabase);
         const changesBodyRead = vi.fn();
         const fetch = vi.fn(async (request: string | Request) => {
             const { pathname } = new URL(typeof request === "string" ? request : request.url);
+            if (pathname.endsWith("/_all_docs")) {
+                return Response.json({ rows: [{ key: DEVICE_AGREEMENT_CONTROL_ID, error: "not_found" }] });
+            }
+            if (pathname.endsWith(MILESTONE_DOCID)) {
+                return Response.json({
+                    _id: MILESTONE_DOCID,
+                    created: 1,
+                    node_info: {},
+                    accepted_nodes: [],
+                    locked: false,
+                });
+            }
             if (pathname.endsWith("/_changes")) {
                 const body = new ReadableStream<Uint8Array>({
                     start(controller) {

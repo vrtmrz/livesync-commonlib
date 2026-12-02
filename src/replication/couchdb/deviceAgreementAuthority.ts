@@ -1,4 +1,5 @@
 import { parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
+import { decodeGcGenerationControl, type GcGenerationControl } from "./gcGeneration.ts";
 import {
     compareStrings,
     hasOnlyKeys,
@@ -23,6 +24,7 @@ export type DeviceAgreementAuthority = {
     revision: string | null;
     deviceIds: readonly string[];
     members?: readonly DeviceAgreementMember[];
+    gc?: GcGenerationControl;
 };
 
 const CONTROL_FIELDS = [
@@ -36,6 +38,7 @@ const CONTROL_FIELDS = [
     "version",
     "remoteId",
     "members",
+    "gc",
 ];
 
 function requireAuthority(condition: unknown): asserts condition {
@@ -80,10 +83,12 @@ function decodeAgreementControl(document: unknown) {
             document.version === 1 &&
             isDigest(remoteId)
     );
-    return { revision, remoteId, members: decodeAgreementMembers(document.members) };
+    const members = decodeAgreementMembers(document.members);
+    const gc = document.gc === undefined ? undefined : decodeGcGenerationControl(document.gc);
+    return { revision, remoteId, members, gc };
 }
 
-/** Identifies the minimal v1 control document that contains no file references. */
+/** Identifies a supported v1 control document that contains no file references. */
 export function isDeviceAgreementControlDocument(document: unknown): boolean {
     if (!isRecord(document) || document._id !== DEVICE_AGREEMENT_CONTROL_ID || !hasOnlyKeys(document, CONTROL_FIELDS)) {
         return false;
@@ -118,13 +123,13 @@ export function projectDeviceAgreementAuthority(
             (value.deleted === undefined || value.deleted === false) &&
             isRecord(doc)
     );
-    const { revision, remoteId: documentRemoteId, members } = decodeAgreementControl(doc);
+    const { revision, remoteId: documentRemoteId, members, gc } = decodeAgreementControl(doc);
     requireAuthority(value.rev === revision && documentRemoteId === remoteId);
     const ids = new Set(deviceIds);
     requireAuthority(members.length === ids.size && members.every(({ deviceId }) => ids.has(deviceId)));
     const own = members.find(({ deviceId }) => deviceId === local.deviceId);
     requireAuthority(own === undefined || own.databaseId === local.databaseId);
-    return { revision, deviceIds, members };
+    return { revision, deviceIds, members, ...(gc ? { gc } : {}) };
 }
 
 function hasNoConflicts(value: unknown): boolean {

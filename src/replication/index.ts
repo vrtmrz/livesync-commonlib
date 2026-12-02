@@ -169,6 +169,12 @@ export const publishDeviceSyncSummary: DeviceSyncSummaryProtocol["publishDeviceS
     const protocol = await import("./couchdb/deviceSyncSummary.ts");
     return protocol.publishDeviceSyncSummary(...args);
 };
+export const publishAppliedDeviceSyncSummary: DeviceSyncSummaryProtocol["publishAppliedDeviceSyncSummary"] = async (
+    ...args
+) => {
+    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    return protocol.publishAppliedDeviceSyncSummary(...args);
+};
 export const publishDeviceSyncSummaryForReadmission: DeviceSyncSummaryProtocol["publishDeviceSyncSummaryForReadmission"] =
     async (...args) => {
         const protocol = await import("./couchdb/deviceSyncSummary.ts");
@@ -212,3 +218,4 @@ export {
     isDeviceAgreementControlDocument,
     type DeviceAgreementAuthority,
 } from "./couchdb/deviceAgreementAuthority.ts";
+export type { GcGenerationControl } from "./couchdb/gcGeneration.ts";

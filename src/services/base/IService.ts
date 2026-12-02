@@ -344,6 +344,13 @@ export interface IReplicationService {
     onBeforeReplicate(showMessage: boolean): Promise<boolean>;
     /** Notify hosts after a successful finite pull or sync, including zero-change completions. */
     onFiniteReplicationCompleted(): Promise<boolean>;
+    /** Notify hosts that this binding can acknowledge its durably applied CouchDB GC generation. */
+    onCouchDBGcApplied?(position: {
+        remoteId: string;
+        deviceId: string;
+        databaseId: string;
+        lastAppliedGC: number;
+    }): Promise<boolean>;
     /** Notify the owning startup scan that a file's content could not be read. */
     onFileReflectionFailed(target: ReflectionTarget, error: unknown): Promise<boolean>;
     /** Prepare provider state which exists only for the central remote. */

@@ -1,5 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+    publishAppliedDeviceSyncSummary,
     publishDeviceSyncSummary,
     publishDeviceSyncSummaryForReadmission,
     readDeviceSyncSummaries,
@@ -115,6 +116,63 @@ describe("Device Sync Summary", () => {
             publication: 2,
         });
         expect(remote.writes).toHaveLength(2);
+    });
+
+    it("advances the ordinary owner's position while preserving its verified coverage and Chunk references", async () => {
+        const remote = memoryStore();
+        const own = session(remote.store);
+        const initial = vi.fn(async () => smallEvidence());
+        const first = await publishDeviceSyncSummary(own, smallEvidence());
+        const [head] = remote.writes;
+        remote.reads.length = 0;
+        const applied = { databaseId: "db-1", lastAppliedGC: 1 };
+
+        const receipt = await publishAppliedDeviceSyncSummary(own, applied, initial, first);
+        expect(receipt).toMatchObject({ publication: 2 });
+        await expect(publishAppliedDeviceSyncSummary(own, applied, initial, receipt)).resolves.toEqual(receipt);
+        expect(initial).not.toHaveBeenCalled();
+        expect(remote.writes.map(({ id }) => id)).toEqual([head.id, head.id]);
+        expect(remote.reads).toEqual([head.id, head.id]);
+        await expect(readDeviceSyncSummaries(own)).resolves.toMatchObject([
+            {
+                status: "verified",
+                evidence: {
+                    through: smallEvidence().through,
+                    lastAppliedGC: 1,
+                    anchors: [
+                        { id: "file-private-a", rev: "1-a" },
+                        { id: "file-private-b", rev: "1-b", chunkIds: [] },
+                        { id: "file-private-z", rev: "1-z", chunkIds: ["h:a", "h:z"] },
+                    ],
+                },
+            },
+            { status: "unknown" },
+        ]);
+    });
+
+    it("uses initial evidence only when the owner has no known Head", async () => {
+        const remote = memoryStore();
+        const own = session(remote.store);
+        const initial = vi.fn(async () => smallEvidence());
+        const applied = { databaseId: "db-1", lastAppliedGC: 1 };
+        const receipt = await publishAppliedDeviceSyncSummary(own, applied, initial);
+        expect(receipt).toMatchObject({ publication: 1 });
+        expect(initial).toHaveBeenCalledOnce();
+
+        const [head] = remote.writes;
+        const prior = remote.docs.get(head.id)!;
+        await expect(
+            publishAppliedDeviceSyncSummary(own, { ...applied, lastAppliedGC: 0 }, initial)
+        ).resolves.toBeUndefined();
+        await expect(
+            publishAppliedDeviceSyncSummary(own, { ...applied, databaseId: "other-db" }, initial)
+        ).resolves.toBeUndefined();
+        remote.docs.set(head.id, { ...prior, payload: { ...prior.payload, fingerprint: "a".repeat(64) } });
+        await expect(publishAppliedDeviceSyncSummary(own, applied, initial)).resolves.toBeUndefined();
+        remote.docs.delete(head.id);
+        await expect(publishAppliedDeviceSyncSummary(own, applied, initial, receipt)).resolves.toBeUndefined();
+        expect(initial).toHaveBeenCalledOnce();
+        expect(remote.writes).toHaveLength(1);
     });
 
     it("publishes a fresh Head with unchanged evidence through the owner-only readmission path", async () => {

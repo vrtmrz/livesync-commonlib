@@ -296,6 +296,9 @@ export abstract class ReplicationService<T extends ServiceContext = ServiceConte
 
     readonly onFiniteReplicationCompleted = handlers<IReplicationService>().allSettled("onFiniteReplicationCompleted");
 
+    readonly onCouchDBGcApplied =
+        handlers<Required<Pick<IReplicationService, "onCouchDBGcApplied">>>().allSettled("onCouchDBGcApplied");
+
     readonly onFileReflectionFailed = handlers<IReplicationService>().allOrThrow("onFileReflectionFailed");
 
     private readonly _prepareCentralRemote = createReplicationPreparation("onPrepareCentralRemoteReplication");
