@@ -81,6 +81,14 @@ the session for the same remote, device, and physical database, then call
 anchors and observation position. A later admission can retry an
 interrupted publication.
 
+On an enrolled CouchDB remote, the collector can submit one confirmed batch
+through `collectCouchDBGcBatch`. Supply each candidate's observed revision
+and recheck its eligibility under the lock. The collector verifies the Heads
+of the enrolled devices and keeps a separate, bounded copy of the exact
+Chunk bodies on its own device before issuing conditional deletions.
+The completed result identifies the tombstone revisions confirmed on CouchDB.
+An interrupted outcome requires reconciliation of the recorded run.
+
 ### Compact Integrity Markdown report
 
 Integrity Markdown retains its status, name mode, versions, settings, scope, coverage, and count summary, with separate counts for content and Vault checks which were not performed. **State counts** count observations, not unique files; each local or remote observation contributes to its state total. The **Review index** lists references to observations which match review conditions, before **Findings**. Those conditions are identity mismatches, current conflicts, case- or NFC-equivalent paths, non-NFC paths, a missing group in the other inspected source, missing or unreadable content or Vault files, unavailable Chunks, different or unavailable comparisons, non-zero measured differences, and absent Metadata. These are review candidates, not findings of corruption. An observation outside the index is still present in **Findings**, and unchecked content or Vault state is not evidence of health.

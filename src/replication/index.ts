@@ -219,3 +219,10 @@ export {
     type DeviceAgreementAuthority,
 } from "./couchdb/deviceAgreementAuthority.ts";
 export type { GcGenerationControl } from "./couchdb/gcGeneration.ts";
+export type {
+    CouchDBGcChunkRestoreRequest,
+    CouchDBGcCollectionRequest,
+    CouchDBGcManagement,
+} from "./couchdb/couchDBGcManagement.ts";
+export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/gcCollector.ts";
+export type { GcCollectionOutcome, GcCollectionPlan } from "./couchdb/gcCollector.ts";

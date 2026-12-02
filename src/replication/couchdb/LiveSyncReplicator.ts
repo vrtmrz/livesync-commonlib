@@ -114,7 +114,16 @@ import {
 import { Sha256 } from "@aws-crypto/sha256-js";
 import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID, projectDeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
+import {
+    collectCouchDBGcBatch,
+    restoreCouchDBGcChunk,
+    type CouchDBGcChunkRestoreRequest,
+    type CouchDBGcCollectionRequest,
+    type CouchDBGcContext,
+    type CouchDBGcManagement,
+} from "./couchDBGcManagement.ts";
 import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
+import { createGcChunkVerifier } from "./gcChunkRepair.ts";
 import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
 import { planGcGeneration, readGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
 import {
@@ -139,6 +148,43 @@ const SECURITY_SEED_BYTES = 32;
 
 type DeviceSyncSummaryDocument = DatabaseEntry & { payload: unknown };
 type IdentifiedDatabase = PouchDB.Database<EntryDoc> & { id(): Promise<string> };
+
+function createDeviceSyncSummaryStore(
+    documents: ReturnType<typeof createVaultRemoteLocalDocuments>,
+    checkSnapshot: () => void,
+    checkCurrent: () => Promise<void>
+): DeviceSyncSummaryStore {
+    return {
+        read: async (id) => {
+            const doc = await documents.read<DeviceSyncSummaryDocument>(id);
+            if (!doc) {
+                return undefined;
+            }
+            if (!Object.hasOwn(doc, "payload")) {
+                throw new Error("The Device Sync Summary document has no payload.");
+            }
+            return { payload: doc.payload, rev: doc._rev };
+        },
+        prepare: async (id, payload, rev) => {
+            checkSnapshot();
+            const doc: DeviceSyncSummaryDocument = { _id: id as DocumentID, _rev: rev, payload };
+            const prepared = await documents.prepare(doc);
+            return {
+                bytes: prepared.bytes,
+                write: async () => {
+                    await checkCurrent();
+                    if (!(await prepared.write()).ok) {
+                        throw new Error("The remote Device Sync Summary document was not stored.");
+                    }
+                },
+            };
+        },
+        remove: async (id, rev) => {
+            await checkCurrent();
+            await documents.remove(id, rev);
+        },
+    };
+}
 
 function remoteSummaryInstanceId(databaseId: string, milestoneCreated: number): string {
     const hash = new Sha256();
@@ -320,7 +366,7 @@ export interface CouchDBReplicationConnection extends OwnedCouchDBConnection<Ent
     readonly syncOption: PouchDB.Replication.SyncOptions;
 }
 
-export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
+export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implements CouchDBGcManagement {
     declare env: LiveSyncCouchDBReplicatorEnv;
 
     /**
@@ -2675,6 +2721,69 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         }
     }
 
+    private async withCouchDBGcManagement<T>(
+        setting: RemoteDBSettings,
+        signal: AbortSignal | undefined,
+        use: (context: CouchDBGcContext) => Promise<T>
+    ): Promise<T> {
+        const settings = { ...setting, acceptUnencryptedContent: false };
+        const localOwner = this.database;
+        const local = localOwner.localDatabase;
+        const checkActive = () => {
+            signal?.throwIfAborted();
+            if (this.rawDatabase !== local) {
+                throw new Error("The collector's local database changed during CouchDB garbage collection.");
+            }
+        };
+        checkActive();
+        const connection = await this.openOwnedConnection<EntryDoc>(settings);
+        return await this.withRemoteConnection(connection, async (db) => {
+            const remote = db as IdentifiedDatabase & { type?: () => string };
+            if (remote.type?.() !== "http") {
+                throw new Error("CouchDB garbage collection requires a CouchDB connection.");
+            }
+            const { binding } = await this.readGcAdmission(localOwner, local, remote);
+            const readAuthority = async () => {
+                checkActive();
+                const current = await this.readGcAdmission(localOwner, local, remote);
+                if (
+                    current.binding.remoteId !== binding.remoteId ||
+                    current.binding.deviceId !== binding.deviceId ||
+                    current.binding.databaseId !== binding.databaseId
+                ) {
+                    throw new Error("The collector's database enrolment changed during CouchDB garbage collection.");
+                }
+                checkActive();
+                return current.authority;
+            };
+            const documents = this.createVaultRemoteLocalDocuments(settings, remote);
+            return await use({
+                binding,
+                local,
+                remote,
+                documents,
+                summaries: createDeviceSyncSummaryStore(documents, checkActive, async () => {
+                    await readAuthority();
+                }),
+                readAuthority,
+                verifyChunk: createGcChunkVerifier(settings, localOwner.managers.hashManager),
+                checkActive,
+            });
+        });
+    }
+
+    /** Execute one explicitly confirmed, bounded collection on the configured remote. */
+    collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) =>
+            collectCouchDBGcBatch(context, request)
+        );
+    }
+
+    /** Restore an exact retained deletion from this collector's private recovery source. */
+    restoreCouchDBGcChunk(setting: RemoteDBSettings, request: CouchDBGcChunkRestoreRequest): Promise<void> {
+        return this.withCouchDBGcManagement(setting, undefined, (context) => restoreCouchDBGcChunk(context, request));
+    }
+
     /** Use the existing remote Milestone without creating a remote or updating membership. */
     async withDeviceSyncSummaryStore<T>(
         setting: RemoteDBSettings,
@@ -2703,40 +2812,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 }
                 return current;
             };
-            const makeStore = (
-                checkSnapshot: () => void,
-                checkCurrent: () => Promise<void>
-            ): DeviceSyncSummaryStore => ({
-                read: async (id) => {
-                    const doc = await documents.read<DeviceSyncSummaryDocument>(id);
-                    if (!doc) {
-                        return undefined;
-                    }
-                    if (!Object.hasOwn(doc, "payload")) {
-                        throw new Error("The Device Sync Summary document has no payload.");
-                    }
-                    return { payload: doc.payload, rev: doc._rev };
-                },
-                prepare: async (id, payload, rev) => {
-                    checkSnapshot();
-                    const doc: DeviceSyncSummaryDocument = { _id: id as DocumentID, _rev: rev, payload };
-                    const prepared = await documents.prepare(doc);
-                    return {
-                        bytes: prepared.bytes,
-                        write: async () => {
-                            await checkCurrent();
-                            if (!(await prepared.write()).ok) {
-                                throw new Error("The remote Device Sync Summary document was not stored.");
-                            }
-                        },
-                    };
-                },
-                remove: async (id, rev) => {
-                    await checkCurrent();
-                    await documents.remove(id, rev);
-                },
-            });
-            const store = makeStore(
+            const store = createDeviceSyncSummaryStore(
+                documents,
                 () => assertSummaryWriteAdmission(milestone, deviceId),
                 async () => assertSummaryWriteAdmission(await checkCurrentDatabase(), deviceId)
             );
@@ -2821,7 +2898,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     const checkSnapshot = () => assertSummaryReadmissionOpen(milestone);
                     checkSnapshot();
                     await checkBinding();
-                    const managementStore = makeStore(checkSnapshot, checkBinding);
+                    const managementStore = createDeviceSyncSummaryStore(documents, checkSnapshot, checkBinding);
                     const { publishOwnerSummaryForReadmission } = await import("./deviceSyncSummary.ts");
                     return await publishOwnerSummaryForReadmission(
                         { remoteId, deviceId, store: managementStore },

@@ -148,6 +148,30 @@ function decodeResultPage(
     return deletions;
 }
 
+export function buildGcGenerationResult(remoteId: string, generation: number, deletions: readonly GcDeletion[]) {
+    const result = {
+        pageCount: Math.max(1, Math.ceil(deletions.length / MAX_DELETIONS_PER_PAGE)),
+        deletionCount: deletions.length,
+        digest: digestGcResult(remoteId, generation, deletions),
+    };
+    requireResult(isDigest(remoteId) && isPublication(generation) && result.pageCount <= MAX_RESULT_PAGES);
+    const control: GcOpenGenerationControl = {
+        state: "open",
+        completedGeneration: generation,
+        result,
+    };
+    const pages = Array.from({ length: result.pageCount }, (_, index) => ({
+        _id: gcResultPageId(remoteId, generation, index),
+        version: 1,
+        remoteId,
+        generation,
+        index,
+        result,
+        deletions: deletions.slice(index * MAX_DELETIONS_PER_PAGE, (index + 1) * MAX_DELETIONS_PER_PAGE),
+    }));
+    return { control, pages };
+}
+
 /** Read every named page through the vault's remote local-document reader before returning any deletions. */
 export async function readGcGenerationResult(
     readPage: (id: string) => Promise<unknown>,
