@@ -162,7 +162,17 @@ export type {
     ReplicationResultQueueWrite,
 } from "./replicationResultQueueStore.ts";
 
-export { publishDeviceSyncSummary, readDeviceSyncSummaries } from "./couchdb/deviceSyncSummary.ts";
+// Load CouchDB's summary codec when an exchange starts. Other providers and host lifecycle
+// consumers can use the replication contracts before the host environment is initialised.
+type DeviceSyncSummaryProtocol = typeof import("./couchdb/deviceSyncSummary.ts");
+export const publishDeviceSyncSummary: DeviceSyncSummaryProtocol["publishDeviceSyncSummary"] = async (...args) => {
+    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    return protocol.publishDeviceSyncSummary(...args);
+};
+export const readDeviceSyncSummaries: DeviceSyncSummaryProtocol["readDeviceSyncSummaries"] = async (...args) => {
+    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    return protocol.readDeviceSyncSummaries(...args);
+};
 export type {
     DeviceSyncSummaryEvidence,
     DeviceSyncSummaryFingerprint,
