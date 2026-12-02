@@ -1,9 +1,9 @@
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
 import { LOG_LEVEL_VERBOSE, type FilePathWithPrefix } from "@lib/common/types";
-import { Logger } from "@lib/common/logger";
 import type { KeyValueDatabase } from "@lib/interfaces/KeyValueDatabase";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
+import type { LogFunction } from "@lib/services/lib/logUtils";
 import { convertCase } from "./paths";
 
 // In-memory map to track file modification times for offline scanning.
@@ -111,12 +111,13 @@ export async function clearOfflineScannerLastSeen(
 /**
  * Schedule one coalesced map write without awaiting persistence.
  * @param host - Owner of the observations to save.
+ * @param log - Host-provided scan logger for asynchronous write failures.
  * @param immediate - Replace pending work with a zero-delay callback when true.
  * @remarks Ordinary updates keep the first pending deadline; this is not a
  * debounce. The callback writes only to the store captured when scheduled and logs write failures at
  * verbose level. Use flushFileStatus when completion depends on the ordered write.
  */
-export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, immediate = false) {
+export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, log: LogFunction, immediate = false) {
     const state = fileStatus(host);
     const kvDB = host.services.keyValueDB.kvDB;
     if (immediate && state.timeout !== null) {
@@ -127,7 +128,7 @@ export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, imm
         state.timeout = compatGlobal.setTimeout(
             () => {
                 state.timeout = null;
-                void _saveFileStatus(host, state, kvDB).catch((error) => Logger(error, LOG_LEVEL_VERBOSE));
+                void _saveFileStatus(host, state, kvDB).catch((error) => log(error, LOG_LEVEL_VERBOSE));
             },
             immediate ? 0 : 1000
         );
@@ -136,12 +137,18 @@ export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, imm
 /**
  * Remember a raw observed mtime and request a coalesced save.
  * @param host - Owner of the last-seen state.
+ * @param log - Host-provided scan logger for asynchronous write failures.
  * @param key - Already-normalised comparison key.
  * @param mtime - Observed storage timestamp, which does not prove unchanged bytes.
  */
-export function updateFileMTimeInMap(host: NecessaryServices<"keyValueDB", never>, key: string, mtime: number) {
+export function updateFileMTimeInMap(
+    host: NecessaryServices<"keyValueDB", never>,
+    log: LogFunction,
+    key: string,
+    mtime: number
+) {
     fileStatus(host).map.set(key, mtime);
-    saveFileStatus(host);
+    saveFileStatus(host, log);
 }
 /**
  * Read the current in-memory last-seen observation without storage access.

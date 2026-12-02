@@ -1664,7 +1664,7 @@ function readyScanDatabase<T>(localDatabase: T) {
     return {
         localDatabase,
         localDatabaseDirect: localDatabase,
-        databaseUse: { capture: () => use },
+        readiness: { capture: () => use },
     };
 }
 

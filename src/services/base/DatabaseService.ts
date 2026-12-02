@@ -54,7 +54,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     private readonly databaseLock = Symbol("local-database-lifecycle");
     private closingRequested = false;
     private databaseSelection: DatabaseSelection | undefined;
-    private readonly useNotifier = new DatabaseUseNotifier({
+    private readonly readinessNotifier = new DatabaseUseNotifier({
         isClosing: () => this.closingRequested,
         isReady: () => this.isDatabaseReady(),
         isSelectionCurrent: () => !this.databaseSelection || this.isSelectedDatabase(this.databaseSelection),
@@ -63,7 +63,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /**
      * Expose consumer readiness while keeping physical lifecycle operations in this service.
      */
-    readonly databaseUse: DatabaseReadinessGate = this.useNotifier;
+    readonly readiness: DatabaseReadinessGate = this.readinessNotifier;
 
     /** Observes a failed local operation; handlers must not retry that operation. */
     readonly onLocalDatabaseError = handlers<IDatabaseService>().allSettled("onLocalDatabaseError");
@@ -139,11 +139,11 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * @remarks An explicit open replacing a selection retires the previous consumer reference.
      */
     async openDatabase(params: openDatabaseParameters): Promise<boolean> {
-        if (this.databaseSelection || this.useNotifier.hasTransition || this.closingRequested) {
-            this.useNotifier.invalidate();
+        if (this.databaseSelection || this.readinessNotifier.hasTransition || this.closingRequested) {
+            this.readinessNotifier.invalidate();
         }
-        const use = this.databaseUse.capture();
-        return await this.useNotifier.trackTransition("explicit", () =>
+        const use = this.readiness.capture();
+        return await this.readinessNotifier.trackTransition("explicit", () =>
             withLock(this.databaseLock, async () => {
                 if (use.isCurrent()) {
                     this.closingRequested = false;
@@ -166,10 +166,10 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         params: openDatabaseParameters,
         options: DatabaseRecoveryOptions = {}
     ): Promise<boolean> {
-        const use = this.databaseUse.capture();
+        const use = this.readiness.capture();
         const isCurrent = () =>
             !this.closingRequested &&
-            !this.useNotifier.isStopped &&
+            !this.readinessNotifier.isStopped &&
             use.isCurrent() &&
             this._localDatabase === database &&
             options.isCurrent?.() !== false;
@@ -193,7 +193,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             if (!isCurrent() || !this.isSelectedDatabase(selection)) {
                 return false;
             }
-            return await this.useNotifier.trackTransition("recovery", () =>
+            return await this.readinessNotifier.trackTransition("recovery", () =>
                 this.openDatabaseUnlocked(params, selection)
             );
         });
@@ -212,7 +212,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /** Closing participates in the same owner lock as opening and recovery. */
     async closeDatabase(): Promise<void> {
         this.closingRequested = true;
-        this.useNotifier.invalidate();
+        this.readinessNotifier.invalidate();
         await withLock(this.databaseLock, async () => {
             const database = this._localDatabase;
             if (database) {
@@ -290,12 +290,12 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         const selected = this._localDatabase;
         const resetSelected = () =>
             this._localDatabase === selected ? this.resetDatabaseUnlocked() : Promise.resolve(false);
-        if (this.useNotifier.hasExplicitTransition) {
+        if (this.readinessNotifier.hasExplicitTransition) {
             if (options?.cancelPendingUse) {
                 // Release waiters while the lock holder retains its owner and physical result.
-                this.useNotifier.cancelPendingUse();
+                this.readinessNotifier.cancelPendingUse();
             }
-            const use = this.databaseUse.capture();
+            const use = this.readiness.capture();
             return await withLock(this.databaseLock, () => {
                 if (this._localDatabase !== selected) {
                     return false;
@@ -303,12 +303,14 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
                 if (!use.isCurrent()) {
                     return this.resetDatabaseUnlocked();
                 }
-                this.useNotifier.invalidate();
-                return this.useNotifier.trackTransition("explicit", resetSelected);
+                this.readinessNotifier.invalidate();
+                return this.readinessNotifier.trackTransition("explicit", resetSelected);
             });
         }
-        this.useNotifier.invalidate();
-        return await this.useNotifier.trackTransition("explicit", () => withLock(this.databaseLock, resetSelected));
+        this.readinessNotifier.invalidate();
+        return await this.readinessNotifier.trackTransition("explicit", () =>
+            withLock(this.databaseLock, resetSelected)
+        );
     }
 
     private async resetDatabaseUnlocked(): Promise<boolean> {

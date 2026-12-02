@@ -47,7 +47,7 @@ function fixture(present = true) {
                 compareFileFreshness: () => TARGET_IS_NEW,
             },
             database: {
-                databaseUse: { capture: () => use },
+                readiness: { capture: () => use },
                 get localDatabaseDirect() {
                     return this.localDatabase;
                 },

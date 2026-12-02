@@ -3,13 +3,13 @@ import { isRemediationModeActive } from "@lib/common/utils";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils";
 import { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
-import { VaultScanResults, type VaultScanOptions, type VaultScanResult } from "@lib/services/base/VaultScanResult";
+import { isVaultScanCompleted, type VaultScanOptions, type VaultScanResult } from "@lib/services/base/VaultScanResult";
 import { collectDeletedFilesWithRunner } from "./offlineScanner/metadata";
 import { runOfflineScan, type ScanAttemptContext } from "./offlineScanner/database";
 import { synchroniseFilePairs } from "./offlineScanner/scan";
 import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
 
-export { VaultScanResults } from "@lib/services/base/VaultScanResult";
+export { isVaultScanCompleted, VaultScanResults } from "@lib/services/base/VaultScanResult";
 export type { VaultScanResult } from "@lib/services/base/VaultScanResult";
 export {
     FilePairProcessResults,
@@ -204,7 +204,7 @@ async function scanFullVault(
     return await runOnDatabase(() => {
         outcome.report();
         log("Initialised, now tracking files.", LOG_LEVEL_VERBOSE);
-        if (showingNotice && outcome.result === VaultScanResults.COMPLETED) {
+        if (showingNotice && isVaultScanCompleted(outcome.result)) {
             log("Initialisation complete.", LOG_LEVEL_NOTICE, "syncAll");
         }
         return outcome.result;

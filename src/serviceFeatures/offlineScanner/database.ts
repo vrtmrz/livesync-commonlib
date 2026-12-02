@@ -262,7 +262,7 @@ export async function runOfflineScan(
     scan: OfflineScan
 ): Promise<VaultScanResult> {
     const database = host.services.database;
-    const use = database.databaseUse.capture();
+    const use = database.readiness.capture();
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
             return await runWhenScanDatabaseReady(use, () => scanWithOwner(host, log, use, database, scan));

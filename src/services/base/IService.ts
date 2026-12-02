@@ -235,7 +235,7 @@ export interface IDatabaseService {
     /**
      * Control consumer admission independently of physical database readiness.
      */
-    readonly databaseUse: DatabaseReadinessGate;
+    readonly readiness: DatabaseReadinessGate;
     createPouchDBInstance<T extends object>(
         name?: string,
         options?: PouchDB.Configuration.DatabaseConfiguration

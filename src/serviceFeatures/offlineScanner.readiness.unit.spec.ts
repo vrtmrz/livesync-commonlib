@@ -5,7 +5,7 @@ import { BASE_IS_NEW, EVEN } from "@lib/common/models/shared.const.symbols";
 import { DEFAULT_SETTINGS, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, type DocumentID } from "@lib/common/types";
 import { DatabaseUseNotifier } from "@lib/services/base/DatabaseUseNotifier";
 import { createServiceContext } from "@lib/services/base/ServiceBase";
-import { performFullScan, VaultScanResults } from "./offlineScanner";
+import { ExtraOnRemote, performFullScan, VaultScanResults, type FullScanOptions } from "./offlineScanner";
 
 function makeFile(path: string) {
     return { path, stat: { size: 4, mtime: 10000 } };
@@ -27,17 +27,17 @@ function makeDatabase(paths: string[] = []) {
 function fixture(paths: string[] = [], documents: string[] = []) {
     let files = paths.map(makeFile);
     let owner = makeDatabase(documents);
-    const databaseUse = new DatabaseUseNotifier({
+    const readiness = new DatabaseUseNotifier({
         isClosing: () => false,
         isReady: () => true,
         isSelectionCurrent: () => true,
         reportCheckError: vi.fn(),
     });
-    const runWhenReady = vi.spyOn(databaseUse.capture(), "runWhenReady");
+    const runWhenReady = vi.spyOn(readiness.capture(), "runWhenReady");
     const getLocalDatabase = vi.fn(() => owner);
     const onLocalDatabaseError = vi.fn(async (_database: unknown, _error: unknown) => true);
     const database = {
-        databaseUse,
+        readiness,
         get localDatabaseDirect() {
             return owner;
         },
@@ -56,10 +56,12 @@ function fixture(paths: string[] = [], documents: string[] = []) {
     let selectedKV = kv;
     const fileHandler = {
         storeFileToDB: vi.fn(async (_file: { path: string }) => true),
+        deleteFileFromDB: vi.fn(async (_path: string) => true),
         canSkipUnchangedFile: vi.fn(async (_file: { path: string }) => false),
         tryRecordUntrackedFileRevision: vi.fn().mockResolvedValue(false),
     };
     const getFiles = vi.fn(async () => files);
+    const deleteFromStorage = vi.fn(async (_path: string) => {});
     const compareFileFreshness = vi.fn(() => BASE_IS_NEW as typeof BASE_IS_NEW | typeof EVEN);
     const host = {
         services: {
@@ -83,26 +85,28 @@ function fixture(paths: string[] = [], documents: string[] = []) {
             },
         },
         serviceModules: {
-            storageAccess: { getFiles },
+            storageAccess: { getFiles, delete: deleteFromStorage },
             fileHandler,
         },
     };
     const log = vi.fn();
     const errors = { showError: vi.fn(), clearError: vi.fn() };
     return {
-        begin: () =>
+        begin: (showingNotice = false, options: Partial<FullScanOptions> = {}) =>
             performFullScan(host as any, log, errors as any, {
                 continueOnFileFailure: true,
+                showingNotice,
                 strictContentCheck: false,
+                ...options,
             }),
         hold: () => {
-            databaseUse.hold();
-            return (ready: boolean) => databaseUse.resume(async () => ready);
+            readiness.hold();
+            return (ready: boolean) => readiness.resume(async () => ready);
         },
         replace: (next: typeof owner, explicit: boolean) => {
             owner = next;
             if (explicit) {
-                databaseUse.invalidate();
+                readiness.invalidate();
             }
         },
         list: (next: string[]) => {
@@ -117,6 +121,7 @@ function fixture(paths: string[] = [], documents: string[] = []) {
         onLocalDatabaseError,
         kv,
         fileHandler,
+        deleteFromStorage,
         getFiles,
         compareFileFreshness,
         log,
@@ -127,7 +132,7 @@ describe("offline scan database readiness", () => {
     it("waits before reading the initialised marker or expired deletion history", async () => {
         const scan = fixture();
         const resume = scan.hold();
-        const outcome = scan.begin();
+        const outcome = scan.begin(true);
 
         await vi.waitFor(() =>
             expect(scan.runWhenReady.mock.calls.length > 0 || scan.kv.get.mock.calls.length > 0).toBe(true)
@@ -139,6 +144,7 @@ describe("offline scan database readiness", () => {
         await expect(outcome).resolves.toBe(VaultScanResults.COMPLETED);
         expect(scan.owner.findAllDocs).toHaveBeenCalledOnce();
         expect(scan.kv.set).toHaveBeenCalledWith("initialized", true);
+        expect(scan.log).toHaveBeenCalledWith("Initialisation complete.", LOG_LEVEL_NOTICE, "syncAll");
     });
 
     it.each(["healthy", "new-selection"] as const)(
@@ -271,6 +277,69 @@ describe("offline scan database readiness", () => {
         }
     });
 
+    it("reports a delayed last-seen write failure through the scan logger", async () => {
+        vi.useFakeTimers();
+        try {
+            const scan = fixture(["file.md"]);
+            const error = new Error("Last-seen write failed");
+            scan.kv.set.mockImplementation(async (key: string) => {
+                if (key === "fileStatusMap") {
+                    throw error;
+                }
+            });
+
+            await expect(scan.begin()).resolves.toBe(VaultScanResults.COMPLETED);
+            expect(scan.log).not.toHaveBeenCalledWith(error, LOG_LEVEL_VERBOSE);
+            await vi.runAllTimersAsync();
+
+            expect(scan.kv.set).toHaveBeenCalledWith("fileStatusMap", expect.any(Object));
+            expect(scan.log.mock.calls.filter(([message]) => message === error)).toEqual([[error, LOG_LEVEL_VERBOSE]]);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it.each(["storage", "database"] as const)(
+        "keeps the replacement store untouched when a %s deletion finishes after a database switch",
+        async (side) => {
+            vi.useFakeTimers();
+            try {
+                const path = "deleted.md";
+                const scan = side === "storage" ? fixture([path]) : fixture([], [path]);
+                const started = promiseWithResolvers<void>();
+                const finish = promiseWithResolvers<boolean>();
+                if (side === "storage") {
+                    scan.deleteFromStorage.mockImplementation(async () => {
+                        started.resolve();
+                        await finish.promise;
+                    });
+                } else {
+                    scan.kv.get.mockImplementation(async (key: string) =>
+                        key === "fileStatusMap" ? { [path]: 10000 } : undefined
+                    );
+                    scan.fileHandler.deleteFileFromDB.mockImplementation(() => {
+                        started.resolve();
+                        return finish.promise;
+                    });
+                }
+                const options = side === "storage" ? { extraOnRemote: ExtraOnRemote.DELETE_LOCAL_MISSING } : {};
+                const outcome = scan.begin(false, options);
+                await started.promise;
+
+                const replacement = { get: vi.fn(), set: vi.fn() };
+                scan.replace(makeDatabase(), true);
+                scan.replaceKV(replacement);
+                finish.resolve(true);
+                await expect(outcome).resolves.toBe(VaultScanResults.FAILED);
+                await vi.runAllTimersAsync();
+
+                expect(replacement.set).not.toHaveBeenCalled();
+            } finally {
+                vi.useRealTimers();
+            }
+        }
+    );
+
     it("offers a metadata read failure to the current owner without falling through to storage writes", async () => {
         const paths = ["unreadable.md", "healthy.md"];
         const scan = fixture(paths, paths);
@@ -396,9 +465,10 @@ describe("offline scan database readiness", () => {
         const scan = fixture(paths);
         scan.fileHandler.storeFileToDB.mockRejectedValue(new Error("synthetic failure"));
 
-        await expect(scan.begin()).resolves.toBe(VaultScanResults.COMPLETED_WITH_FILE_FAILURES);
+        await expect(scan.begin(true)).resolves.toBe(VaultScanResults.COMPLETED_WITH_FILE_FAILURES);
         const notices = scan.log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE);
         expect(notices).toEqual([
+            ["Initialising", LOG_LEVEL_NOTICE, "syncAll"],
             [
                 expect.stringContaining(
                     "Synchronisation completed: 4 files processed (0 completed, 0 skipped, 4 failed)"
@@ -412,7 +482,7 @@ describe("offline scan database readiness", () => {
                 expect.stringContaining(`Offline scan failed to synchronise ${path}`),
                 LOG_LEVEL_VERBOSE
             );
-            expect(notices[0][0]).not.toContain(path);
+            expect(notices.every(([message]) => !String(message).includes(path))).toBe(true);
         }
     });
 });

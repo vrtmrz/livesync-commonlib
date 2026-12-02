@@ -45,7 +45,7 @@ The tables below cover only paths which remain after identity validation, the ho
 ### Database availability
 
 Both `performFullScan` and `synchroniseAllFilesBetweenDBandStorage` capture
-the selected database through `database.databaseUse`. They wait for readiness
+the selected database through `database.readiness`. They wait for readiness
 before starting local database work and admitting each file pair. File
 operations already admitted may settle. Readiness can pause a scan between an
 equal-time metadata check and its fallback. The scanner waits outside the file

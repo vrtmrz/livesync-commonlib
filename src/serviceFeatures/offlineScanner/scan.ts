@@ -148,6 +148,11 @@ export async function processFilePair(
  */
 type FilePairContext = { options: FullScanOptions; scan?: ScanFileOperations };
 
+/** Allow last-seen writes for standalone calls or while the scan's physical owner remains current. */
+function canPersistLastSeen(scan: ScanFileOperations | undefined): boolean {
+    return scan?.isOwnerCurrent() ?? true;
+}
+
 /**
  * Reconcile an admitted pair and record the completed observations for its backing store.
  * @returns Whether the pair completed, was skipped, or failed.
@@ -170,7 +175,7 @@ async function processFilePairWithContext(
     const fileMapKey = convertCase(host.services.setting.currentSettings(), canonicalPath);
 
     if (file) {
-        updateFileMTimeInMap(host, fileMapKey, file.stat.mtime);
+        updateFileMTimeInMap(host, log, fileMapKey, file.stat.mtime);
     }
 
     if (doc && (doc._conflicts?.length ?? 0) > 0) {
@@ -205,8 +210,8 @@ async function processFilePairWithContext(
                     throw new Error(`Missing database entry for ${path}`);
                 }
                 const updateStorageResult = await updateToStorageWithContext(host, log, LOG_LEVEL_INFO, doc, context);
-                if (updateStorageResult === FilePairProcessResults.COMPLETED && scan?.isOwnerCurrent() !== false) {
-                    updateFileMTimeInMap(host, fileMapKey, doc.mtime);
+                if (updateStorageResult === FilePairProcessResults.COMPLETED && canPersistLastSeen(scan)) {
+                    updateFileMTimeInMap(host, log, fileMapKey, doc.mtime);
                 }
                 return updateStorageResult;
             case "sync-newer":
@@ -221,8 +226,8 @@ async function processFilePairWithContext(
                     doc,
                     context
                 );
-                if (syncResult === FilePairProcessResults.COMPLETED && scan?.isOwnerCurrent() !== false) {
-                    updateFileMTimeInMap(host, fileMapKey, Math.max(file.stat.mtime, doc.mtime));
+                if (syncResult === FilePairProcessResults.COMPLETED && canPersistLastSeen(scan)) {
+                    updateFileMTimeInMap(host, log, fileMapKey, Math.max(file.stat.mtime, doc.mtime));
                 }
                 return syncResult;
             case "delete-local":
@@ -233,8 +238,8 @@ async function processFilePairWithContext(
                 log(`DELETE LOCAL: ${file.path}`, LOG_LEVEL_INFO);
                 await host.serviceModules.storageAccess.delete(file.path, true);
                 fileMaps.delete(fileMapKey);
-                if (scan?.isOwnerCurrent() !== false) {
-                    saveFileStatus(host);
+                if (canPersistLastSeen(scan)) {
+                    saveFileStatus(host, log);
                 }
                 return FilePairProcessResults.COMPLETED;
             case "delete-db": {
@@ -251,8 +256,8 @@ async function processFilePairWithContext(
                 const dbDeleted = await host.serviceModules.fileHandler.deleteFileFromDB(stripAllPrefixes(path));
                 if (dbDeleted) {
                     fileMaps.delete(fileMapKey);
-                    if (scan?.isOwnerCurrent() !== false) {
-                        saveFileStatus(host);
+                    if (canPersistLastSeen(scan)) {
+                        saveFileStatus(host, log);
                     }
                     return FilePairProcessResults.COMPLETED;
                 } else {
@@ -570,7 +575,7 @@ export async function synchroniseFilePairs(
                 log(error, LOG_LEVEL_VERBOSE);
             }
         } else {
-            saveFileStatus(host, true);
+            saveFileStatus(host, log, true);
         }
     });
     return {

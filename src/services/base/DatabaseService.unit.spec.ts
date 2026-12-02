@@ -305,7 +305,7 @@ describe("DatabaseService readiness for use", () => {
 
     it("holds consumers through a fresh foreground check after a second hide", async () => {
         const service = readyDatabaseService();
-        const control = service.databaseUse;
+        const control = service.readiness;
         const use = control.capture();
         await expect(use.runWhenReady(() => true)).resolves.toEqual(ready);
 
@@ -348,7 +348,7 @@ describe("DatabaseService readiness for use", () => {
             this.isReady = true;
             return await initialisation.promise;
         });
-        const control = service.databaseUse;
+        const control = service.readiness;
         const use = control.capture();
         control.hold();
         const operation = vi.fn(() => true);
@@ -369,7 +369,7 @@ describe("DatabaseService readiness for use", () => {
 
     it("shares a reset with foreground and scan consumers without another inspection", async () => {
         const service = readyDatabaseService();
-        const control = service.databaseUse;
+        const control = service.readiness;
         const released = promiseWithResolvers<boolean>();
         vi.spyOn(service.localDatabase, "resetDatabase").mockImplementation(() => released.promise);
         control.hold();
@@ -398,7 +398,7 @@ describe("DatabaseService readiness for use", () => {
         const opening = service.openDatabase(openParameters);
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
 
-        const control = service.databaseUse;
+        const control = service.readiness;
         const use = control.capture();
         const operation = vi.fn(() => true);
         const openingWait = use.runWhenReady(operation);
@@ -437,7 +437,7 @@ describe("DatabaseService readiness for use", () => {
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
         const oldOwner = service.localDatabase;
         const nextOpen = service.openDatabase(openParameters);
-        const control = service.databaseUse;
+        const control = service.readiness;
         if (hidden) {
             control.hold();
         }
@@ -477,7 +477,7 @@ describe("DatabaseService readiness for use", () => {
         const closing = service.closeDatabase();
         await vi.waitFor(() => expect(closePrevious).toHaveBeenCalledOnce());
         const opening = service.openDatabase(openParameters);
-        const use = service.databaseUse.capture();
+        const use = service.readiness.capture();
         const deleting = service.resetDatabase({ cancelPendingUse: true });
 
         expect(use.isCurrent()).toBe(true);
@@ -488,13 +488,13 @@ describe("DatabaseService readiness for use", () => {
         expect(previous.resetDatabase).not.toHaveBeenCalled();
         expect(resetReplacement).not.toHaveBeenCalled();
         expect(service.localDatabase).not.toBe(previous);
-        expect(service.databaseUse.capture()).toBe(use);
+        expect(service.readiness.capture()).toBe(use);
         await expect(use.runWhenReady(() => true)).resolves.toEqual(ready);
     });
 
     it("unblocks existing waiters as unavailable after foreground check failure, until a new successful check", async () => {
         const service = readyDatabaseService();
-        const control = service.databaseUse;
+        const control = service.readiness;
         const use = control.capture();
         control.hold();
         const waiting = use.runWhenReady(() => true);
@@ -512,7 +512,7 @@ describe("DatabaseService readiness for use", () => {
         vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
         await service.openDatabase(openParameters);
         const owner = service.localDatabase;
-        const control = service.databaseUse;
+        const control = service.readiness;
         const use = control.capture();
         const prepareForRecovery = vi.fn(async () => true);
         const params = {
@@ -544,7 +544,7 @@ describe("DatabaseService readiness for use", () => {
             vi.spyOn(LiveSyncLocalDBClass.prototype, "onunload").mockImplementation(() => {});
             vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
             await service.openDatabase(openParameters);
-            const control = service.databaseUse;
+            const control = service.readiness;
             const use = control.capture();
             const operation = promiseWithResolvers<boolean>();
             const admitted = use.runWhenReady(() => operation.promise);

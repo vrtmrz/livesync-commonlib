@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { ContentReadError } from "@lib/common/LSError";
-import type { DocumentID } from "@lib/common/types";
+import { LOG_LEVEL_VERBOSE, type DocumentID } from "@lib/common/types";
 import type { ContentReadResource } from "@lib/interfaces/DatabaseFileAccess";
 import type { DatabaseUse, IDatabaseService } from "@lib/services/base/IService";
 import {
@@ -64,13 +64,14 @@ function readError(path: string, resource: ContentReadResource = "local-database
 function reportingFixture() {
     const state: ScanReadFailureState = {};
     const isOwnerCurrent = vi.fn(() => true);
-    const notifyOwner = vi.fn(async (_error: unknown) => true);
+    const notifyOwner = vi.fn((_error: unknown): Promise<boolean> | undefined => Promise.resolve(true));
     const log = vi.fn();
     const run: RunOnScanDatabase = async (operation) => operation();
     const report = (error: unknown) => reportScanReadFailure(state, error, isOwnerCurrent, notifyOwner, log);
     return {
         report,
         notifyOwner,
+        log,
         isOwnerCurrent,
         runFile: (operation: Parameters<typeof runScannedFile>[4]) =>
             runScannedFile(run, state, isOwnerCurrent, report, operation),
@@ -78,6 +79,32 @@ function reportingFixture() {
 }
 
 describe("offline scan read-failure reporting", () => {
+    it("allows a later read failure to report when the owner has no check for the first one", () => {
+        const scan = reportingFixture();
+        const firstError = readError("first.md");
+        const laterError = readError("later.md");
+        scan.notifyOwner.mockReturnValueOnce(undefined);
+
+        scan.report(firstError);
+        scan.report(laterError);
+
+        expect(scan.notifyOwner.mock.calls).toEqual([[firstError], [laterError]]);
+    });
+
+    it("logs a rejected owner check without scheduling another check for the same failure", async () => {
+        const scan = reportingFixture();
+        const firstError = readError("first.md");
+        const rejected = new Error("Connection check failed");
+        const check = promiseWithResolvers<boolean>();
+        scan.notifyOwner.mockReturnValueOnce(check.promise);
+
+        scan.report(firstError);
+        check.reject(rejected);
+        await vi.waitFor(() => expect(scan.log).toHaveBeenCalledWith(rejected, LOG_LEVEL_VERBOSE));
+        scan.report(readError("later.md"));
+        expect(scan.notifyOwner).toHaveBeenCalledExactlyOnceWith(firstError);
+    });
+
     it("reports only local read failures for the current owner", () => {
         const scan = reportingFixture();
         const local = readError("local.md");

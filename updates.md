@@ -8,7 +8,7 @@
 
 ### Compatibility
 
-- Hosts that implement `IDatabaseService` directly must supply the [`databaseUse` consumer readiness contract](docs/database-lifecycle.md#consumer-readiness). Return the same reference from `databaseUse.capture()` while the database selection is current. Hosts using the standard `DatabaseService` inherit this behaviour.
+- Hosts that implement `IDatabaseService` directly must supply the [`readiness` consumer readiness contract](docs/database-lifecycle.md#consumer-readiness). Return the same reference from `readiness.capture()` while the database selection is current. Hosts using the standard `DatabaseService` inherit this behaviour.
 
 ## 0.8.1
 

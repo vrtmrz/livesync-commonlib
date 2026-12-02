@@ -972,7 +972,7 @@ describe("ordinary scanner with the real deletion handler and revision tree", ()
                         keyValueDB: { kvDB: { get: async (key: string) => persisted.get(key), set } },
                         vault: { ...peer.vault, isValidPath: () => true },
                         database: {
-                            databaseUse: { capture: () => databaseUse },
+                            readiness: { capture: () => databaseUse },
                             get localDatabaseDirect() {
                                 return this.localDatabase;
                             },
