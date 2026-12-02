@@ -3,6 +3,7 @@ import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { ContentReadError } from "@lib/common/LSError";
 import { BASE_IS_NEW, EVEN } from "@lib/common/models/shared.const.symbols";
 import { DEFAULT_SETTINGS, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, type DocumentID } from "@lib/common/types";
+import { DatabaseUseNotifier } from "@lib/services/base/DatabaseUseNotifier";
 import { createServiceContext } from "@lib/services/base/ServiceBase";
 import { performFullScan, VaultScanResults } from "./offlineScanner";
 
@@ -26,22 +27,22 @@ function makeDatabase(paths: string[] = []) {
 function fixture(paths: string[] = [], documents: string[] = []) {
     let files = paths.map(makeFile);
     let owner = makeDatabase(documents);
-    let generation = 1;
-    let ready = Promise.resolve(true);
-    const getReady = vi.fn(() => ready);
+    const databaseUse = new DatabaseUseNotifier({
+        isClosing: () => false,
+        isReady: () => true,
+        isSelectionCurrent: () => true,
+        reportCheckError: vi.fn(),
+    });
+    const runWhenReady = vi.spyOn(databaseUse.capture(), "runWhenReady");
+    const getLocalDatabase = vi.fn(() => owner);
     const onLocalDatabaseError = vi.fn(async (_database: unknown, _error: unknown) => true);
     const database = {
-        get readyForUse() {
-            return getReady();
-        },
-        get databaseUseGeneration() {
-            return generation;
-        },
+        databaseUse,
         get localDatabaseDirect() {
             return owner;
         },
         get localDatabase() {
-            return owner;
+            return getLocalDatabase();
         },
         onLocalDatabaseError,
     };
@@ -95,14 +96,13 @@ function fixture(paths: string[] = [], documents: string[] = []) {
                 strictContentCheck: false,
             }),
         hold: () => {
-            const hold = promiseWithResolvers<boolean>();
-            ready = hold.promise;
-            return hold.resolve;
+            databaseUse.hold();
+            return (ready: boolean) => databaseUse.resume(async () => ready);
         },
         replace: (next: typeof owner, explicit: boolean) => {
             owner = next;
             if (explicit) {
-                generation++;
+                databaseUse.invalidate();
             }
         },
         list: (next: string[]) => {
@@ -112,7 +112,8 @@ function fixture(paths: string[] = [], documents: string[] = []) {
             selectedKV = next;
         },
         owner,
-        getReady,
+        runWhenReady,
+        getLocalDatabase,
         onLocalDatabaseError,
         kv,
         fileHandler,
@@ -129,7 +130,7 @@ describe("offline scan database readiness", () => {
         const outcome = scan.begin();
 
         await vi.waitFor(() =>
-            expect(scan.getReady.mock.calls.length > 0 || scan.kv.get.mock.calls.length > 0).toBe(true)
+            expect(scan.runWhenReady.mock.calls.length > 0 || scan.kv.get.mock.calls.length > 0).toBe(true)
         );
         expect(scan.kv.get).not.toHaveBeenCalled();
         expect(scan.owner.findAllDocs).not.toHaveBeenCalled();
@@ -139,6 +140,42 @@ describe("offline scan database readiness", () => {
         expect(scan.owner.findAllDocs).toHaveBeenCalledOnce();
         expect(scan.kv.set).toHaveBeenCalledWith("initialized", true);
     });
+
+    it.each(["healthy", "new-selection"] as const)(
+        "checks readiness again after the unchanged-Metadata check with a %s database",
+        async (result) => {
+            const path = "equal-time.md";
+            const scan = fixture([path], [path]);
+            const unchanged = promiseWithResolvers<boolean>();
+            scan.compareFileFreshness.mockReturnValue(EVEN);
+            scan.fileHandler.canSkipUnchangedFile.mockReturnValue(unchanged.promise);
+
+            const outcome = scan.begin();
+            await vi.waitFor(() => expect(scan.fileHandler.canSkipUnchangedFile).toHaveBeenCalledOnce());
+            const resume = scan.hold();
+            const admissionsBefore = scan.runWhenReady.mock.calls.length;
+            unchanged.resolve(false);
+
+            await vi.waitFor(() => expect(scan.runWhenReady.mock.calls.length).toBeGreaterThan(admissionsBefore));
+            expect(scan.fileHandler.tryRecordUntrackedFileRevision).not.toHaveBeenCalled();
+            expect(scan.fileHandler.storeFileToDB).not.toHaveBeenCalled();
+
+            if (result === "new-selection") {
+                scan.replace(makeDatabase([path]), true);
+            }
+            await resume(true);
+            if (result === "healthy") {
+                await expect(outcome).resolves.toBe(VaultScanResults.COMPLETED);
+                expect(scan.fileHandler.tryRecordUntrackedFileRevision).toHaveBeenCalledOnce();
+                expect(scan.fileHandler.storeFileToDB).toHaveBeenCalledOnce();
+            } else {
+                await expect(outcome).resolves.toBe(VaultScanResults.FAILED);
+                expect(scan.fileHandler.tryRecordUntrackedFileRevision).not.toHaveBeenCalled();
+                expect(scan.fileHandler.storeFileToDB).not.toHaveBeenCalled();
+                expect(scan.kv.set).not.toHaveBeenCalledWith("initialized", true);
+            }
+        }
+    );
 
     it.each(["healthy", "recovered", "new-selection", "unavailable"] as const)(
         "settles the admitted ten files before continuing a %s database",
@@ -166,11 +203,11 @@ describe("offline scan database readiness", () => {
             await started.promise;
 
             const resume = scan.hold();
-            const readsBeforeHold = scan.getReady.mock.calls.length;
+            const readsBeforeHold = scan.runWhenReady.mock.calls.length;
             finishActive.resolve(true);
             await vi.waitFor(() =>
                 expect(
-                    scan.getReady.mock.calls.length > readsBeforeHold ||
+                    scan.runWhenReady.mock.calls.length > readsBeforeHold ||
                         scan.fileHandler.storeFileToDB.mock.calls.length > 10
                 ).toBe(true)
             );
@@ -181,10 +218,12 @@ describe("offline scan database readiness", () => {
                 scan.list(["new-file.md"]);
                 scan.replace(nextOwner, result === "new-selection");
             }
-            const checksBeforeResume = scan.getReady.mock.calls.length;
+            const readsBeforeResume = scan.getLocalDatabase.mock.calls.length;
             resume(result !== "unavailable");
             if (result === "recovered") {
-                await vi.waitFor(() => expect(scan.getReady.mock.calls.length).toBeGreaterThan(checksBeforeResume));
+                await vi.waitFor(() =>
+                    expect(scan.getLocalDatabase.mock.calls.length).toBeGreaterThan(readsBeforeResume)
+                );
                 expect(scan.getFiles).toHaveBeenCalledOnce();
                 expect(scan.fileHandler.storeFileToDB).toHaveBeenCalledTimes(10);
                 finishTenth.resolve(true);

@@ -44,15 +44,16 @@ The tables below cover only paths which remain after identity validation, the ho
 
 ### Database availability
 
-Both `performFullScan` and `synchroniseAllFilesBetweenDBandStorage` wait for
-`database.readyForUse` before local database work and before admitting each
-file pair. File operations already admitted may settle. Readiness can pause a
-scan between an equal-time metadata check and its fallback. The scanner waits
-outside the file handler's document lock.
+Both `performFullScan` and `synchroniseAllFilesBetweenDBandStorage` capture
+the selected database through `database.databaseUse`. They wait for readiness
+before starting local database work and admitting each file pair. File
+operations already admitted may settle. Readiness can pause a scan between an
+equal-time metadata check and its fallback. The scanner waits outside the file
+handler's document lock.
 
 The scan stays tied to its original database selection. If recovery replaces
 the connection for the same selection, the scan discards its old listings and
-builds a new plan once with the original options. Explicit close, reset,
+collects them again once with the original options. Explicit close, reset,
 or selection change cancels the old request. An unavailable database or a
 second replacement also returns `false`, without marking initialisation
 complete. The host owns connection confirmation, reopening, and any recovery

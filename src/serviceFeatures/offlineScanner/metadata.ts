@@ -11,7 +11,7 @@ import {
     type AnyEntry,
 } from "@lib/common/types";
 import { isAnyNote } from "@lib/common/utils";
-import type { ScanDatabasePlan } from "./database";
+import type { RunOnScanDatabase } from "./database";
 import { shouldBeIgnored } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IPathService } from "@lib/services/base/IService";
@@ -437,8 +437,15 @@ export async function repairMetadataDocumentIdentity(
  */
 export async function collectDeletedFiles(
     host: NecessaryServices<"setting" | "database" | "path", never>,
+    log: LogFunction
+): Promise<void> {
+    return await collectDeletedFilesWithRunner(host, log);
+}
+
+export async function collectDeletedFilesWithRunner(
+    host: NecessaryServices<"setting" | "database" | "path", never>,
     log: LogFunction,
-    plan?: ScanDatabasePlan
+    runOnDatabase?: RunOnScanDatabase
 ): Promise<void> {
     const limitDays = host.services.setting.currentSettings().automaticallyDeleteMetadataOfDeletedFiles;
     if (limitDays <= 0) return;
@@ -483,7 +490,7 @@ export async function collectDeletedFiles(
         const delDoc = v.doc;
         delDoc._deleted = true;
         const expire = () => database.putRaw(delDoc);
-        await (plan ? plan.run(expire) : expire());
+        await (runOnDatabase ? runOnDatabase(expire) : expire());
     }
     log(`Checking expired file history done`);
 }

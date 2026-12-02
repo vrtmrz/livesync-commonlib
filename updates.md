@@ -8,7 +8,7 @@
 
 ### Compatibility
 
-- Hosts that implement `IDatabaseService` directly must implement the [consumer readiness contract](docs/database-lifecycle.md#consumer-readiness), including `readyForUse`, `databaseUseGeneration`, `holdForUse()`, `resumeForUse()`, and `stopForUse()`. Return the same `readyForUse` promise while readiness is unchanged so that waiting scans can recognise the current state. Hosts using the standard `DatabaseService` inherit this behaviour.
+- Hosts that implement `IDatabaseService` directly must supply the [`databaseUse` consumer readiness contract](docs/database-lifecycle.md#consumer-readiness). Return the same reference from `databaseUse.capture()` while the database selection is current. Hosts using the standard `DatabaseService` inherit this behaviour.
 
 ## 0.8.1
 

@@ -16,7 +16,13 @@ import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
 import { VaultScanResults, type VaultScanResult } from "@lib/services/base/VaultScanResult";
-import { runOfflineScan, ScanInterrupted, type ScanDatabasePlan } from "./database";
+import {
+    runOfflineScan,
+    ScanInterruptedError,
+    type RunOnScanDatabase,
+    type ScanAttemptContext,
+    type ScanFileOperations,
+} from "./database";
 import { getPathFromEntry, convertCase } from "./paths";
 import {
     fileStatus,
@@ -30,8 +36,8 @@ import {
     collectFilesOnStorage,
     collectDatabaseFiles,
     updateToDatabase,
-    updateToStorage,
-    syncStorageAndDatabase,
+    updateToStorageWithContext,
+    syncStorageAndDatabaseWithContext,
 } from "./files";
 import {
     FullScanModes,
@@ -85,7 +91,7 @@ function shouldDeleteLocalWhenRemoteDeleted(options: FullScanOptions): boolean {
  * @param state - Classified storage/database presence and deletion state.
  * @param options - Scan mode and explicit extra-file policies.
  * @returns The ordinary action for this policy combination.
- * @remarks Guarded deletion recovery is selected separately by the scan plan;
+ * @remarks Guarded deletion recovery is selected separately from this action matrix;
  * this matrix retains its established explicit extra-file policies.
  */
 export function resolveFilePairAction(state: FilePairState, options: FullScanOptions): FilePairAction {
@@ -131,9 +137,20 @@ export async function processFilePair(
     host: NecessaryServices<"setting" | "vault" | "path" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
     pair: FilePair,
-    options: FullScanOptions,
-    plan?: ScanDatabasePlan
+    options: FullScanOptions
 ): Promise<FilePairProcessResult> {
+    return await processFilePairWithContext(host, log, pair, { options });
+}
+
+type FilePairContext = { options: FullScanOptions; scan?: ScanFileOperations };
+
+async function processFilePairWithContext(
+    host: NecessaryServices<"setting" | "vault" | "path" | "keyValueDB", "storageAccess" | "fileHandler">,
+    log: LogFunction,
+    pair: FilePair,
+    context: FilePairContext
+): Promise<FilePairProcessResult> {
+    const { options, scan } = context;
     const fileMaps = fileStatus(host).map;
     const { file, doc } = pair;
     const canonicalPath = doc ? getPathFromEntry(host, doc) : file?.path;
@@ -178,8 +195,8 @@ export async function processFilePair(
                 if (!doc) {
                     throw new Error(`Missing database entry for ${path}`);
                 }
-                const updateStorageResult = await updateToStorage(host, log, LOG_LEVEL_INFO, doc, options, plan);
-                if (updateStorageResult === FilePairProcessResults.COMPLETED && plan?.isCurrent() !== false) {
+                const updateStorageResult = await updateToStorageWithContext(host, log, LOG_LEVEL_INFO, doc, context);
+                if (updateStorageResult === FilePairProcessResults.COMPLETED && scan?.isOwnerCurrent() !== false) {
                     updateFileMTimeInMap(host, fileMapKey, doc.mtime);
                 }
                 return updateStorageResult;
@@ -187,8 +204,15 @@ export async function processFilePair(
                 if (!file || !doc) {
                     throw new Error(`Cannot compare freshness for ${path}`);
                 }
-                const syncResult = await syncStorageAndDatabase(host, log, file, LOG_LEVEL_INFO, doc, options, plan);
-                if (syncResult === FilePairProcessResults.COMPLETED && plan?.isCurrent() !== false) {
+                const syncResult = await syncStorageAndDatabaseWithContext(
+                    host,
+                    log,
+                    file,
+                    LOG_LEVEL_INFO,
+                    doc,
+                    context
+                );
+                if (syncResult === FilePairProcessResults.COMPLETED && scan?.isOwnerCurrent() !== false) {
                     updateFileMTimeInMap(host, fileMapKey, Math.max(file.stat.mtime, doc.mtime));
                 }
                 return syncResult;
@@ -200,7 +224,7 @@ export async function processFilePair(
                 log(`DELETE LOCAL: ${file.path}`, LOG_LEVEL_INFO);
                 await host.serviceModules.storageAccess.delete(file.path, true);
                 fileMaps.delete(fileMapKey);
-                if (plan?.isCurrent() !== false) {
+                if (scan?.isOwnerCurrent() !== false) {
                     saveFileStatus(host);
                 }
                 return FilePairProcessResults.COMPLETED;
@@ -218,14 +242,14 @@ export async function processFilePair(
                 const dbDeleted = await host.serviceModules.fileHandler.deleteFileFromDB(stripAllPrefixes(path));
                 if (dbDeleted) {
                     fileMaps.delete(fileMapKey);
-                    if (plan?.isCurrent() !== false) {
+                    if (scan?.isOwnerCurrent() !== false) {
                         saveFileStatus(host);
                     }
                     return FilePairProcessResults.COMPLETED;
                 } else {
                     log(
                         `DELETE DATABASE did not delete ${path}; keeping last-seen record to avoid resurrecting the file`,
-                        plan ? LOG_LEVEL_VERBOSE : LOG_LEVEL_NOTICE
+                        scan?.failureLogLevel ?? LOG_LEVEL_NOTICE
                     );
                     return FilePairProcessResults.FAILED;
                 }
@@ -235,11 +259,11 @@ export async function processFilePair(
                 return FilePairProcessResults.SKIPPED;
         }
     } catch (error) {
-        if (error instanceof ScanInterrupted) {
+        if (error instanceof ScanInterruptedError) {
             throw error;
         }
-        plan?.reportReadFailure(error);
-        log(`Error processing ${path} with action ${action}`, plan ? LOG_LEVEL_VERBOSE : LOG_LEVEL_NOTICE);
+        scan?.reportReadFailure(error);
+        log(`Error processing ${path} with action ${action}`, scan?.failureLogLevel ?? LOG_LEVEL_NOTICE);
         log(error, LOG_LEVEL_VERBOSE);
         return FilePairProcessResults.FAILED;
     }
@@ -263,9 +287,9 @@ export async function synchroniseAllFilesBetweenDBandStorage(
     _errorManager: UnresolvedErrorManager,
     options: FullScanOptions
 ): Promise<VaultScanResult> {
-    return await runOfflineScan(host, log, async (plan) => {
-        const outcome = await synchroniseFilePairs(host, log, options, plan);
-        return await plan.run(() => {
+    return await runOfflineScan(host, log, async (attempt) => {
+        const outcome = await synchroniseFilePairs(host, log, options, attempt);
+        return await attempt.runOnDatabase(() => {
             outcome.report();
             return outcome.result;
         });
@@ -282,10 +306,10 @@ async function collectScanPairs(
     settings: ObsidianLiveSyncSettings,
     log: LogFunction,
     showingNotice: boolean,
-    plan: ScanDatabasePlan
+    run: RunOnScanDatabase
 ): Promise<FilePair[]> {
     const { storageFileNameMap, storageFileNameCI2CS } = await collectFilesOnStorage(host, settings, log);
-    const { databaseFileNameMap, databaseFileNameCI2CS, quarantinedFileNamesLC } = await plan.run(() =>
+    const { databaseFileNameMap, databaseFileNameCI2CS, quarantinedFileNamesLC } = await run(() =>
         collectDatabaseFiles(host, settings, log, showingNotice)
     );
 
@@ -362,6 +386,60 @@ async function planDeletionRecovery(
     return { enabled, recoveries, cleanup, maintenanceFailures };
 }
 
+type ScanProgress = {
+    total: number;
+    showingNotice: boolean;
+    processed: number;
+    completed: number;
+    skipped: number;
+    failed: number;
+};
+
+function recordFilePairResult(
+    progress: ScanProgress,
+    result: FilePairProcessResult,
+    path: string,
+    log: LogFunction
+): void {
+    progress.processed++;
+    switch (result) {
+        case FilePairProcessResults.COMPLETED:
+            progress.completed++;
+            break;
+        case FilePairProcessResults.SKIPPED:
+            progress.skipped++;
+            break;
+        case FilePairProcessResults.FAILED:
+            progress.failed++;
+            log(
+                `Offline scan failed to synchronise ${path} between storage and the local database; this path remains eligible for a later scan.`,
+                LOG_LEVEL_VERBOSE
+            );
+            break;
+    }
+    if (progress.processed % 25 === 0) {
+        log(
+            `Processing: ${progress.processed}/${progress.total}`,
+            progress.showingNotice ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO,
+            "syncAll"
+        );
+    }
+}
+
+function getScanResult(
+    failedCount: number,
+    maintenanceFailures: number,
+    continueOnFileFailure?: boolean
+): VaultScanResult {
+    if (failedCount === 0 && maintenanceFailures === 0) {
+        return VaultScanResults.COMPLETED;
+    }
+    if (continueOnFileFailure === true) {
+        return VaultScanResults.COMPLETED_WITH_FILE_FAILURES;
+    }
+    return VaultScanResults.FAILED;
+}
+
 /**
  * Finish interrupted cleanup before reconciling the remaining collected pairs.
  * @returns The existing aggregate scan result, including bookkeeping failures.
@@ -372,31 +450,37 @@ export async function synchroniseFilePairs(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
     options: FullScanOptions,
-    databasePlan: ScanDatabasePlan
+    { runOnDatabase, runFile }: ScanAttemptContext
 ): Promise<{ result: VaultScanResult; report: () => void }> {
     const settings = host.services.setting.currentSettings();
     const showingNotice = options.showingNotice ?? false;
-    await databasePlan.run(() => loadFileStatus(host));
+    await runOnDatabase(() => loadFileStatus(host));
     const fileMaps = fileStatus(host).map;
-    const pairs = await collectScanPairs(host, settings, log, showingNotice, databasePlan);
+    const pairs = await collectScanPairs(host, settings, log, showingNotice, runOnDatabase);
 
     log(`Total files to synchronise: ${pairs.length}`, LOG_LEVEL_VERBOSE, "syncAll");
-    let completedCount = 0;
-    let skippedCount = 0;
-    let failedCount = 0;
-    let processedCount = 0;
+    const progress: ScanProgress = {
+        total: pairs.length,
+        showingNotice,
+        processed: 0,
+        completed: 0,
+        skipped: 0,
+        failed: 0,
+    };
     const handler = host.serviceModules.fileHandler;
-    const plan = await databasePlan.run(() => planDeletionRecovery(host, pairs, options, log));
-    const { enabled, recoveries, cleanup } = plan;
-    let maintenanceFailures = plan.maintenanceFailures;
+    const deletionRecovery = await runOnDatabase(() => planDeletionRecovery(host, pairs, options, log));
+    const { enabled, recoveries, cleanup } = deletionRecovery;
+    let maintenanceFailures = deletionRecovery.maintenanceFailures;
     let recoveryApplied = 0;
     let recoveryDeferred = 0;
     let recoveryPending = 0;
     // Finish previously interrupted cleanup before admitting new physical removals.
     const phases = [cleanup, pairs.filter((pair) => !cleanup.has(pair))];
-    const processPair = async (e: FilePair, filePlan: ScanDatabasePlan): Promise<FilePairProcessResult> => {
-        if (!recoveries.has(e) && !cleanup.has(e)) return await processFilePair(host, log, e, options, filePlan);
-        // The plan may outlive a settings change, so recheck suspension before each attempt.
+    const processPair = async (e: FilePair, fileOperations: ScanFileOperations): Promise<FilePairProcessResult> => {
+        if (!recoveries.has(e) && !cleanup.has(e)) {
+            return await processFilePairWithContext(host, log, e, { options, scan: fileOperations });
+        }
+        // The deletion recovery plan may outlive a settings change, so recheck suspension before each attempt.
         if (!options.ignoreSuspending && host.services.setting.currentSettings().suspendFileWatching) {
             return FilePairProcessResults.SKIPPED;
         }
@@ -417,66 +501,42 @@ export async function synchroniseFilePairs(
             const detail = result.warning ? `${result.reason}; ${result.warning}` : result.reason;
             log(`Deletion recovery ${result.status}: ${e.doc!.path} (${detail})`, LOG_LEVEL_VERBOSE);
             if (result.error) {
-                databasePlan.reportReadFailure(result.error);
+                fileOperations.reportReadFailure(result.error);
                 log(result.error, LOG_LEVEL_VERBOSE);
             }
         }
         if (result.status === "failed") return FilePairProcessResults.FAILED;
         return result.status === "deferred" ? FilePairProcessResults.SKIPPED : FilePairProcessResults.COMPLETED;
     };
-    let interruption: ScanInterrupted | undefined;
+    let interruption: ScanInterruptedError | undefined;
+    const synchronisePair = async (pair: FilePair) => {
+        const path = pair.file?.path ?? pair.doc!.path;
+        let result: FilePairProcessResult;
+        try {
+            result = await runFile((fileOperations) => processPair(pair, fileOperations));
+        } catch (error) {
+            if (error instanceof ScanInterruptedError) {
+                interruption ??= error;
+                return;
+            }
+            log(`Error while synchronising ${path}`, LOG_LEVEL_VERBOSE);
+            log(error, LOG_LEVEL_VERBOSE);
+            result = FilePairProcessResults.FAILED;
+        }
+        recordFilePairResult(progress, result, path, log);
+    };
+
+    // Stop admission on interruption and wait for admitted work to drain before retrying.
+    const isCancelled = () => interruption !== undefined;
     for (const phase of phases) {
-        await withScope(undefined, (parent) => {
-            const iterationScope = {
-                ...parent,
-                // The first interruption stops admission. Scoped iteration drains admitted work and cleanup.
-                isCancelled: () => interruption !== undefined,
-            };
-            return forEachInScope(iterationScope, phase, { concurrency: 10 }, async (pair) => {
-                const path = pair.file?.path ?? pair.doc!.path;
-                let result: FilePairProcessResult;
-                try {
-                    result = await databasePlan.runFile((filePlan) => processPair(pair, filePlan));
-                } catch (error) {
-                    if (error instanceof ScanInterrupted) {
-                        interruption ??= error;
-                        return;
-                    }
-                    databasePlan.reportReadFailure(error);
-                    log(`Error while synchronising ${path}`, LOG_LEVEL_VERBOSE);
-                    log(error, LOG_LEVEL_VERBOSE);
-                    result = FilePairProcessResults.FAILED;
-                }
-                processedCount++;
-                switch (result) {
-                    case FilePairProcessResults.COMPLETED:
-                        completedCount++;
-                        break;
-                    case FilePairProcessResults.SKIPPED:
-                        skippedCount++;
-                        break;
-                    case FilePairProcessResults.FAILED:
-                        failedCount++;
-                        log(
-                            `Offline scan failed to synchronise ${path} between storage and the local database; this path remains eligible for a later scan.`,
-                            LOG_LEVEL_VERBOSE
-                        );
-                        break;
-                }
-                if (processedCount % 25 === 0) {
-                    log(
-                        `Processing: ${processedCount}/${pairs.length}`,
-                        showingNotice ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO,
-                        "syncAll"
-                    );
-                }
-            });
-        });
+        await withScope(undefined, (parent) =>
+            forEachInScope({ ...parent, isCancelled }, phase, { concurrency: 10 }, synchronisePair)
+        );
         if (interruption) {
             throw interruption;
         }
     }
-    await databasePlan.run(async () => {
+    await runOnDatabase(async () => {
         if (enabled) {
             // Commit the combined map once after both phases; a failed write leaves the scan incomplete.
             try {
@@ -493,24 +553,18 @@ export async function synchroniseFilePairs(
             saveFileStatus(host, true);
         }
     });
-    const result =
-        failedCount === 0 && maintenanceFailures === 0
-            ? VaultScanResults.COMPLETED
-            : options.continueOnFileFailure === true
-              ? VaultScanResults.COMPLETED_WITH_FILE_FAILURES
-              : VaultScanResults.FAILED;
     return {
-        result,
+        result: getScanResult(progress.failed, maintenanceFailures, options.continueOnFileFailure),
         report() {
             log(
-                `Synchronisation completed: ${processedCount} files processed (${completedCount} completed, ${skippedCount} skipped, ${failedCount} failed)`,
-                showingNotice || failedCount > 0 ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO,
+                `Synchronisation completed: ${progress.processed} files processed (${progress.completed} completed, ${progress.skipped} skipped, ${progress.failed} failed)`,
+                showingNotice || progress.failed > 0 ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO,
                 "syncAll"
             );
             if (enabled) {
                 log(
                     `Deletion recovery: ${recoveryApplied} applied, ${recoveryDeferred} deferred, ${recoveryPending} cleanup pending`,
-                    showingNotice && failedCount === 0 ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
+                    showingNotice && progress.failed === 0 ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
                 );
             }
         },

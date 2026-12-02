@@ -1,7 +1,7 @@
 import { isLocalDatabaseReadError } from "@lib/common/LSError";
-import { LOG_LEVEL_VERBOSE } from "@lib/common/types";
+import { LOG_LEVEL_VERBOSE, type LOG_LEVEL } from "@lib/common/types";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
-import type { IDatabaseService } from "@lib/services/base/IService";
+import type { DatabaseUse, IDatabaseService } from "@lib/services/base/IService";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import { VaultScanResults, type VaultScanResult } from "@lib/services/base/VaultScanResult";
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
@@ -10,7 +10,9 @@ import { FilePairProcessResults, type FilePairProcessResult } from "./types";
 
 type DatabaseOwner = IDatabaseService["localDatabase"];
 
-export class ScanInterrupted extends Error {
+export class ScanInterruptedError extends Error {
+    override readonly name = "ScanInterruptedError";
+
     constructor(readonly reason: "unavailable" | "replaced") {
         super(
             reason === "replaced" ? "The scan database connection was replaced." : "The scan database is unavailable."
@@ -18,122 +20,174 @@ export class ScanInterrupted extends Error {
     }
 }
 
-export interface ScanDatabasePlan {
-    /** Start an operation only while the connection which supplied the plan remains usable. */
-    run<T>(operation: () => T | Promise<T>): Promise<T>;
-    /** Admit a file and recognise successful work after an earlier report. */
-    runFile(operation: (pairPlan: ScanDatabasePlan) => Promise<FilePairProcessResult>): Promise<FilePairProcessResult>;
-    /** Recognise a verified Metadata read even when the pair needs no reconciliation. */
+export type RunOnScanDatabase = <T>(operation: () => T | Promise<T>) => Promise<T>;
+export type ReportScanReadFailure = (error: unknown) => void;
+
+export interface ScanFileOperations {
+    /** Check readiness again before a follow-up operation, outside the document lock. */
+    runOnDatabase: RunOnScanDatabase;
+    /** Confirm that last-seen bookkeeping still belongs to this scan. */
+    isOwnerCurrent(): boolean;
+    reportReadFailure: ReportScanReadFailure;
     recordVerifiedMetadata?(): void;
-    /** Check the owner of an admitted operation's bookkeeping without waiting for recovery. */
-    isCurrent(): boolean;
-    /** Share an individual local read failure with the database owner. */
-    reportReadFailure(error: unknown): void;
+    failureLogLevel: LOG_LEVEL;
 }
 
-async function withReadyDatabase<T>(
-    database: IDatabaseService,
-    generation: number,
-    operation: (owner: DatabaseOwner) => T | Promise<T>,
-    expectedOwner?: DatabaseOwner
-): Promise<T> {
-    while (database.databaseUseGeneration === generation) {
-        const ready = database.readyForUse;
-        if (!(await ready) || database.databaseUseGeneration !== generation) {
-            break;
-        }
-        // A new hold may have started after the previous wait resolved.
-        if (ready !== database.readyForUse) {
-            continue;
-        }
-        const owner = database.localDatabase;
-        if (expectedOwner && owner !== expectedOwner) {
-            throw new ScanInterrupted("replaced");
-        }
-        return await operation(owner);
+type ScanFileOperation = (operations: ScanFileOperations) => Promise<FilePairProcessResult>;
+type RunScanFile = (operation: ScanFileOperation) => Promise<FilePairProcessResult>;
+
+export type ScanAttemptContext = {
+    runOnDatabase: RunOnScanDatabase;
+    runFile: RunScanFile;
+};
+
+type OfflineScan = (attempt: ScanAttemptContext) => Promise<VaultScanResult>;
+
+async function runWhenScanDatabaseReady<T>(use: DatabaseUse, operation: () => T | Promise<T>): Promise<T> {
+    const result = await use.runWhenReady(operation);
+    if (!result.ready) {
+        throw new ScanInterruptedError("unavailable");
     }
-    throw new ScanInterrupted("unavailable");
+    return result.value;
 }
 
-function createScanDatabasePlan(
-    database: IDatabaseService,
-    generation: number,
+export function runWhenScanOwnerReady<T>(
+    use: DatabaseUse,
+    database: Pick<IDatabaseService, "localDatabase">,
     owner: DatabaseOwner,
-    log: LogFunction
-) {
-    let reportedReadFailure: { settled: boolean } | undefined;
-    const plan: ScanDatabasePlan = {
-        run: (operation) => withReadyDatabase(database, generation, operation, owner),
-        runFile: (operation) =>
-            plan.run(async () => {
-                const earlierReport = reportedReadFailure;
-                if (!earlierReport) {
-                    return await operation(plan);
-                }
-                const rearmReadFailureReport = () => {
-                    // Only work newly admitted after the report may permit another probe.
-                    if (earlierReport.settled && reportedReadFailure === earlierReport && plan.isCurrent()) {
-                        reportedReadFailure = undefined;
-                    }
-                };
-                const result = await operation({ ...plan, recordVerifiedMetadata: rearmReadFailureReport });
-                if (result === FilePairProcessResults.COMPLETED) {
-                    rearmReadFailureReport();
-                }
-                return result;
-            }),
-        isCurrent: () => database.databaseUseGeneration === generation && database.localDatabaseDirect === owner,
-        reportReadFailure(error) {
-            if (
-                reportedReadFailure ||
-                !plan.isCurrent() ||
-                !isLocalDatabaseReadError(error) ||
-                !database.onLocalDatabaseError
-            ) {
-                return;
-            }
-            const report = { settled: false };
-            reportedReadFailure = report;
-            // The host owns confirmation and enters the shared hold synchronously.
-            // The failed file returns so the scanner can drain admitted operations.
-            void database
-                .onLocalDatabaseError(owner, error)
-                .then(() => {
-                    report.settled = true;
-                })
-                .catch((reportError) => log(reportError, LOG_LEVEL_VERBOSE));
-        },
-    };
-    return plan;
+    operation: () => T | Promise<T>
+): Promise<T> {
+    return runWhenScanDatabaseReady(use, () => {
+        if (database.localDatabase !== owner) {
+            throw new ScanInterruptedError("replaced");
+        }
+        return operation();
+    });
 }
 
-/** Keep the request tied to its initial selection and rebuild a replaced connection's plan once. */
+type ReadFailureReport = { settled: boolean };
+export type ScanReadFailureState = { report?: ReadFailureReport };
+
+export function reportScanReadFailure(
+    state: ScanReadFailureState,
+    error: unknown,
+    isOwnerCurrent: () => boolean,
+    notifyOwner: (error: unknown) => Promise<boolean> | undefined,
+    log: LogFunction
+): void {
+    if (state.report || !isLocalDatabaseReadError(error) || !isOwnerCurrent()) {
+        return;
+    }
+    const report = { settled: false };
+    state.report = report;
+    // The host enters the shared hold synchronously. Let admitted work drain while it checks the connection.
+    const check = notifyOwner(error);
+    if (!check) {
+        state.report = undefined;
+        return;
+    }
+    void check
+        .then(() => {
+            report.settled = true;
+        })
+        .catch((reportError) => log(reportError, LOG_LEVEL_VERBOSE));
+}
+
+function rearmScanReadFailure(
+    state: ScanReadFailureState,
+    earlierReport: ReadFailureReport,
+    isOwnerCurrent: () => boolean
+): void {
+    // Only work newly admitted after this report may permit another probe.
+    if (earlierReport.settled && state.report === earlierReport && isOwnerCurrent()) {
+        state.report = undefined;
+    }
+}
+
+export async function runScannedFile(
+    run: RunOnScanDatabase,
+    state: ScanReadFailureState,
+    isOwnerCurrent: () => boolean,
+    reportReadFailure: ReportScanReadFailure,
+    operation: ScanFileOperation
+): Promise<FilePairProcessResult> {
+    try {
+        return await run(() => processAdmittedFile(run, state, isOwnerCurrent, reportReadFailure, operation));
+    } catch (error) {
+        if (!(error instanceof ScanInterruptedError)) {
+            reportReadFailure(error);
+        }
+        throw error;
+    }
+}
+
+async function processAdmittedFile(
+    run: RunOnScanDatabase,
+    state: ScanReadFailureState,
+    isOwnerCurrent: () => boolean,
+    reportReadFailure: ReportScanReadFailure,
+    operation: ScanFileOperation
+): Promise<FilePairProcessResult> {
+    const earlierReport = state.report;
+    const recordVerifiedMetadata = earlierReport
+        ? () => rearmScanReadFailure(state, earlierReport, isOwnerCurrent)
+        : undefined;
+    const result = await operation({
+        runOnDatabase: run,
+        isOwnerCurrent,
+        reportReadFailure,
+        recordVerifiedMetadata,
+        failureLogLevel: LOG_LEVEL_VERBOSE,
+    });
+    if (result === FilePairProcessResults.COMPLETED) {
+        recordVerifiedMetadata?.();
+    }
+    return result;
+}
+
+async function scanWithOwner(
+    host: NecessaryServices<"keyValueDB", never>,
+    log: LogFunction,
+    use: DatabaseUse,
+    database: IDatabaseService,
+    scan: OfflineScan
+): Promise<VaultScanResult> {
+    const owner = database.localDatabase;
+    const failureState: ScanReadFailureState = {};
+    const run: RunOnScanDatabase = (operation) => runWhenScanOwnerReady(use, database, owner, operation);
+    const isOwnerCurrent = () => use.isCurrent() && database.localDatabaseDirect === owner;
+    const notifyOwner = (error: unknown) => database.onLocalDatabaseError?.(owner, error);
+    const reportReadFailure: ReportScanReadFailure = (error) =>
+        reportScanReadFailure(failureState, error, isOwnerCurrent, notifyOwner, log);
+    const runFile: RunScanFile = (operation) =>
+        runScannedFile(run, failureState, isOwnerCurrent, reportReadFailure, operation);
+    const attempt: ScanAttemptContext = { runOnDatabase: run, runFile };
+    try {
+        return await withLock(fileStatus(host).scanLock, () => run(() => scan(attempt)));
+    } catch (error) {
+        if (error instanceof ScanInterruptedError) {
+            throw error;
+        }
+        // Collection I/O can fail when the owner retires its connection. Recheck outside the scan lock.
+        return await run(() => {
+            throw error;
+        });
+    }
+}
+
+/** Keep the request tied to its initial selection and repeat collection once after connection replacement. */
 export async function runOfflineScan(
     host: NecessaryServices<"database" | "keyValueDB", never>,
     log: LogFunction,
-    scan: (plan: ScanDatabasePlan) => Promise<VaultScanResult>
+    scan: OfflineScan
 ): Promise<VaultScanResult> {
     const database = host.services.database;
-    const generation = database.databaseUseGeneration;
+    const use = database.databaseUse.capture();
     for (let attempt = 0; attempt < 2; attempt++) {
         try {
-            return await withReadyDatabase(database, generation, async (owner) => {
-                const plan = createScanDatabasePlan(database, generation, owner, log);
-                try {
-                    return await withLock(fileStatus(host).scanLock, () => plan.run(() => scan(plan)));
-                } catch (error) {
-                    if (error instanceof ScanInterrupted) {
-                        throw error;
-                    }
-                    // Collection I/O can reject when the owner retires its connection.
-                    // Recheck once outside the scan lock before reporting a collection error.
-                    return await plan.run(() => {
-                        throw error;
-                    });
-                }
-            });
+            return await runWhenScanDatabaseReady(use, () => scanWithOwner(host, log, use, database, scan));
         } catch (error) {
-            if (!(error instanceof ScanInterrupted)) {
+            if (!(error instanceof ScanInterruptedError)) {
                 throw error;
             }
             log(error.message, LOG_LEVEL_VERBOSE);

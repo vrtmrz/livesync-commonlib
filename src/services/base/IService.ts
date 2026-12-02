@@ -172,18 +172,31 @@ export interface DatabaseRecoveryOptions {
     /** Permission from the host's current foreground check. */
     isCurrent?: () => boolean;
 }
+
+export type DatabaseUseResult<T> = { ready: true; value: T } | { ready: false };
+
+export interface DatabaseUse {
+    /** Whether this handle still represents the logical database selection. */
+    isCurrent(): boolean;
+    /** Start an operation when ready. An unavailable or retired selection prevents admission. */
+    runWhenReady<T>(operation: () => T | Promise<T>): Promise<DatabaseUseResult<T>>;
+}
+
+export interface DatabaseUseControl {
+    /** Capture a stable handle for the current logical selection. */
+    capture(): DatabaseUse;
+    hold(): void;
+    /** Check readiness for the current foreground attempt. A new hold invalidates the attempt. */
+    resume(check: (isCurrent: () => boolean) => Promise<boolean>): Promise<boolean>;
+    /** End consumer waits while leaving the physical database available for flushing. */
+    stop(): void;
+}
+
 export interface IDatabaseService {
     localDatabase: LiveSyncLocalDB;
     /** Current physical owner, without constructing a database or throwing before open. */
     readonly localDatabaseDirect: LiveSyncLocalDB | null;
-    /** Changes when explicit lifecycle work invalidates operations against the selected database. */
-    readonly databaseUseGeneration: number;
-    /** Read again at each operation boundary. True allows an attempt against the current database. */
-    readonly readyForUse: Promise<boolean>;
-    holdForUse(): void;
-    resumeForUse(check: (isCurrent: () => boolean) => Promise<boolean>): Promise<boolean>;
-    /** End consumer waits when host shutdown begins, while leaving the physical database available for flushing. */
-    stopForUse(): void;
+    readonly databaseUse: DatabaseUseControl;
     createPouchDBInstance<T extends object>(
         name?: string,
         options?: PouchDB.Configuration.DatabaseConfiguration

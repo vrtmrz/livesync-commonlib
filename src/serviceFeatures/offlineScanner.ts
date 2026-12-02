@@ -4,8 +4,8 @@ import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils";
 import { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
 import { VaultScanResults, type VaultScanOptions, type VaultScanResult } from "@lib/services/base/VaultScanResult";
-import { collectDeletedFiles } from "./offlineScanner/metadata";
-import { runOfflineScan } from "./offlineScanner/database";
+import { collectDeletedFilesWithRunner } from "./offlineScanner/metadata";
+import { runOfflineScan, type ScanAttemptContext } from "./offlineScanner/database";
 import { synchroniseFilePairs } from "./offlineScanner/scan";
 import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
 
@@ -163,35 +163,44 @@ export async function performFullScan(
     if (!canProceedScan(host, errorManager, log, showingNotice, shouldIgnoreSuspending)) {
         return false;
     }
-    return await runOfflineScan(host, log, async (plan) => {
-        log("Opening the key-value database", LOG_LEVEL_VERBOSE);
-        const kvDB = host.services.keyValueDB.kvDB;
-        const isInitialized = (await kvDB.get("initialized")) || false;
+    return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, options, attempt));
+}
 
-        if (showingNotice) {
-            log("Initialising", LOG_LEVEL_NOTICE, "syncAll");
-        }
-        if (isInitialized) {
-            log("Restoring storage state", LOG_LEVEL_VERBOSE);
-            await plan.run(() => host.serviceModules.storageAccess.restoreState());
-        }
+async function scanFullVault(
+    host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
+    log: LogFunction,
+    options: FullScanOptions,
+    attempt: ScanAttemptContext
+): Promise<VaultScanResult> {
+    const { runOnDatabase } = attempt;
+    const showingNotice = options.showingNotice ?? false;
+    log("Opening the key-value database", LOG_LEVEL_VERBOSE);
+    const kvDB = host.services.keyValueDB.kvDB;
+    const isInitialized = (await kvDB.get("initialized")) || false;
 
-        log("Initialising and checking database files");
-        log("Checking deleted files");
-        await plan.run(() => collectDeletedFiles(host, log, plan));
-        const outcome = await synchroniseFilePairs(host, log, options, plan);
+    if (showingNotice) {
+        log("Initialising", LOG_LEVEL_NOTICE, "syncAll");
+    }
+    if (isInitialized) {
+        log("Restoring storage state", LOG_LEVEL_VERBOSE);
+        await runOnDatabase(() => host.serviceModules.storageAccess.restoreState());
+    }
 
-        if (!isInitialized) {
-            await plan.run(() => kvDB.set("initialized", true));
+    log("Initialising and checking database files");
+    log("Checking deleted files");
+    await runOnDatabase(() => collectDeletedFilesWithRunner(host, log, runOnDatabase));
+    const outcome = await synchroniseFilePairs(host, log, options, attempt);
+
+    if (!isInitialized) {
+        await runOnDatabase(() => kvDB.set("initialized", true));
+    }
+    return await runOnDatabase(() => {
+        outcome.report();
+        log("Initialised, now tracking files.", LOG_LEVEL_VERBOSE);
+        if (showingNotice && outcome.result === VaultScanResults.COMPLETED) {
+            log("Initialisation complete.", LOG_LEVEL_NOTICE, "syncAll");
         }
-        return await plan.run(() => {
-            outcome.report();
-            log("Initialised, now tracking files.", LOG_LEVEL_VERBOSE);
-            if (showingNotice && outcome.result === VaultScanResults.COMPLETED) {
-                log("Initialisation complete.", LOG_LEVEL_NOTICE, "syncAll");
-            }
-            return outcome.result;
-        });
+        return outcome.result;
     });
 }
 

@@ -1,3 +1,4 @@
+import type { DatabaseUse } from "@lib/services/base/IService";
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
 import {
@@ -1656,11 +1657,14 @@ describe("normaliseFullScanOptions", () => {
 });
 
 function readyScanDatabase<T>(localDatabase: T) {
+    const use: DatabaseUse = {
+        isCurrent: () => true,
+        runWhenReady: async (operation) => ({ ready: true, value: await operation() }),
+    };
     return {
         localDatabase,
         localDatabaseDirect: localDatabase,
-        readyForUse: Promise.resolve(true),
-        databaseUseGeneration: 0,
+        databaseUse: { capture: () => use },
     };
 }
 
