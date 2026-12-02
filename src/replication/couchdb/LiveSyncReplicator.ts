@@ -111,6 +111,10 @@ import {
     type JoinedDevicesSnapshot,
     type JoinedDevicesStore,
 } from "@lib/replication/joinedDevices.ts";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
+import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
+import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
 
 export type { OwnedCouchDBConnection, RemoteConnectionOpenOptions } from "@lib/services/base/RemoteConnection.ts";
 
@@ -123,6 +127,23 @@ const currentVersionRange: ChunkVersionRange = {
 const selectorOnDemandPull = { selector: { type: { $ne: "leaf" } } };
 const DEFAULT_ONE_SHOT_CONNECTIVITY_TIMEOUT_MS = 60_000;
 const ONE_SHOT_REPLICATION_ALREADY_RUNNING = Symbol("one-shot-replication-already-running");
+const SECURITY_SEED_BYTES = 32;
+
+type DeviceSyncSummaryDocument = DatabaseEntry & { payload: unknown };
+
+function remoteSummaryInstanceId(databaseId: string, milestoneCreated: number): string {
+    const hash = new Sha256();
+    hash.update(JSON.stringify([databaseId, milestoneCreated]));
+    return uint8ArrayToHexString(hash.digestSync());
+}
+
+function assertSummaryWriteAdmission(milestone: EntryMilestoneInfo, deviceId: string): void {
+    const joined = projectJoinedDevices(milestone);
+    const participant = joined.devices.find(({ id }) => id === deviceId);
+    if (!participant || (joined.locked && !participant.accepted)) {
+        throw new Error("The local device is not admitted to write a Device Sync Summary.");
+    }
+}
 
 type SyncProcessingResult =
     | "DONE"
@@ -2141,25 +2162,45 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         return (await this.openOwnedConnection<T>(settings, performSetup)).db;
     }
 
+    private createVaultRemoteLocalDocuments(settings: RemoteDBSettings, db: PouchDB.Database<DatabaseEntry>) {
+        return createVaultRemoteLocalDocuments(db, settings, async () => {
+            // The default local-document format bootstraps encryption. This read never provisions a Seed.
+            const parameters = await this.fetchRemoteDocument(settings, DOCID_SYNC_PARAMETERS, db);
+            if (!parameters || !("pbkdf2salt" in parameters) || typeof parameters.pbkdf2salt !== "string") {
+                throw new Error("The Security Seed is unavailable for remote local documents.");
+            }
+            const seed = base64ToArrayBufferInternalBrowser(parameters.pbkdf2salt);
+            if (seed.byteLength !== SECURITY_SEED_BYTES) {
+                throw new Error("The Security Seed is invalid for remote local documents.");
+            }
+            return new Uint8Array(seed);
+        });
+    }
+
     /**
      * Fetch a document from the remote database directly.
      * @param settings RemoteDBSettings for the connection.
      * @param id Document ID to fetch.
-     * @param db Optional PouchDB instance to use. If provided, it will use this instance instead of creating a new connection (then settings will be ignored).
+     * @param db Optional PouchDB instance to use instead of opening a connection.
+     * @param options Follow the Vault's encryption settings for local documents when requested.
      * @returns The fetched document or false if the document does not exist.
      * @throws {Error} Other errors that may occur during the fetch operation.
      */
     async fetchRemoteDocument<T extends DatabaseEntry>(
         settings: RemoteDBSettings,
         id: string,
-        db?: PouchDB.Database<T>
+        db?: PouchDB.Database<T>,
+        options?: RemoteDocumentOptions
     ): Promise<T | false> {
         const connection = db === undefined ? await this.openOwnedConnection<T>(settings) : undefined;
         const connDB = db ?? connection!.db;
         try {
+            if (options?.followVaultEncryption) {
+                return (await this.createVaultRemoteLocalDocuments(settings, connDB).read<T>(id)) ?? false;
+            }
             return await connDB.get(id);
         } catch (ex: unknown) {
-            if (ex && (ex as { status?: number }).status == 404) {
+            if (!options?.followVaultEncryption && isErrorOfMissingDoc(ex)) {
                 return false;
             }
             throw ex;
@@ -2170,23 +2211,29 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         }
     }
     /**
-     * Puts a document to the remote database directly
+     * Put a document to the remote database directly.
      * @param settings RemoteDBSettings for the connection.
      * @param doc Document to put.
-     * @param db Optional PouchDB instance to use. If provided, it will use this instance instead of creating a new connection (then settings will be ignored).
-     * @returns Response from the remote database or false if an error occurred.
+     * @param db Optional PouchDB instance to use instead of opening a connection.
+     * @param options Follow the Vault's encryption settings for local documents when requested.
+     * @returns Response from the remote database.
      * @throws {Error} If the document could not be put.
      */
     async putRemoteDocument<T extends DatabaseEntry>(
         settings: RemoteDBSettings,
         doc: T,
-        db?: PouchDB.Database<T>
+        db?: PouchDB.Database<T>,
+        options?: RemoteDocumentOptions
     ): Promise<PouchDB.Core.Response> {
-        // The `putRemoteDocument` function may be called to update the salt,
-        // so we cannot skip the setup phase.
-        const connection = db === undefined ? await this.openOwnedConnection<T>(settings, true) : undefined;
+        // The default path also writes synchronisation parameters during remote setup.
+        const connection =
+            db === undefined ? await this.openOwnedConnection<T>(settings, !options?.followVaultEncryption) : undefined;
         const connDB = db ?? connection!.db;
         try {
+            if (options?.followVaultEncryption) {
+                const prepared = await this.createVaultRemoteLocalDocuments(settings, connDB).prepare(doc);
+                return await prepared.write();
+            }
             return await connDB.put(doc);
         } finally {
             if (connection) {
@@ -2453,6 +2500,67 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             throw new Error("The local node identity is unavailable.");
         }
         return nodeId;
+    }
+
+    /** Use the existing remote Milestone without creating a remote or updating membership. */
+    async withDeviceSyncSummaryStore<T>(
+        setting: RemoteDBSettings,
+        use: (session: DeviceSyncSummarySession) => Promise<T>
+    ): Promise<T> {
+        const settings = { ...setting };
+        const local = this.rawDatabase;
+        const deviceId = await this.getOwnJoinedDeviceId();
+        const connection = await this.connectForJoinedDevices(settings);
+        return await this.withRemoteConnection(connection, async (db) => {
+            const readMilestone = () => db.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+            const milestone = await readMilestone();
+            if (!Number.isSafeInteger(milestone.created) || milestone.created <= 0) {
+                throw new Error("The remote Milestone does not identify a database instance.");
+            }
+            const remote = db as PouchDB.Database<EntryDoc> & { id(): Promise<string> };
+            const remoteId = remoteSummaryInstanceId(await remote.id(), milestone.created);
+            const deviceIds = projectJoinedDevices(milestone).devices.map(({ id }) => id);
+            const documents = this.createVaultRemoteLocalDocuments(settings, db);
+
+            const checkCurrentAdmission = async () => {
+                const current = await readMilestone();
+                if (this.rawDatabase !== local || current.created !== milestone.created) {
+                    throw new Error("The local or remote database changed during Device Sync Summary publication.");
+                }
+                assertSummaryWriteAdmission(current, deviceId);
+            };
+            const store: DeviceSyncSummaryStore = {
+                read: async (id) => {
+                    const doc = await documents.read<DeviceSyncSummaryDocument>(id);
+                    if (!doc) {
+                        return undefined;
+                    }
+                    if (!Object.hasOwn(doc, "payload")) {
+                        throw new Error("The Device Sync Summary document has no payload.");
+                    }
+                    return { payload: doc.payload, rev: doc._rev };
+                },
+                prepare: async (id, payload, rev) => {
+                    assertSummaryWriteAdmission(milestone, deviceId);
+                    const doc: DeviceSyncSummaryDocument = { _id: id as DocumentID, _rev: rev, payload };
+                    const prepared = await documents.prepare(doc);
+                    return {
+                        bytes: prepared.bytes,
+                        write: async () => {
+                            await checkCurrentAdmission();
+                            if (!(await prepared.write()).ok) {
+                                throw new Error("The remote Device Sync Summary document was not stored.");
+                            }
+                        },
+                    };
+                },
+                remove: async (id, rev) => {
+                    await checkCurrentAdmission();
+                    await documents.remove(id, rev);
+                },
+            };
+            return await use({ remoteId, deviceId, deviceIds, store });
+        });
     }
 
     async getJoinedDevices(setting: RemoteDBSettings): Promise<JoinedDevicesSnapshot> {

@@ -202,6 +202,11 @@ A feature releases its handler when it unloads. The host dialogue owner remains 
 
 The `/replication` entry includes the `joined-devices` finite resource contract. A provider binds each resource to one settings snapshot; its owner calls `dispose()` in `finally`. `read()` returns recorded device IDs, acceptance, versions, platform, and connection times where available. An absent milestone is explicit. Joined-device operations never initialise a missing CouchDB database. These records do not establish online presence.
 
+A CouchDB provider can also supply the finite `device-sync-summaries` resource. Within `withSession`, use `publishDeviceSyncSummary` to publish the local device's observed branch anchors and `readDeviceSyncSummaries` to read the participants recorded in Milestone. Keep the last verified publication number, database identity, and fingerprint for each participant. A missing or unverifiable Head leaves that participant unknown. Each Chunk reference is positive evidence for one exact Metadata revision. The local cursor applies only to the database that issued it.
+
+A small publication fits in one Head. Larger publications use immutable pages. The owner reads the pages back before replacing the Head and can then retire superseded pages. An interrupted publication may leave unreferenced summary pages. Encrypted Vaults require authenticated payloads for both the Head and its pages, including when ordinary file reads accept unencrypted content. Dispose of the resource after the exchange.
+
+
 `forget(id)` removes one other device from all participation maps and the accepted list, while retaining the lock state, preferred tweaks, and unknown fields. The CouchDB implementation rereads the existing milestone before editing and verifies removal after saving. CouchDB local documents do not reject stale revisions, so concurrent changes to other device records can be overwritten. A failed verification is reported to the caller for manual refresh and retry. Object Storage checks ETags with conditional writes and retries conflicts a bounded number of times. Missing records, unsupported conditional writes, and exhausted conflicts have distinct results. Forgetting is not credential revocation: an unlocked remote permits a returning device to register again.
 
 ## Replication statistics

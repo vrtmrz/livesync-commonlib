@@ -3,11 +3,13 @@ import type { RemoteDBSettings, RemotePreferredTweakResult } from "@lib/common/t
 import type { JoinedDevicesSnapshot, ForgetJoinedDeviceResult } from "./joinedDevices.ts";
 import type { RemoteDBStatus } from "./LiveSyncAbstractReplicator.ts";
 import { CAPABILITY_NOT_APPLICABLE, type CapabilitySupport } from "./ProviderCapability.ts";
+import type { DeviceSyncSummarySession } from "./couchdb/deviceSyncSummary.ts";
 import type { InitialFetchFastForward } from "./couchdb/fastForward.ts";
 
 /** Stable machine identifiers for finite provider-owned remote resources. */
 export const REMOTE_RESOURCE_KINDS = Object.freeze({
     CONNECTION: "connection",
+    DEVICE_SYNC_SUMMARIES: "device-sync-summaries",
     JOINED_DEVICES: "joined-devices",
     PREFERRED_TWEAK: "preferred-tweak",
     SECURITY_SEED: "security-seed",
@@ -88,7 +90,14 @@ export interface JoinedDevicesResource {
     dispose(): Promise<void>;
 }
 
+/** A finite exchange with the Joined devices of one CouchDB database. */
+export interface DeviceSyncSummaryResource {
+    withSession<T>(use: (session: DeviceSyncSummarySession) => Promise<T>): Promise<T>;
+    dispose(): Promise<void>;
+}
+
 export type RemoteResourceMap = {
+    readonly [REMOTE_RESOURCE_KINDS.DEVICE_SYNC_SUMMARIES]: DeviceSyncSummaryResource;
     readonly [REMOTE_RESOURCE_KINDS.JOINED_DEVICES]: JoinedDevicesResource;
     readonly [REMOTE_RESOURCE_KINDS.CONNECTION]: RemoteConnectionProbe;
     readonly [REMOTE_RESOURCE_KINDS.PREFERRED_TWEAK]: PreferredTweakProbe;
@@ -101,21 +110,20 @@ export type RemoteResourceFactoryMap = {
     readonly [K in RemoteResourceKind]: (setting: RemoteDBSettings) => Promise<RemoteResourceMap[K]>;
 };
 
-/** Resource support catalogue; older hosts may omit the initial-fetch optimisation. */
+type OptionalRemoteResource =
+    | typeof REMOTE_RESOURCE_KINDS.INITIAL_FETCH_FAST_FORWARD
+    | typeof REMOTE_RESOURCE_KINDS.DEVICE_SYNC_SUMMARIES;
+
 export type RemoteResourceCapabilities = {
-    readonly [K in Exclude<
-        RemoteResourceKind,
-        typeof REMOTE_RESOURCE_KINDS.INITIAL_FETCH_FAST_FORWARD
-    >]: CapabilitySupport<RemoteResourceFactoryMap[K]>;
+    readonly [K in Exclude<RemoteResourceKind, OptionalRemoteResource>]: CapabilitySupport<RemoteResourceFactoryMap[K]>;
 } & {
-    readonly [REMOTE_RESOURCE_KINDS.INITIAL_FETCH_FAST_FORWARD]?: CapabilitySupport<
-        RemoteResourceFactoryMap[typeof REMOTE_RESOURCE_KINDS.INITIAL_FETCH_FAST_FORWARD]
-    >;
+    readonly [K in OptionalRemoteResource]?: CapabilitySupport<RemoteResourceFactoryMap[K]>;
 };
 
 /** Explicit catalogue for providers which own no finite remote resources. */
 export const NO_REMOTE_RESOURCE_CAPABILITIES: RemoteResourceCapabilities = Object.freeze({
     [REMOTE_RESOURCE_KINDS.CONNECTION]: CAPABILITY_NOT_APPLICABLE,
+    [REMOTE_RESOURCE_KINDS.DEVICE_SYNC_SUMMARIES]: CAPABILITY_NOT_APPLICABLE,
     [REMOTE_RESOURCE_KINDS.JOINED_DEVICES]: CAPABILITY_NOT_APPLICABLE,
     [REMOTE_RESOURCE_KINDS.PREFERRED_TWEAK]: CAPABILITY_NOT_APPLICABLE,
     [REMOTE_RESOURCE_KINDS.SECURITY_SEED]: CAPABILITY_NOT_APPLICABLE,

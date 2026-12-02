@@ -3,6 +3,8 @@ import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 
 import {
     DEFAULT_SETTINGS,
+    DEFAULT_SYNC_PARAMETERS,
+    E2EEAlgorithms,
     DEVICE_ID_PREFERRED,
     MILESTONE_DOCID,
     NODEINFO_DOCID,
@@ -13,6 +15,12 @@ import {
 import type { PouchDBConstructor } from "@lib/pouchdb/PouchDBConstructor.ts";
 import { PouchDB } from "@lib/pouchdb/pouchdb-test.ts";
 import { LiveSyncCouchDBReplicator } from "@lib/replication/couchdb/LiveSyncReplicator.ts";
+import {
+    publishDeviceSyncSummary,
+    readDeviceSyncSummaries,
+    type DeviceSyncSummaryEvidence,
+    type DeviceSyncSummaryStore,
+} from "./couchdb/deviceSyncSummary.ts";
 import { LiveSyncJournalReplicator } from "@lib/replication/journal/LiveSyncJournalReplicator.ts";
 import { MinioStorageAdapter } from "@lib/replication/journal/objectstore/MinioStorageAdapter.ts";
 import { InjectableRemoteService } from "@lib/services/implements/injectable/InjectableRemoteService.ts";
@@ -163,11 +171,9 @@ describe("joined-device management with CouchDB and RustFS", () => {
         try {
             await seedNodeInfo(localDatabase);
             expect((await fetch(uri, { headers })).status).toBe(404);
-            const result = await (
-                operation === "read"
-                    ? replicator.getJoinedDevices(setting)
-                    : replicator.forgetJoinedDevice(setting, targetDeviceId)
-            );
+            const result = await (operation === "read"
+                ? replicator.getJoinedDevices(setting)
+                : replicator.forgetJoinedDevice(setting, targetDeviceId));
             expect((await fetch(uri, { headers })).status).toBe(404);
             expect(result).toEqual(
                 operation === "read"
@@ -335,6 +341,106 @@ describe("joined-device management with CouchDB and RustFS", () => {
             const files = await administration.listFiles("").catch(() => []);
             if (files.length > 0) await administration.deleteFiles(files);
             administration.dispose();
+        }
+    }, 30_000);
+});
+
+describe("Device Sync Summaries on CouchDB", () => {
+    it("keeps the encrypted Head readable across an interrupted paged publication", async () => {
+        const name = `device-summary-${uniqueSuffix()}`.toLowerCase();
+        const url = new URL(name, hostname).toString();
+        const raw = new PouchDB(url, { adapter: "http", auth: { username, password } });
+        const localDatabase = createLocalDatabase(`local-${name}`);
+        const setting: RemoteDBSettings = {
+            ...DEFAULT_SETTINGS,
+            couchDB_URI: hostname,
+            couchDB_USER: username,
+            couchDB_PASSWORD: password,
+            couchDB_DBNAME: name,
+            encrypt: true,
+            encryptInternalMetadata: false,
+            acceptUnencryptedContent: true,
+            E2EEAlgorithm: E2EEAlgorithms.V2,
+            passphrase: "fixture passphrase",
+        };
+        const replicator = new LiveSyncCouchDBReplicator({
+            services: {
+                API: { isMobile: () => false },
+                database: { localDatabase: { localDatabase } },
+                remote: createRemoteService(),
+            },
+        } as never);
+        try {
+            await raw.info();
+            await raw.put(createMilestone());
+            await raw.put({ ...DEFAULT_SYNC_PARAMETERS, pbkdf2salt: Buffer.alloc(32, 17).toString("base64") });
+            await seedNodeInfo(localDatabase);
+            const evidence: DeviceSyncSummaryEvidence = {
+                databaseId: "fixture-local-db",
+                through: 17,
+                lastAppliedGC: null,
+                anchors: [{ id: "private-note.md", rev: "1-abcd", chunkIds: ["h:private-chunk"] }],
+            };
+            const written = new Map<string, number>();
+            await replicator.withDeviceSyncSummaryStore(setting, async (session) => {
+                let interruptAt = Infinity;
+                let writes = 0;
+                const store: DeviceSyncSummaryStore = {
+                    ...session.store,
+                    async prepare(id, payload, rev) {
+                        const doc = await session.store.prepare(id, payload, rev);
+                        return {
+                            ...doc,
+                            async write() {
+                                if (++writes === interruptAt) throw new Error("interrupted page transfer");
+                                await doc.write();
+                                written.set(id, doc.bytes);
+                            },
+                        };
+                    },
+                };
+                const owner = { ...session, store };
+                const first = await publishDeviceSyncSummary(owner, evidence);
+                expect(first?.publication).toBe(1);
+                expect(written.size).toBe(1);
+                const [head] = written.keys();
+                const before = await raw.get(head);
+                expect(Object.keys(before).sort()).toEqual(["_id", "_rev", "encryption", "ciphertext"].sort());
+                expect(JSON.stringify(before)).not.toContain("private-note");
+                const paged = {
+                    ...evidence,
+                    through: 18,
+                    anchors: Array.from({ length: 1200 }, (_, i) => ({
+                        id: `private-note-${i}-${"あ".repeat(230)}`,
+                        rev: "1-abcd",
+                        chunkIds: ["h:private-chunk"],
+                    })),
+                };
+                interruptAt = writes + 2;
+                await expect(publishDeviceSyncSummary(owner, paged, first)).resolves.toBeUndefined();
+                await expect(raw.get(head)).resolves.toEqual(before);
+                interruptAt = Infinity;
+                const second = await publishDeviceSyncSummary(owner, paged, first);
+                expect(second?.publication).toBe(2);
+                const reports = await readDeviceSyncSummaries(owner);
+                expect(reports.find((r) => r.status === "verified")).toMatchObject({
+                    deviceId: ownDeviceId,
+                    evidence: { through: 18, lastAppliedGC: null },
+                });
+                expect(reports.filter((r) => r.status === "unknown")).toHaveLength(2);
+                expect(written.size).toBeGreaterThan(2);
+                for (const [id, bytes] of written) {
+                    const doc = await raw.get(id);
+                    expect(Object.keys(doc).sort()).toEqual(Object.keys(before).sort());
+                    expect(bytes).toBeLessThanOrEqual(1_000_000);
+                }
+                await raw.put({ _id: head, _rev: (await raw.get(head))._rev, payload: evidence });
+                expect((await readDeviceSyncSummaries(owner)).every((r) => r.status === "unknown")).toBe(true);
+                expect(await publishDeviceSyncSummary(owner, evidence, second)).toBeUndefined();
+            });
+        } finally {
+            await localDatabase.destroy();
+            await raw.destroy();
         }
     }, 30_000);
 });

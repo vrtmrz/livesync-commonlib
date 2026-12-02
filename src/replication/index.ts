@@ -86,6 +86,7 @@ export type {
 export { CAPABILITY_SUPPORT_KINDS, CAPABILITY_UNAVAILABLE_REASONS } from "./ProviderCapability.ts";
 export { NO_REMOTE_RESOURCE_CAPABILITIES, REMOTE_RESOURCE_KINDS } from "./RemoteResource.ts";
 export type {
+    DeviceSyncSummaryResource,
     InitialFetchFastForwardResource,
     InitialFetchFastForwardResourceFactory,
     ConnectionProbeFactory,
@@ -160,3 +161,12 @@ export type {
     ReplicationResultQueueStore,
     ReplicationResultQueueWrite,
 } from "./replicationResultQueueStore.ts";
+
+export { publishDeviceSyncSummary, readDeviceSyncSummaries } from "./couchdb/deviceSyncSummary.ts";
+export type {
+    DeviceSyncSummaryEvidence,
+    DeviceSyncSummaryFingerprint,
+    DeviceSyncSummaryParticipant,
+    DeviceSyncSummarySession,
+    DeviceSyncSummaryStore,
+} from "./couchdb/deviceSyncSummary.ts";
