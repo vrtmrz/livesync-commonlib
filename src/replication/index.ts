@@ -169,6 +169,11 @@ export const publishDeviceSyncSummary: DeviceSyncSummaryProtocol["publishDeviceS
     const protocol = await import("./couchdb/deviceSyncSummary.ts");
     return protocol.publishDeviceSyncSummary(...args);
 };
+export const publishDeviceSyncSummaryForReadmission: DeviceSyncSummaryProtocol["publishDeviceSyncSummaryForReadmission"] =
+    async (...args) => {
+        const protocol = await import("./couchdb/deviceSyncSummary.ts");
+        return protocol.publishDeviceSyncSummaryForReadmission(...args);
+    };
 export const readDeviceSyncSummaries: DeviceSyncSummaryProtocol["readDeviceSyncSummaries"] = async (...args) => {
     const protocol = await import("./couchdb/deviceSyncSummary.ts");
     return protocol.readDeviceSyncSummaries(...args);
@@ -177,6 +182,7 @@ export type {
     DeviceSyncSummaryEvidence,
     DeviceSyncSummaryFingerprint,
     DeviceSyncSummaryParticipant,
+    DeviceSyncSummaryReadmissionEvidence,
     DeviceSyncSummarySession,
     DeviceSyncSummaryStore,
 } from "./couchdb/deviceSyncSummary.ts";

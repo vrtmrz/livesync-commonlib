@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
     publishDeviceSyncSummary,
+    publishDeviceSyncSummaryForReadmission,
     readDeviceSyncSummaries,
     type DeviceSyncSummaryEvidence,
     type DeviceSyncSummarySession,
@@ -114,6 +115,131 @@ describe("Device Sync Summary", () => {
             publication: 2,
         });
         expect(remote.writes).toHaveLength(2);
+    });
+
+    it("publishes a fresh Head with unchanged evidence through the owner-only readmission path", async () => {
+        const remote = memoryStore();
+        const own = session(remote.store);
+        const evidence = { ...smallEvidence(), lastAppliedGC: 0 };
+        const first = await publishDeviceSyncSummaryForReadmission(own, evidence);
+        expect(first).toMatchObject({ databaseId: "db-1", publication: 1 });
+        const [head] = remote.writes;
+        const excluded = { ...own, deviceIds: [own.deviceIds[1]] };
+        remote.reads.length = 0;
+
+        await expect(publishDeviceSyncSummary(excluded, evidence, first)).resolves.toBeUndefined();
+        const next = await publishDeviceSyncSummaryForReadmission(excluded, evidence, first);
+        expect(next).toEqual({ ...first, publication: 2 });
+        expect(remote.writes.map(({ id }) => id)).toEqual([head.id, head.id]);
+        expect(remote.reads).toEqual([head.id, head.id]);
+        await expect(readDeviceSyncSummaries(own, { [own.deviceId]: next! })).resolves.toMatchObject([
+            { status: "verified", publication: 2, evidence: { lastAppliedGC: 0 } },
+            { status: "unknown" },
+        ]);
+    });
+
+    it("cannot replace a verified applied position with older or unknown evidence", async () => {
+        const remote = memoryStore();
+        const own = session(remote.store);
+        const evidence = { ...smallEvidence(), lastAppliedGC: 4 };
+        const first = await publishDeviceSyncSummary(own, evidence);
+        expect(first).toMatchObject({ publication: 1 });
+        await expect(publishDeviceSyncSummary(own, evidence, first)).resolves.toEqual(first);
+        await expect(publishDeviceSyncSummary(own, smallEvidence(), first)).resolves.toBeUndefined();
+        await expect(publishDeviceSyncSummary(own, { ...evidence, lastAppliedGC: 3 }, first)).resolves.toBeUndefined();
+        expect(remote.writes).toHaveLength(1);
+        await expect(publishDeviceSyncSummary(own, { ...evidence, lastAppliedGC: 5 }, first)).resolves.toMatchObject({
+            publication: 2,
+        });
+    });
+
+    it.each([-1, 0.5, Number.MAX_SAFE_INTEGER + 1, Infinity, NaN])(
+        "rejects invalid GC position %s",
+        async (generation) => {
+            const remote = memoryStore();
+            const own = session(remote.store);
+            const evidence = { ...smallEvidence(), lastAppliedGC: generation };
+            await expect(publishDeviceSyncSummary(own, evidence)).resolves.toBeUndefined();
+            await expect(publishDeviceSyncSummaryForReadmission(own, evidence)).resolves.toBeUndefined();
+            expect(remote.writes).toEqual([]);
+        }
+    );
+
+    it.each([
+        ["stale publication", (before: Doc, _written: Doc) => before],
+        [
+            "later publication",
+            (_before: Doc, written: Doc) => ({
+                ...written,
+                payload: { ...written.payload, publication: written.payload.publication! + 1 },
+            }),
+        ],
+        ...Object.entries({
+            deviceId: "other-device",
+            remoteId: "other-remote",
+            databaseId: "other-db",
+            lastAppliedGC: 5,
+            anchors: [],
+        }).map(
+            ([key, value]) =>
+                [
+                    `wrong ${key}`,
+                    (_before: Doc, written: Doc): Doc => ({
+                        ...written,
+                        payload: { ...written.payload, [key]: value },
+                    }),
+                ] as const
+        ),
+    ] as const)("rejects %s on readback and retains older pages", async (_label, readback) => {
+        const remote = memoryStore(120);
+        const own = session(remote.store);
+        const first = await publishDeviceSyncSummary(own, largeEvidence());
+        expect(first).toMatchObject({ publication: 1 });
+        const { id } = remote.writes.at(-1)!;
+        const before = remote.docs.get(id)!;
+        const older = [...remote.docs.keys()];
+        const store = {
+            ...remote.store,
+            async read(requested: string) {
+                const doc = (await remote.store.read(requested)) as Doc | undefined;
+                return requested === id && doc && doc.rev !== before.rev ? readback(before, doc) : doc;
+            },
+        };
+
+        const evidence = { ...smallEvidence(), lastAppliedGC: 4 };
+        await expect(
+            publishDeviceSyncSummaryForReadmission({ ...own, store }, evidence, first)
+        ).resolves.toBeUndefined();
+        expect(remote.docs.get(id)?.payload.publication).toBe(2);
+        expect([...remote.docs.keys()]).toEqual(older);
+        expect(remote.removals).toEqual([]);
+    });
+
+    it("rereads reused details and keeps the pages if readback is incomplete", async () => {
+        const remote = memoryStore(120);
+        const own = session(remote.store);
+        const evidence = { ...largeEvidence(), lastAppliedGC: 4 };
+        const first = await publishDeviceSyncSummaryForReadmission(own, evidence);
+        expect(first).toMatchObject({ publication: 1 });
+        const { id: head } = remote.writes.at(-1)!;
+        const older = [...remote.docs.keys()];
+        const page = remote.writes.find(({ kind }) => kind === "anchors")!.id;
+        const store = {
+            ...remote.store,
+            async read(id: string) {
+                if (id === page && remote.docs.get(head)?.payload.publication === 2) {
+                    return undefined;
+                }
+                return await remote.store.read(id);
+            },
+        };
+
+        await expect(
+            publishDeviceSyncSummaryForReadmission({ ...own, store }, evidence, first)
+        ).resolves.toBeUndefined();
+        expect(remote.docs.get(head)?.payload.publication).toBe(2);
+        expect([...remote.docs.keys()]).toEqual(older);
+        expect(remote.removals).toEqual([]);
     });
 
     it("publishes validated, final-size-bounded detail pages before the compact Head and reuses unchanged pages", async () => {

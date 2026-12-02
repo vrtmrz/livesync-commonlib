@@ -16,6 +16,7 @@ import {
 import { Logger } from "@lib/common/logger.ts";
 import { enableEncryption } from "@lib/pouchdb/encryption.ts";
 import { PouchDB } from "@lib/pouchdb/pouchdb-http.ts";
+import { publishDeviceSyncSummary, publishDeviceSyncSummaryForReadmission } from "../index.ts";
 import { LiveSyncCouchDBReplicator } from "./LiveSyncReplicator.ts";
 
 const HEAD = "_local/0226942" as DocumentID;
@@ -23,6 +24,13 @@ const PAGE = "_local/3a8f52c" as DocumentID;
 const MISSING = "_local/6cc649b" as DocumentID;
 const OTHER = "_local/7f9f449" as DocumentID;
 const DEVICE = "current-node";
+const DATABASE = "local-db-1";
+const READMISSION = {
+    databaseId: DATABASE,
+    through: 1,
+    lastAppliedGC: 9,
+    anchors: [{ id: "private-note", rev: "1-alpha" }],
+};
 const PAYLOAD = {
     deviceName: "Secret device",
     deviceId: DEVICE,
@@ -113,7 +121,10 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
             setting.acceptUnencryptedContent
         );
     }
-    const localDatabase = { get: vi.fn(async () => ({ _id: NODEINFO_DOCID, nodeid: DEVICE })) };
+    const localDatabase = {
+        get: vi.fn(async () => ({ _id: NODEINFO_DOCID, nodeid: DEVICE })),
+        id: vi.fn(async () => DATABASE),
+    };
     const close = vi.fn(() => db.close());
     const replicator = new LiveSyncCouchDBReplicator({
         services: {
@@ -128,6 +139,7 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
         db,
         documents,
         errors,
+        localDatabase,
         milestone,
         ordinarySalt,
         replicator,
@@ -254,6 +266,67 @@ describe("CouchDB Device Sync Summary transport", () => {
             await expect(store.prepare(HEAD, PAYLOAD)).rejects.toThrow(/not admitted/);
         });
         expect(requests.every(({ method }) => method !== "PUT")).toBe(true);
+    });
+
+    it("publishes only the encrypted owner Head when the owner is outside the Milestone roster", async () => {
+        const { documents, milestone, replicator, requests, setting } = createRemote();
+        milestone.accepted_nodes = [];
+        const savedMilestone = structuredClone(milestone);
+        await replicator.withDeviceSyncSummaryStore(setting, async (session) => {
+            expect(session.deviceIds).toEqual(["observed-node"]);
+            await expect(publishDeviceSyncSummary(session, READMISSION)).resolves.toBeUndefined();
+            const first = await publishDeviceSyncSummaryForReadmission(session, READMISSION);
+            expect(first).toMatchObject({ databaseId: DATABASE, publication: 1 });
+            await expect(publishDeviceSyncSummaryForReadmission(session, READMISSION, first)).resolves.toEqual({
+                ...first,
+                publication: 2,
+            });
+        });
+        const writes = requests.filter(({ method }) => method === "PUT");
+        expect(writes).toHaveLength(2);
+        const [{ path }] = writes;
+        expect(path).toMatch(/^\/vault\/_local\/[\da-f]{64}$/);
+        expect(writes.map((write) => write.path)).toEqual([path, path]);
+        expect(writes.every(({ body }) => !String(body).includes("private-note"))).toBe(true);
+        expect(requests.filter((request) => request.method === "GET" && request.path === path)).toHaveLength(4);
+        expect(documents.get(MILESTONE_DOCID)).toEqual(savedMilestone);
+    });
+
+    it.each(["locked", "different database"])("rejects owner readmission when the binding is %s", async (failure) => {
+        const { localDatabase, milestone, replicator, requests, setting } = createRemote({ encrypt: false });
+        milestone.accepted_nodes = [];
+        if (failure === "locked") {
+            milestone.locked = true;
+        } else {
+            localDatabase.id.mockResolvedValue("other-db");
+        }
+        await expect(
+            replicator.withDeviceSyncSummaryStore(setting, (session) =>
+                publishDeviceSyncSummaryForReadmission(session, READMISSION)
+            )
+        ).resolves.toBeUndefined();
+        expect(requests.every(({ method }) => method === "GET")).toBe(true);
+    });
+
+    it("checks retirement after binding reads and before issuing a management PUT", async () => {
+        const { localDatabase, milestone, replicator, requests, setting } = createRemote({ encrypt: false });
+        milestone.accepted_nodes = [];
+        let retired = false;
+        localDatabase.id.mockResolvedValueOnce(DATABASE).mockImplementationOnce(async () => {
+            retired = true;
+            return DATABASE;
+        });
+        await expect(
+            replicator.withDeviceSyncSummaryStore(setting, (session) =>
+                publishDeviceSyncSummaryForReadmission(session, READMISSION, undefined, () => {
+                    if (retired) {
+                        throw new Error("Exchange retired");
+                    }
+                })
+            )
+        ).resolves.toBeUndefined();
+        expect(localDatabase.id).toHaveBeenCalledTimes(2);
+        expect(requests.every(({ method }) => method === "GET")).toBe(true);
     });
 
     it("reports missing databases as failures and checks membership again before PUT", async () => {

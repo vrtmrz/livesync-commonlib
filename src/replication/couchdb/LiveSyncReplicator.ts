@@ -145,6 +145,12 @@ function assertSummaryWriteAdmission(milestone: EntryMilestoneInfo, deviceId: st
     }
 }
 
+function assertSummaryReadmissionOpen(milestone: EntryMilestoneInfo): void {
+    if (milestone.locked !== false) {
+        throw new Error("The remote is locked for Device Sync Summary readmission.");
+    }
+}
+
 type SyncProcessingResult =
     | "DONE"
     | "NEED_RETRY"
@@ -2522,14 +2528,17 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             const deviceIds = projectJoinedDevices(milestone).devices.map(({ id }) => id);
             const documents = this.createVaultRemoteLocalDocuments(settings, db);
 
-            const checkCurrentAdmission = async () => {
+            const checkCurrentDatabase = async () => {
                 const current = await readMilestone();
                 if (this.rawDatabase !== local || current.created !== milestone.created) {
                     throw new Error("The local or remote database changed during Device Sync Summary publication.");
                 }
-                assertSummaryWriteAdmission(current, deviceId);
+                return current;
             };
-            const store: DeviceSyncSummaryStore = {
+            const makeStore = (
+                checkSnapshot: () => void,
+                checkCurrent: () => Promise<void>
+            ): DeviceSyncSummaryStore => ({
                 read: async (id) => {
                     const doc = await documents.read<DeviceSyncSummaryDocument>(id);
                     if (!doc) {
@@ -2541,13 +2550,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     return { payload: doc.payload, rev: doc._rev };
                 },
                 prepare: async (id, payload, rev) => {
-                    assertSummaryWriteAdmission(milestone, deviceId);
+                    checkSnapshot();
                     const doc: DeviceSyncSummaryDocument = { _id: id as DocumentID, _rev: rev, payload };
                     const prepared = await documents.prepare(doc);
                     return {
                         bytes: prepared.bytes,
                         write: async () => {
-                            await checkCurrentAdmission();
+                            await checkCurrent();
                             if (!(await prepared.write()).ok) {
                                 throw new Error("The remote Device Sync Summary document was not stored.");
                             }
@@ -2555,11 +2564,53 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     };
                 },
                 remove: async (id, rev) => {
-                    await checkCurrentAdmission();
+                    await checkCurrent();
                     await documents.remove(id, rev);
                 },
-            };
-            return await use({ remoteId, deviceId, deviceIds, store });
+            });
+            const store = makeStore(
+                () => assertSummaryWriteAdmission(milestone, deviceId),
+                async () => assertSummaryWriteAdmission(await checkCurrentDatabase(), deviceId)
+            );
+            const boundLocal = local as typeof local & { id?: () => Promise<string> };
+            return await use({
+                remoteId,
+                deviceId,
+                deviceIds,
+                store,
+                publishForReadmission: async (evidence, previous, check) => {
+                    const databaseId = evidence.databaseId;
+                    const checkBinding = async () => {
+                        check?.();
+                        const [localId, ownDeviceId, remoteDatabaseId] = await Promise.all([
+                            boundLocal.id?.(),
+                            this.getOwnJoinedDeviceId(),
+                            remote.id(),
+                        ]);
+                        const current = await checkCurrentDatabase();
+                        assertSummaryReadmissionOpen(current);
+                        if (
+                            localId !== databaseId ||
+                            ownDeviceId !== deviceId ||
+                            remoteSummaryInstanceId(remoteDatabaseId, current.created) !== remoteId
+                        ) {
+                            throw new Error("The Device Sync Summary readmission binding changed.");
+                        }
+                        check?.();
+                    };
+                    const checkSnapshot = () => assertSummaryReadmissionOpen(milestone);
+                    checkSnapshot();
+                    await checkBinding();
+                    const managementStore = makeStore(checkSnapshot, checkBinding);
+                    const { publishOwnerSummaryForReadmission } = await import("./deviceSyncSummary.ts");
+                    return await publishOwnerSummaryForReadmission(
+                        { remoteId, deviceId, store: managementStore },
+                        { ...evidence, databaseId },
+                        previous,
+                        { check, checkBinding }
+                    );
+                },
+            });
         });
     }
 

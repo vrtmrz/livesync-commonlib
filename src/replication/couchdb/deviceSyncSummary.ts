@@ -15,6 +15,11 @@ export interface DeviceSyncSummarySession {
     deviceId: string;
     deviceIds: readonly string[];
     store: DeviceSyncSummaryStore;
+    publishForReadmission?(
+        evidence: DeviceSyncSummaryReadmissionEvidence,
+        previous?: DeviceSyncSummaryFingerprint,
+        check?: () => void
+    ): Promise<DeviceSyncSummaryFingerprint | undefined>;
 }
 
 export interface DeviceSyncSummaryAnchor {
@@ -27,7 +32,11 @@ export interface DeviceSyncSummaryEvidence {
     databaseId: string;
     through: number | string;
     anchors: readonly DeviceSyncSummaryAnchor[];
-    lastAppliedGC: null;
+    lastAppliedGC: number | null;
+}
+
+export interface DeviceSyncSummaryReadmissionEvidence extends DeviceSyncSummaryEvidence {
+    lastAppliedGC: number;
 }
 
 export interface DeviceSyncSummaryFingerprint {
@@ -92,8 +101,12 @@ function isDigest(value: unknown): value is string {
     return typeof value === "string" && HEX_DIGEST.test(value);
 }
 
+function isNonNegativeSafeInteger(value: unknown): value is number {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
 function isSequence(value: unknown): value is number | string {
-    return isNonEmptyString(value) || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+    return isNonEmptyString(value) || isNonNegativeSafeInteger(value);
 }
 
 function isPublication(value: unknown): value is number {
@@ -150,8 +163,12 @@ function validRoster(session: DeviceSyncSummarySession): boolean {
 function evidenceHeader(value: unknown): EvidenceHeader {
     requireValid(isRecord(value));
     const { databaseId, through, lastAppliedGC } = value;
-    requireValid(isNonEmptyString(databaseId) && isSequence(through) && lastAppliedGC === null);
-    return { databaseId, through, lastAppliedGC: null };
+    requireValid(isNonEmptyString(databaseId) && isSequence(through));
+    if (lastAppliedGC === null) {
+        return { databaseId, through, lastAppliedGC: null };
+    }
+    requireValid(isNonNegativeSafeInteger(lastAppliedGC));
+    return { databaseId, through, lastAppliedGC };
 }
 
 function decodeAnchors(value: unknown): DeviceSyncSummaryAnchor[] {
@@ -419,18 +436,91 @@ export async function publishDeviceSyncSummary(
     if (!validRoster(session)) {
         return undefined;
     }
-    const { store, deviceId, remoteId } = session;
+    return await publishOwnerSummary(session, evidence, previous);
+}
+
+/** Advances the owner's Head and verifies the new publication for a separate readmission decision. */
+export async function publishDeviceSyncSummaryForReadmission(
+    session: DeviceSyncSummarySession,
+    evidence: DeviceSyncSummaryReadmissionEvidence,
+    previous?: DeviceSyncSummaryFingerprint,
+    check?: () => void
+): Promise<DeviceSyncSummaryFingerprint | undefined> {
+    try {
+        check?.();
+        requireValid(isNonEmptyString(session.remoteId) && isNonEmptyString(session.deviceId));
+        requireValid(isNonNegativeSafeInteger(evidence.lastAppliedGC));
+        const receipt = session.publishForReadmission
+            ? await session.publishForReadmission(evidence, previous, check)
+            : await publishOwnerSummaryForReadmission(session, evidence, previous, { check });
+        check?.();
+        return receipt;
+    } catch {
+        return undefined;
+    }
+}
+
+type OwnerSession = Pick<DeviceSyncSummarySession, "remoteId" | "deviceId" | "store">;
+type ReadmissionVerification = { check?: () => void; checkBinding?: () => Promise<void> };
+
+/** Used by providers with a separate owner-bound management transport. */
+export async function publishOwnerSummaryForReadmission(
+    session: OwnerSession,
+    evidence: DeviceSyncSummaryReadmissionEvidence,
+    previous: DeviceSyncSummaryFingerprint | undefined,
+    verification: ReadmissionVerification
+): Promise<DeviceSyncSummaryFingerprint | undefined> {
+    return await publishOwnerSummary(session, evidence, previous, verification);
+}
+
+function guardStore(store: DeviceSyncSummaryStore, check: () => void): DeviceSyncSummaryStore {
+    return {
+        read(id) {
+            check();
+            return store.read(id);
+        },
+        async prepare(id, payload, rev) {
+            check();
+            const prepared = await store.prepare(id, payload, rev);
+            return {
+                bytes: prepared.bytes,
+                write() {
+                    check();
+                    return prepared.write();
+                },
+            };
+        },
+        remove(id, rev) {
+            check();
+            return store.remove(id, rev);
+        },
+    };
+}
+
+async function publishOwnerSummary(
+    session: OwnerSession,
+    evidence: DeviceSyncSummaryEvidence,
+    previous?: DeviceSyncSummaryFingerprint,
+    readmission?: ReadmissionVerification
+): Promise<DeviceSyncSummaryFingerprint | undefined> {
+    const { deviceId, remoteId } = session;
+    const store = readmission?.check ? guardStore(session.store, readmission.check) : session.store;
     const owner = ownerOf(remoteId, deviceId);
     const created: PageLocation[] = [];
     let headWriteStarted = false;
     try {
         const header = evidenceHeader(evidence);
+        requireValid(!readmission || header.lastAppliedGC !== null);
         const anchors = decodeAnchors(evidence.anchors);
         const fingerprint = fingerprintEvidence({ ...header, anchors });
         const current = await readHead(store, owner, previous);
         requireValid(current !== undefined || previous === undefined);
         requireValid(current === undefined || current.fingerprint.databaseId === header.databaseId);
-        if (current?.fingerprint.fingerprint === fingerprint) {
+        const applied = current?.evidence.lastAppliedGC;
+        if (applied !== undefined && applied !== null) {
+            requireValid(header.lastAppliedGC !== null && header.lastAppliedGC >= applied);
+        }
+        if (!readmission && current?.fingerprint.fingerprint === fingerprint) {
             return current.fingerprint;
         }
         const publication = current === undefined ? 1 : current.fingerprint.publication + 1;
@@ -454,11 +544,17 @@ export async function publishDeviceSyncSummary(
         requireValid(prepared);
         headWriteStarted = true;
         await prepared.write();
+        const written = { databaseId: header.databaseId, publication, fingerprint };
+        if (readmission) {
+            const verified = await readHead(store, owner, written);
+            requireValid(verified?.fingerprint.publication === written.publication);
+            await readmission.checkBinding?.();
+        }
         const superseded = [...staging.currentPages.entries()]
             .filter(([pageDigest]) => !staging.included.has(pageDigest))
             .map(([, location]) => location);
         await retirePages(store, superseded);
-        return { databaseId: header.databaseId, publication, fingerprint };
+        return written;
     } catch {
         if (!headWriteStarted) {
             await retirePages(store, created);
