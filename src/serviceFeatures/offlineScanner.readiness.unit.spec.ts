@@ -1,0 +1,379 @@
+import { describe, expect, it, vi } from "vitest";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
+import { ContentReadError } from "@lib/common/LSError";
+import { BASE_IS_NEW, EVEN } from "@lib/common/models/shared.const.symbols";
+import { DEFAULT_SETTINGS, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, type DocumentID } from "@lib/common/types";
+import { createServiceContext } from "@lib/services/base/ServiceBase";
+import { performFullScan, VaultScanResults } from "./offlineScanner";
+
+function makeFile(path: string) {
+    return { path, stat: { size: 4, mtime: 10000 } };
+}
+
+function makeDocument(path: string) {
+    return { _id: path, _rev: "1-test", path, type: "newnote", children: [], size: 4, mtime: 10000 };
+}
+
+function makeDatabase(paths: string[] = []) {
+    return {
+        findAllDocs: vi.fn(async function* () {}),
+        findAllNormalDocs: vi.fn(async function* () {
+            yield* paths.map(makeDocument);
+        }),
+    };
+}
+
+function fixture(paths: string[] = [], documents: string[] = []) {
+    let files = paths.map(makeFile);
+    let owner = makeDatabase(documents);
+    let generation = 1;
+    let ready = Promise.resolve(true);
+    const getReady = vi.fn(() => ready);
+    const onLocalDatabaseError = vi.fn(async (_database: unknown, _error: unknown) => true);
+    const database = {
+        get readyForUse() {
+            return getReady();
+        },
+        get databaseUseGeneration() {
+            return generation;
+        },
+        get localDatabaseDirect() {
+            return owner;
+        },
+        get localDatabase() {
+            return owner;
+        },
+        onLocalDatabaseError,
+    };
+    const settings = {
+        ...DEFAULT_SETTINGS,
+        isConfigured: true,
+        handleFilenameCaseSensitive: true,
+        automaticallyDeleteMetadataOfDeletedFiles: 1,
+    };
+    const kv = { get: vi.fn().mockResolvedValue(undefined), set: vi.fn() };
+    let selectedKV = kv;
+    const fileHandler = {
+        storeFileToDB: vi.fn(async (_file: { path: string }) => true),
+        canSkipUnchangedFile: vi.fn(async (_file: { path: string }) => false),
+        tryRecordUntrackedFileRevision: vi.fn().mockResolvedValue(false),
+    };
+    const getFiles = vi.fn(async () => files);
+    const compareFileFreshness = vi.fn(() => BASE_IS_NEW as typeof BASE_IS_NEW | typeof EVEN);
+    const host = {
+        services: {
+            context: createServiceContext(),
+            database,
+            keyValueDB: {
+                get kvDB() {
+                    return selectedKV;
+                },
+            },
+            setting: { currentSettings: () => settings },
+            vault: {
+                isTargetFile: vi.fn().mockResolvedValue(true),
+                isValidPath: vi.fn().mockReturnValue(true),
+                isFileSizeTooLarge: vi.fn().mockReturnValue(false),
+            },
+            path: {
+                getPath: (doc: { path: string }) => doc.path,
+                path2id: async (path: string) => path,
+                compareFileFreshness,
+            },
+        },
+        serviceModules: {
+            storageAccess: { getFiles },
+            fileHandler,
+        },
+    };
+    const log = vi.fn();
+    const errors = { showError: vi.fn(), clearError: vi.fn() };
+    return {
+        begin: () =>
+            performFullScan(host as any, log, errors as any, {
+                continueOnFileFailure: true,
+                strictContentCheck: false,
+            }),
+        hold: () => {
+            const hold = promiseWithResolvers<boolean>();
+            ready = hold.promise;
+            return hold.resolve;
+        },
+        replace: (next: typeof owner, explicit: boolean) => {
+            owner = next;
+            if (explicit) {
+                generation++;
+            }
+        },
+        list: (next: string[]) => {
+            files = next.map(makeFile);
+        },
+        replaceKV: (next: typeof kv) => {
+            selectedKV = next;
+        },
+        owner,
+        getReady,
+        onLocalDatabaseError,
+        kv,
+        fileHandler,
+        getFiles,
+        compareFileFreshness,
+        log,
+    };
+}
+
+describe("offline scan database readiness", () => {
+    it("waits before reading the initialised marker or expired deletion history", async () => {
+        const scan = fixture();
+        const resume = scan.hold();
+        const outcome = scan.begin();
+
+        await vi.waitFor(() =>
+            expect(scan.getReady.mock.calls.length > 0 || scan.kv.get.mock.calls.length > 0).toBe(true)
+        );
+        expect(scan.kv.get).not.toHaveBeenCalled();
+        expect(scan.owner.findAllDocs).not.toHaveBeenCalled();
+        resume(true);
+
+        await expect(outcome).resolves.toBe(VaultScanResults.COMPLETED);
+        expect(scan.owner.findAllDocs).toHaveBeenCalledOnce();
+        expect(scan.kv.set).toHaveBeenCalledWith("initialized", true);
+    });
+
+    it.each(["healthy", "recovered", "new-selection", "unavailable"] as const)(
+        "settles the admitted ten files before continuing a %s database",
+        async (result) => {
+            const paths = Array.from({ length: 12 }, (_, index) => `file-${index}.md`);
+            const started = promiseWithResolvers<void>();
+            const finishActive = promiseWithResolvers<boolean>();
+            const finishTenth = promiseWithResolvers<boolean>();
+            const scan = fixture(paths);
+            const active = new Set<string>();
+            scan.fileHandler.storeFileToDB.mockImplementation(async ({ path }) => {
+                if (active.size < 10) {
+                    active.add(path);
+                    if (active.size === 10) {
+                        started.resolve();
+                        if (result === "recovered") {
+                            return finishTenth.promise;
+                        }
+                    }
+                    return finishActive.promise;
+                }
+                return true;
+            });
+            const outcome = scan.begin();
+            await started.promise;
+
+            const resume = scan.hold();
+            const readsBeforeHold = scan.getReady.mock.calls.length;
+            finishActive.resolve(true);
+            await vi.waitFor(() =>
+                expect(
+                    scan.getReady.mock.calls.length > readsBeforeHold ||
+                        scan.fileHandler.storeFileToDB.mock.calls.length > 10
+                ).toBe(true)
+            );
+            expect(scan.fileHandler.storeFileToDB).toHaveBeenCalledTimes(10);
+
+            const nextOwner = makeDatabase();
+            if (result === "recovered" || result === "new-selection") {
+                scan.list(["new-file.md"]);
+                scan.replace(nextOwner, result === "new-selection");
+            }
+            const checksBeforeResume = scan.getReady.mock.calls.length;
+            resume(result !== "unavailable");
+            if (result === "recovered") {
+                await vi.waitFor(() => expect(scan.getReady.mock.calls.length).toBeGreaterThan(checksBeforeResume));
+                expect(scan.getFiles).toHaveBeenCalledOnce();
+                expect(scan.fileHandler.storeFileToDB).toHaveBeenCalledTimes(10);
+                finishTenth.resolve(true);
+            }
+            await expect(outcome).resolves.toBe(
+                result === "unavailable" || result === "new-selection"
+                    ? VaultScanResults.FAILED
+                    : VaultScanResults.COMPLETED
+            );
+            const subsequent = scan.fileHandler.storeFileToDB.mock.calls.slice(10).map(([file]) => file.path);
+            if (result === "healthy") {
+                expect(subsequent.sort()).toEqual(paths.filter((path) => !active.has(path)).sort());
+                expect(scan.getFiles).toHaveBeenCalledOnce();
+            } else if (result === "recovered") {
+                expect(subsequent).toEqual(["new-file.md"]);
+                expect(scan.getFiles).toHaveBeenCalledTimes(2);
+                expect(nextOwner.findAllNormalDocs).toHaveBeenCalledOnce();
+            } else {
+                expect(subsequent).toEqual([]);
+                expect(nextOwner.findAllNormalDocs).not.toHaveBeenCalled();
+                expect(scan.kv.set).not.toHaveBeenCalledWith("initialized", true);
+                expect(
+                    scan.log.mock.calls.every(([message]) => !String(message).startsWith("Synchronisation completed"))
+                ).toBe(true);
+            }
+        }
+    );
+
+    it("does not write delayed observations into a replacement selection's key-value store", async () => {
+        vi.useFakeTimers();
+        try {
+            const scan = fixture(["file.md"]);
+            const replacementKV = { get: vi.fn(), set: vi.fn() };
+            scan.fileHandler.storeFileToDB.mockImplementation(async () => {
+                scan.replace(makeDatabase(), true);
+                scan.replaceKV(replacementKV);
+                return true;
+            });
+
+            await expect(scan.begin()).resolves.toBe(VaultScanResults.FAILED);
+            await vi.runAllTimersAsync();
+            expect(replacementKV.set).not.toHaveBeenCalled();
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("offers a metadata read failure to the current owner without falling through to storage writes", async () => {
+        const paths = ["unreadable.md", "healthy.md"];
+        const scan = fixture(paths, paths);
+        const observed = new ContentReadError({
+            documentId: "unreadable.md" as DocumentID,
+            resources: ["local-database"],
+            cause: new Error("individual metadata read failed"),
+        });
+        scan.compareFileFreshness.mockReturnValue(EVEN);
+        scan.fileHandler.canSkipUnchangedFile.mockImplementation(async ({ path }) => {
+            if (path === "unreadable.md") throw observed;
+            return true;
+        });
+
+        await expect(scan.begin()).resolves.toBe(VaultScanResults.COMPLETED_WITH_FILE_FAILURES);
+        expect(scan.onLocalDatabaseError).toHaveBeenCalledExactlyOnceWith(scan.owner, observed);
+        expect(scan.fileHandler.canSkipUnchangedFile).toHaveBeenCalledTimes(2);
+        expect(scan.fileHandler.tryRecordUntrackedFileRevision).not.toHaveBeenCalled();
+        expect(scan.fileHandler.storeFileToDB).not.toHaveBeenCalled();
+        expect(scan.log).toHaveBeenCalledWith(observed, LOG_LEVEL_VERBOSE);
+        const notices = scan.log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE);
+        expect(notices).toEqual([
+            [
+                expect.stringContaining(
+                    "Synchronisation completed: 2 files processed (0 completed, 1 skipped, 1 failed)"
+                ),
+                LOG_LEVEL_NOTICE,
+                "syncAll",
+            ],
+        ]);
+        expect(notices[0][0]).not.toContain("unreadable.md");
+        expect(scan.log).toHaveBeenCalledWith(
+            expect.stringContaining("Offline scan failed to synchronise unreadable.md"),
+            LOG_LEVEL_VERBOSE
+        );
+    });
+
+    it.each(["completed reconciliation", "verified unchanged metadata"] as const)(
+        "checks a later local failure after a healthy check and fresh %s",
+        async (healthyWork) => {
+            const firstFiles = Array.from({ length: 10 }, (_, index) => `file-${index}.md`);
+            const paths = [...firstFiles, "fresh-healthy.md", "later-loss.md"];
+            const scan = fixture(paths, paths);
+            const firstTen = promiseWithResolvers<void>();
+            const finishFirstTen = promiseWithResolvers<void>();
+            const finishLaterRead = promiseWithResolvers<void>();
+            const firstCheck = promiseWithResolvers<boolean>();
+            const firstError = new ContentReadError({
+                documentId: firstFiles[0] as DocumentID,
+                resources: ["local-database"],
+                cause: new Error("isolated document failure"),
+            });
+            const laterError = new ContentReadError({
+                documentId: "later-loss.md" as DocumentID,
+                resources: ["local-database"],
+                cause: new Error("later physical failure"),
+            });
+            scan.onLocalDatabaseError
+                .mockImplementationOnce(async () => {
+                    const resume = scan.hold();
+                    const ready = await firstCheck.promise;
+                    resume(ready);
+                    return ready;
+                })
+                .mockImplementationOnce(async () => {
+                    scan.hold()(false);
+                    return false;
+                });
+            scan.compareFileFreshness.mockReturnValue(EVEN);
+            let initialReads = 0;
+            scan.fileHandler.canSkipUnchangedFile.mockImplementation(async ({ path }) => {
+                if (firstFiles.includes(path)) {
+                    initialReads++;
+                    if (initialReads === 10) {
+                        firstTen.resolve();
+                    }
+                    await finishFirstTen.promise;
+                    if (path === firstFiles[0]) {
+                        throw firstError;
+                    }
+                    return true;
+                }
+                if (path === "later-loss.md") {
+                    await finishLaterRead.promise;
+                    throw laterError;
+                }
+                return healthyWork === "verified unchanged metadata";
+            });
+
+            const outcome = scan.begin();
+            await firstTen.promise;
+            finishFirstTen.resolve();
+            await vi.waitFor(() => expect(scan.onLocalDatabaseError).toHaveBeenCalledOnce());
+            expect(scan.fileHandler.canSkipUnchangedFile).toHaveBeenCalledTimes(10);
+            firstCheck.resolve(true);
+            if (healthyWork === "verified unchanged metadata") {
+                await vi.waitFor(() =>
+                    expect(scan.log).toHaveBeenCalledWith(
+                        expect.stringContaining(
+                            "fresh-healthy.md skipped using unchanged storage and revision metadata"
+                        ),
+                        expect.any(Number)
+                    )
+                );
+                expect(scan.fileHandler.storeFileToDB).not.toHaveBeenCalled();
+            } else {
+                await vi.waitFor(() => expect(scan.fileHandler.storeFileToDB).toHaveBeenCalledOnce());
+            }
+            finishLaterRead.resolve();
+
+            await expect(outcome).resolves.toBe(VaultScanResults.FAILED);
+            expect(scan.onLocalDatabaseError.mock.calls).toEqual([
+                [scan.owner, firstError],
+                [scan.owner, laterError],
+            ]);
+            expect(scan.kv.set).not.toHaveBeenCalledWith("initialized", true);
+            expect(scan.log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([]);
+        }
+    );
+
+    it("reports the failed count once and keeps path diagnostics in the log", async () => {
+        const paths = ["failed-1.md", "failed-2.md", "failed-3.md", "failed-4.md"];
+        const scan = fixture(paths);
+        scan.fileHandler.storeFileToDB.mockRejectedValue(new Error("synthetic failure"));
+
+        await expect(scan.begin()).resolves.toBe(VaultScanResults.COMPLETED_WITH_FILE_FAILURES);
+        const notices = scan.log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE);
+        expect(notices).toEqual([
+            [
+                expect.stringContaining(
+                    "Synchronisation completed: 4 files processed (0 completed, 0 skipped, 4 failed)"
+                ),
+                LOG_LEVEL_NOTICE,
+                "syncAll",
+            ],
+        ]);
+        for (const path of paths) {
+            expect(scan.log).toHaveBeenCalledWith(
+                expect.stringContaining(`Offline scan failed to synchronise ${path}`),
+                LOG_LEVEL_VERBOSE
+            );
+            expect(notices[0][0]).not.toContain(path);
+        }
+    });
+});

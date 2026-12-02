@@ -42,6 +42,31 @@ The tables below cover only paths which remain after identity validation, the ho
 6. after the first permitted invocation reaches its aggregate-result boundary, record `initialized = true`; and
 7. return the aggregate pair result under the caller's selected handling of file failures.
 
+### Database availability
+
+Both `performFullScan` and `synchroniseAllFilesBetweenDBandStorage` wait for
+`database.readyForUse` before local database work and before admitting each
+file pair. File operations already admitted may settle. Readiness can pause a
+scan between an equal-time metadata check and its fallback. The scanner waits
+outside the file handler's document lock.
+
+The scan stays tied to its original database selection. If recovery replaces
+the connection for the same selection, the scan discards its old listings and
+builds a new plan once with the original options. Explicit close, reset,
+or selection change cancels the old request. An unavailable database or a
+second replacement also returns `false`, without marking initialisation
+complete. The host owns connection confirmation, reopening, and any recovery
+notice.
+
+The scanner reports a typed local database read failure to the database owner
+and leaves the affected path eligible for a later scan. This observation alone
+does not establish that the connection has failed. If the connection remains
+usable, successful reconciliation or a verified unchanged Metadata read for
+a newly admitted file lets the scanner report a later failure. Failed files
+without successful intervening work share the original check. At the end, the
+`syncAll` completion summary reports processed, completed, skipped, and failed
+counts. Detailed log entries record affected paths and observed errors.
+
 ### Startup content checking
 
 `VaultScanOptions.strictContentCheck` is optional. `initialiseDatabase` accepts `VaultScanOptions` as its optional fifth argument, and `scanVault` accepts it as its optional fourth argument and forwards it. `performFullScan` exposes the same option through `FullScanOptions`. Omitting the option, or setting it to `true`, retains strict content comparison. Only an explicit `false` permits the scanner to pass the `canSkipUnchangedFile` hint to the file handler. Commonlib does not read a host setting or global storage; a host may select this option from a per-installation startup preference.
@@ -52,7 +77,7 @@ The hint is considered only when the normal freshness comparison reaches `EVEN`,
 
 A local edit which preserves the tracked modification time and byte size may be missed by a scan using explicit `false`. Existing same-stat edit checks exercise the omitted-option strict path.
 
-The `initialized` marker records that a full-scan invocation has reached its aggregate-result boundary and that later invocations may restore stored storage-event operations. It is not a successful-scan marker: the first invocation records it after an aggregate `false` result, `true`, or an accepted partial result. An exception before the aggregate result is produced does not reach that write.
+The `initialized` marker records that a full-scan invocation has reached its aggregate-result boundary and that later invocations may restore stored storage-event operations. It is not a successful-scan marker: the first invocation records it after an aggregate `false` result, `true`, or an accepted partial result. An interruption due to database availability or an exception before the aggregate result is produced does not reach that write.
 
 Storage-event restoration is a bounded start-up recovery step. Restored events bypass their former batch delay, but `restoreState()` waits for their actual handler outcomes and snapshot ordering before the file collections are compared. Saved events run first because a deletion or rename can carry operation intent which is no longer visible in the current storage listing. An individual restored operation failure remains in the pending snapshot and is logged; it does not prevent the scan from examining current state or independent paths. The following full scan then makes the final reconciliation decision.
 

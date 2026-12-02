@@ -136,11 +136,20 @@ export interface IFileHandler {
      * Record an untracked, unchanged file during an equal-time scan.
      * Return true only when the exact current revision was recorded. This
      * operation never stores a Metadata revision or writes to storage.
+     * The scanner can opt in to receiving local database read failures.
      */
-    tryRecordUntrackedFileRevision(info: UXFileInfoStub | UXFileInfo, expectedRevision: string): Promise<boolean>;
+    tryRecordUntrackedFileRevision(
+        info: UXFileInfoStub | UXFileInfo,
+        expectedRevision: string,
+        propagateLocalReadError?: boolean
+    ): Promise<boolean>;
 
-    /** Metadata-only scan hint; never certifies content equality or changes provenance. */
-    canSkipUnchangedFile?(info: UXFileInfoStub, expected: MetaEntry): Promise<boolean>;
+    /** Metadata-only scan hint; the scanner can opt in to receiving local database read failures. */
+    canSkipUnchangedFile?(
+        info: UXFileInfoStub,
+        expected: MetaEntry,
+        propagateLocalReadError?: boolean
+    ): Promise<boolean>;
     /** Confirm current bytes and recorded revision without a remote content read. */
     inspectCurrentFileProvenance?(path: FilePathWithPrefix, revision: string): Promise<boolean>;
 

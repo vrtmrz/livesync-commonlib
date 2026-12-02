@@ -1,4 +1,5 @@
 import { inspectCurrentFileProvenance } from "./provenance";
+import { ContentReadError } from "@lib/common/LSError";
 import { computeFileContentHash } from "@lib/common/fileContentHash";
 import { describe, expect, it } from "vitest";
 
@@ -111,6 +112,33 @@ describe("ServiceFileHandlerBase scanning decisions", () => {
         expect(fixture.db.storeIndependentRevision).not.toHaveBeenCalled();
     });
 
+    it("lets a full scan distinguish a local metadata failure from an ordinary false hint", async () => {
+        const fixture = createFileHandlerFixture();
+        const file = makeFile(filePath, "unchanged content\n", { mtime: 1_234 });
+        const info = makeFileStub(filePath, { mtime: file.stat.mtime, size: file.stat.size });
+        const expected = makeMetaEntry(filePath, "2-current");
+        fixture.provenanceRecords.set(filePath, {
+            revision: "2-current",
+            observedStorageMtime: file.stat.mtime,
+            contentHash: `sha256:${"a".repeat(64)}`,
+            contentSize: file.stat.size,
+        });
+        const error = new ContentReadError({
+            documentId: expected._id,
+            resources: ["local-database"],
+            cause: new Error("individual metadata read failed"),
+        });
+        fixture.db.fetchEntryMeta.mockRejectedValue(error);
+
+        await expect(canSkipUnchangedFile(fixture.ctx, info, expected)).resolves.toBe(false);
+        await expect(canSkipUnchangedFile(fixture.ctx, info, expected, true)).rejects.toBe(error);
+
+        fixture.db.fetchEntryMeta.mockRejectedValue(new ContentReadError({ ...error.failure, resources: ["remote"] }));
+        await expect(canSkipUnchangedFile(fixture.ctx, info, expected, true)).resolves.toBe(false);
+        expect(fixture.provenance.set).not.toHaveBeenCalled();
+        expect(fixture.db.storeWithBaseRevision).not.toHaveBeenCalled();
+    });
+
     it("upgrades legacy evidence only after exact current content and storage revalidation", async () => {
         const fixture = createFileHandlerFixture();
         const file = makeFile(filePath, "current bytes\n", { mtime: 1_234 });
@@ -215,5 +243,4 @@ describe("confirmed reflection without Chunk retrieval", () => {
         fixture.provenance.get.mockRejectedValue(error);
         await expect(inspectCurrentFileProvenance(fixture.ctx, filePath, "2-target")).rejects.toBe(error);
     });
-
 });

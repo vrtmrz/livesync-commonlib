@@ -162,10 +162,28 @@ export interface openDatabaseParameters {
     replicator: ReplicatorService;
     databaseEvents: DatabaseEventService;
 }
+export interface DatabaseResetOptions {
+    /** Release consumers of the current selection even if the reset must wait for another open or reset. */
+    cancelPendingUse?: boolean;
+}
+export interface DatabaseRecoveryOptions {
+    /** During startup, physical recovery can run without pausing application-level replication work. */
+    prepareForRecovery?: boolean;
+    /** Permission from the host's current foreground check. */
+    isCurrent?: () => boolean;
+}
 export interface IDatabaseService {
     localDatabase: LiveSyncLocalDB;
     /** Current physical owner, without constructing a database or throwing before open. */
     readonly localDatabaseDirect: LiveSyncLocalDB | null;
+    /** Changes when explicit lifecycle work invalidates operations against the selected database. */
+    readonly databaseUseGeneration: number;
+    /** Read again at each operation boundary. True allows an attempt against the current database. */
+    readonly readyForUse: Promise<boolean>;
+    holdForUse(): void;
+    resumeForUse(check: (isCurrent: () => boolean) => Promise<boolean>): Promise<boolean>;
+    /** End consumer waits when host shutdown begins, while leaving the physical database available for flushing. */
+    stopForUse(): void;
     createPouchDBInstance<T extends object>(
         name?: string,
         options?: PouchDB.Configuration.DatabaseConfiguration
@@ -173,12 +191,16 @@ export interface IDatabaseService {
 
     openDatabase(params: openDatabaseParameters): Promise<boolean>;
 
-    reopenDatabase(database: LiveSyncLocalDB, params: openDatabaseParameters): Promise<boolean>;
+    reopenDatabase(
+        database: LiveSyncLocalDB,
+        params: openDatabaseParameters,
+        options?: DatabaseRecoveryOptions
+    ): Promise<boolean>;
     canReadCurrentDatabaseInfo(): Promise<boolean>;
     closeDatabase(): Promise<void>;
     onLocalDatabaseError?(database: LiveSyncLocalDB, error: unknown): Promise<boolean>;
 
-    resetDatabase(): Promise<boolean>;
+    resetDatabase(options?: DatabaseResetOptions): Promise<boolean>;
 
     resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean>;
 

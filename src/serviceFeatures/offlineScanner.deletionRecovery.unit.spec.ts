@@ -42,6 +42,11 @@ function fixture(present = true) {
                 compareFileFreshness: () => TARGET_IS_NEW,
             },
             database: {
+                readyForUse: Promise.resolve(true),
+                databaseUseGeneration: 0,
+                get localDatabaseDirect() {
+                    return this.localDatabase;
+                },
                 localDatabase: {
                     findAllNormalDocs: async function* () {
                         yield* docs;

@@ -143,3 +143,7 @@ export class ContentReadError extends Error {
         });
     }
 }
+
+export function isLocalDatabaseReadError(error: unknown): error is ContentReadError {
+    return error instanceof ContentReadError && error.failure.resources.includes("local-database");
+}

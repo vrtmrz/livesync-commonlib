@@ -1,5 +1,7 @@
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
-import type { FilePathWithPrefix } from "@lib/common/types";
+import { LOG_LEVEL_VERBOSE, type FilePathWithPrefix } from "@lib/common/types";
+import { Logger } from "@lib/common/logger";
+import type { KeyValueDatabase } from "@lib/interfaces/KeyValueDatabase";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import { convertCase } from "./paths";
@@ -33,19 +35,31 @@ export function fileStatus(host: NecessaryServices<"keyValueDB", never>): FileSt
 export async function loadFileStatus(host: NecessaryServices<"keyValueDB", never>) {
     // A preceding explicit scan may have returned with a scheduled write. Drain
     // that observation before replacing the map from durable state.
-    if (fileStatus(host).timeout !== null) await flushFileStatus(host);
+    const state = fileStatus(host);
+    const kvDB = host.services.keyValueDB.kvDB;
+    if (state.timeout !== null) await flushFileStatus(host);
     await withLock(FILE_STATUS_MAP_LOCK, async () => {
-        const state = fileStatus(host);
-        const kvDB = host.services.keyValueDB.kvDB;
         const items = kvDB?.get ? await kvDB.get<Record<string, number>>(FILE_STATUS_MAP_KEY) : undefined;
         state.map = new Map(Object.entries(items ?? {}));
         state.loaded = true;
     });
 }
-async function _saveFileStatus(host: NecessaryServices<"keyValueDB", never>) {
+async function _saveFileStatus(
+    host: NecessaryServices<"keyValueDB", never>,
+    state: FileStatusState,
+    kvDB: KeyValueDatabase
+) {
     await withLock(FILE_STATUS_MAP_LOCK, async () => {
-        const kvDB = host.services.keyValueDB.kvDB;
-        if (kvDB?.set) await kvDB.set(FILE_STATUS_MAP_KEY, Object.fromEntries(fileStatus(host).map));
+        let selectedStore: KeyValueDatabase;
+        try {
+            selectedStore = host.services.keyValueDB.kvDB;
+        } catch {
+            // The backing store may no longer exist after an explicit close or reset.
+            return;
+        }
+        if (selectedStore === kvDB && kvDB?.set) {
+            await kvDB.set(FILE_STATUS_MAP_KEY, Object.fromEntries(state.map));
+        }
     });
 }
 /**
@@ -58,7 +72,7 @@ export async function flushFileStatus(host: NecessaryServices<"keyValueDB", neve
     const state = fileStatus(host);
     if (state.timeout !== null) compatGlobal.clearTimeout(state.timeout);
     state.timeout = null;
-    await _saveFileStatus(host);
+    await _saveFileStatus(host, state, host.services.keyValueDB.kvDB);
 }
 
 /**
@@ -99,6 +113,7 @@ export async function clearOfflineScannerLastSeen(
  */
 export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, immediate = false) {
     const state = fileStatus(host);
+    const kvDB = host.services.keyValueDB.kvDB;
     if (immediate && state.timeout !== null) {
         compatGlobal.clearTimeout(state.timeout);
         state.timeout = null;
@@ -107,7 +122,7 @@ export function saveFileStatus(host: NecessaryServices<"keyValueDB", never>, imm
         state.timeout = compatGlobal.setTimeout(
             () => {
                 state.timeout = null;
-                void _saveFileStatus(host);
+                void _saveFileStatus(host, state, kvDB).catch((error) => Logger(error, LOG_LEVEL_VERBOSE));
             },
             immediate ? 0 : 1000
         );

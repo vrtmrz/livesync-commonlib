@@ -1,5 +1,13 @@
 import { withLock } from "octagonal-wheels/concurrency/lock";
-import type { IDatabaseService, IPathService, IVaultService, openDatabaseParameters } from "./IService";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
+import type {
+    DatabaseRecoveryOptions,
+    DatabaseResetOptions,
+    IDatabaseService,
+    IPathService,
+    IVaultService,
+    openDatabaseParameters,
+} from "./IService";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
 import { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
 import { handlers } from "@lib/services/lib/HandlerUtils";
@@ -17,6 +25,19 @@ type DatabaseSelection = {
     name: string;
     options: PouchDB.Configuration.DatabaseConfiguration;
 };
+
+type ReadinessResult = ReturnType<typeof promiseWithResolvers<boolean>>;
+type DatabaseUseHold = {
+    waiting: ReadinessResult;
+    check?: ReadinessResult;
+};
+type DatabaseTransition = {
+    kind: "open" | "reset" | "recovery";
+    result: ReadinessResult;
+};
+
+const databaseAvailable = Promise.resolve(true);
+const databaseUnavailable = Promise.resolve(false);
 
 export type DatabaseServiceDependencies = {
     /** PouchDB with the adapters required by the host runtime already registered. */
@@ -45,6 +66,12 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     private readonly databaseLock = Symbol("local-database-lifecycle");
     private closingRequested = false;
     private databaseSelection: DatabaseSelection | undefined;
+    private useGeneration = 0;
+    private hidden = false;
+    private useStopped = false;
+    private useFailed = false;
+    private useHold: DatabaseUseHold | undefined;
+    private databaseTransition: DatabaseTransition | undefined;
 
     /** Observes a failed local operation; handlers must not retry that operation. */
     readonly onLocalDatabaseError = handlers<IDatabaseService>().allSettled("onLocalDatabaseError");
@@ -65,6 +92,119 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     }
     get localDatabaseDirect() {
         return this._localDatabase;
+    }
+
+    get databaseUseGeneration(): number {
+        return this.useGeneration;
+    }
+
+    get readyForUse(): Promise<boolean> {
+        if (this.useStopped || this.closingRequested) {
+            return databaseUnavailable;
+        }
+        return (
+            this.useHold?.waiting.promise ??
+            this.databaseTransition?.result.promise ??
+            (this.isDatabaseReady() && !this.useFailed ? databaseAvailable : databaseUnavailable)
+        );
+    }
+
+    holdForUse(): void {
+        this.hidden = true;
+        if (this.useStopped || this.closingRequested) {
+            return;
+        }
+        const hold = (this.useHold ??= { waiting: promiseWithResolvers<boolean>() });
+        // The foreground caller loses permission immediately. Consumers keep waiting for the next check.
+        hold.check?.resolve(false);
+        hold.check = undefined;
+    }
+
+    resumeForUse(check: (isCurrent: () => boolean) => Promise<boolean>): Promise<boolean> {
+        this.hidden = false;
+        if (this.useStopped || this.closingRequested) {
+            return databaseUnavailable;
+        }
+        const hold = (this.useHold ??= { waiting: promiseWithResolvers<boolean>() });
+        if (hold.check) {
+            return hold.check.promise;
+        }
+        const attempt = (hold.check = promiseWithResolvers<boolean>());
+        const isCurrent = () => this.useHold === hold && hold.check === attempt;
+        void this.checkReadinessForUse(check, isCurrent);
+        return attempt.promise;
+    }
+
+    private async checkReadinessForUse(
+        check: (isCurrent: () => boolean) => Promise<boolean>,
+        isCurrent: () => boolean
+    ): Promise<void> {
+        let ready = false;
+        try {
+            const transition = this.databaseTransition;
+            const accepted =
+                transition && transition.kind !== "recovery" ? await transition.result.promise : await check(isCurrent);
+            const selection = this.databaseSelection;
+            ready = accepted && this.isDatabaseReady() && (!selection || this.isSelectedDatabase(selection));
+        } catch (error) {
+            this._log(error, LOG_LEVEL_VERBOSE);
+        }
+        if (isCurrent()) {
+            this.useFailed = !ready;
+            this.finishUseHold(ready);
+        }
+    }
+
+    stopForUse(): void {
+        this.useStopped = true;
+        this.invalidateDatabaseUse();
+    }
+
+    private finishUseHold(ready: boolean): void {
+        const hold = this.useHold;
+        this.useHold = undefined;
+        hold?.check?.resolve(ready);
+        hold?.waiting.resolve(ready);
+    }
+
+    private invalidateDatabaseUse(): void {
+        this.useGeneration++;
+        this.finishUseHold(false);
+        this.databaseTransition?.result.resolve(false);
+        this.databaseTransition = undefined;
+    }
+
+    private trackDatabaseTransition(
+        kind: DatabaseTransition["kind"],
+        operation: () => Promise<boolean>
+    ): Promise<boolean> {
+        const transition = { kind, result: promiseWithResolvers<boolean>() };
+        this.databaseTransition = transition;
+        if (kind !== "recovery" && this.hidden && !this.useStopped) {
+            this.useHold ??= { waiting: promiseWithResolvers<boolean>() };
+        }
+        const finish = (accepted: boolean) => {
+            if (this.databaseTransition !== transition) {
+                return;
+            }
+            this.databaseTransition = undefined;
+            const ready = accepted && this.isDatabaseReady();
+            this.useFailed = !ready;
+            transition.result.resolve(ready);
+            if (!ready && kind !== "recovery") {
+                this.finishUseHold(false);
+            }
+        };
+        return operation().then(
+            (accepted) => {
+                finish(accepted);
+                return accepted;
+            },
+            (error: unknown) => {
+                finish(false);
+                throw error;
+            }
+        );
     }
 
     protected modifyDatabaseOptions(
@@ -116,16 +256,35 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     }
 
     async openDatabase(params: openDatabaseParameters): Promise<boolean> {
-        return await withLock(this.databaseLock, async () => {
-            this.closingRequested = false;
-            return await this.openDatabaseUnlocked(params);
-        });
+        if (this.databaseSelection || this.databaseTransition || this.closingRequested) {
+            this.invalidateDatabaseUse();
+        }
+        const generation = this.useGeneration;
+        return await this.trackDatabaseTransition("open", () =>
+            withLock(this.databaseLock, async () => {
+                if (this.useGeneration === generation) {
+                    this.closingRequested = false;
+                }
+                return await this.openDatabaseUnlocked(params);
+            })
+        );
     }
 
     /** Replace only the failed lifetime; a queued duplicate cannot close its replacement. */
-    async reopenDatabase(database: LiveSyncLocalDB, params: openDatabaseParameters): Promise<boolean> {
+    async reopenDatabase(
+        database: LiveSyncLocalDB,
+        params: openDatabaseParameters,
+        options: DatabaseRecoveryOptions = {}
+    ): Promise<boolean> {
+        const generation = this.useGeneration;
+        const isCurrent = () =>
+            !this.closingRequested &&
+            !this.useStopped &&
+            this.useGeneration === generation &&
+            this._localDatabase === database &&
+            options.isCurrent?.() !== false;
         return await withLock(this.databaseLock, async () => {
-            if (this.closingRequested || this._localDatabase !== database) {
+            if (!isCurrent()) {
                 return false;
             }
             const selection = this.databaseSelection;
@@ -135,15 +294,16 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             database.isReady = false;
             database.stopReads();
             if (
+                options.prepareForRecovery !== false &&
                 params.databaseEvents?.onBeforeDatabaseRecovery &&
                 !(await params.databaseEvents.onBeforeDatabaseRecovery())
             ) {
                 return false;
             }
-            if (this.closingRequested || this._localDatabase !== database || !this.isSelectedDatabase(selection)) {
+            if (!isCurrent() || !this.isSelectedDatabase(selection)) {
                 return false;
             }
-            return await this.openDatabaseUnlocked(params, selection);
+            return await this.trackDatabaseTransition("recovery", () => this.openDatabaseUnlocked(params, selection));
         });
     }
 
@@ -160,6 +320,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /** Closing participates in the same owner lock as opening and recovery. */
     async closeDatabase(): Promise<void> {
         this.closingRequested = true;
+        this.invalidateDatabaseUse();
         await withLock(this.databaseLock, async () => {
             const database = this._localDatabase;
             if (database) {
@@ -228,14 +389,34 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         }
     }
 
-    async resetDatabase(): Promise<boolean> {
+    async resetDatabase(options?: DatabaseResetOptions): Promise<boolean> {
         const selected = this._localDatabase;
-        return await withLock(this.databaseLock, () => {
-            if (this._localDatabase !== selected) {
-                return false;
+        const resetSelected = () =>
+            this._localDatabase === selected ? this.resetDatabaseUnlocked() : Promise.resolve(false);
+        const transition = this.databaseTransition;
+        if (transition && transition.kind !== "recovery") {
+            if (options?.cancelPendingUse) {
+                // Retire consumers immediately. The operation holding the lock keeps its owner and physical result.
+                this.finishUseHold(false);
+                transition.result.resolve(false);
+                if (this.hidden) {
+                    this.holdForUse();
+                }
             }
-            return this.resetDatabaseUnlocked();
-        });
+            const generation = this.useGeneration;
+            return await withLock(this.databaseLock, () => {
+                if (this._localDatabase !== selected) {
+                    return false;
+                }
+                if (this.useGeneration !== generation) {
+                    return this.resetDatabaseUnlocked();
+                }
+                this.invalidateDatabaseUse();
+                return this.trackDatabaseTransition("reset", resetSelected);
+            });
+        }
+        this.invalidateDatabaseUse();
+        return await this.trackDatabaseTransition("reset", () => withLock(this.databaseLock, resetSelected));
     }
 
     private async resetDatabaseUnlocked(): Promise<boolean> {

@@ -22,6 +22,7 @@ import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IServiceHub } from "@lib/services/base/IService";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { VaultScanOptions } from "@lib/services/base/VaultScanResult";
+import { ScanInterrupted, type ScanDatabasePlan } from "./database";
 import { inspectMetadataDocumentIdentity } from "./metadata";
 import { getPathFromEntry, convertCase } from "./paths";
 import { FilePairProcessResults, MetadataDocumentIdentityStatuses, type FilePairProcessResult } from "./types";
@@ -46,10 +47,12 @@ function shouldCheckFilenameCaseBeforeFreshness(
 /** Finalise one selected scan reflection, including failures which reject. */
 async function reflectScannedEntry(
     host: NecessaryServices<never, "fileHandler">,
+    log: LogFunction,
     entry: MetaEntry,
     file: UXFileInfoStub | FilePath | null,
     force: boolean,
-    options?: VaultScanOptions
+    options?: VaultScanOptions,
+    plan?: ScanDatabasePlan
 ): Promise<FilePairProcessResult> {
     const target = entry._rev ? { documentId: entry._id, revision: entry._rev } : undefined;
     try {
@@ -61,6 +64,10 @@ async function reflectScannedEntry(
         );
         return isReflectionCompleted(result) ? FilePairProcessResults.COMPLETED : FilePairProcessResults.SKIPPED;
     } catch (error) {
+        if (plan) {
+            plan.reportReadFailure(error);
+            log(error, LOG_LEVEL_VERBOSE);
+        }
         // The owner notification is awaited after the reflection operation fails.
         // Its rejection must remain a persistence failure, not another read failure.
         if (target && options?.onReflectionFailed) {
@@ -82,7 +89,8 @@ export async function syncFileBetweenDBandStorage(
     log: LogFunction,
     file: UXFileInfoStub,
     doc: MetaEntry,
-    scanOptions?: VaultScanOptions
+    scanOptions?: VaultScanOptions,
+    plan?: ScanDatabasePlan
 ): Promise<FilePairProcessResult> {
     const docPath = getPathFromEntry(host, doc);
     if (!doc) {
@@ -113,14 +121,14 @@ export async function syncFileBetweenDBandStorage(
             ) {
                 log("STORAGE <- DB :" + docPath);
                 const observed = compareFilename ? file : stripAllPrefixes(docPath);
-                const reflection = await reflectScannedEntry(host, doc, observed, false, scanOptions);
+                const reflection = await reflectScannedEntry(host, log, doc, observed, false, scanOptions, plan);
                 if (reflection === FilePairProcessResults.COMPLETED) {
                     host.services.context.events.emitEvent("event-file-changed", {
                         file: file.path,
                         automated: true,
                     });
                 } else if (reflection === FilePairProcessResults.FAILED) {
-                    log(`STORAGE <- DB : Cloud not read ${file.path}, possibly deleted`, LOG_LEVEL_NOTICE);
+                    log(`STORAGE <- DB : Could not read ${file.path}`, plan ? LOG_LEVEL_VERBOSE : LOG_LEVEL_NOTICE);
                 }
                 return reflection;
             } else {
@@ -141,35 +149,54 @@ export async function syncFileBetweenDBandStorage(
                 );
                 return FilePairProcessResults.SKIPPED;
             }
-            if (
-                scanOptions?.strictContentCheck === false &&
-                (await host.serviceModules.fileHandler.canSkipUnchangedFile?.(file, doc))
-            ) {
-                log(
-                    `STORAGE ? DB : ${file.path} skipped using unchanged storage and revision metadata`,
-                    LOG_LEVEL_DEBUG
-                );
-                return FilePairProcessResults.SKIPPED;
-            }
-            if (doc._rev && (await host.serviceModules.fileHandler.tryRecordUntrackedFileRevision(file, doc._rev))) {
-                log("STORAGE == DB :" + file.path, LOG_LEVEL_DEBUG);
-                return FilePairProcessResults.COMPLETED;
-            }
-            log("STORAGE ? DB :" + file.path + " Checking content", LOG_LEVEL_DEBUG);
-            try {
-                return (await host.serviceModules.fileHandler.storeFileToDB(file, false, false, {
-                    revalidateStorage: true,
-                }))
-                    ? FilePairProcessResults.COMPLETED
-                    : FilePairProcessResults.FAILED;
-            } catch (error) {
-                log(`STORAGE ? DB : Could not reconcile ${file.path}`, LOG_LEVEL_NOTICE);
-                log(error, LOG_LEVEL_VERBOSE);
-                return FilePairProcessResults.FAILED;
-            }
+            return await reconcileEqualTimeFiles(host, log, file, doc, scanOptions, plan);
         default:
             log("STORAGE ?? DB :" + file.path + " Something got weird");
             return FilePairProcessResults.FAILED;
+    }
+}
+
+async function reconcileEqualTimeFiles(
+    host: NecessaryServices<never, "fileHandler">,
+    log: LogFunction,
+    file: UXFileInfoStub,
+    doc: MetaEntry,
+    options?: VaultScanOptions,
+    plan?: ScanDatabasePlan
+): Promise<FilePairProcessResult> {
+    const handler = host.serviceModules.fileHandler;
+    const reportLocalReadError: [] | [true] = plan ? [true] : [];
+    if (
+        options?.strictContentCheck === false &&
+        (await handler.canSkipUnchangedFile?.(file, doc, ...reportLocalReadError))
+    ) {
+        plan?.recordVerifiedMetadata?.();
+        log(`STORAGE ? DB : ${file.path} skipped using unchanged storage and revision metadata`, LOG_LEVEL_DEBUG);
+        return FilePairProcessResults.SKIPPED;
+    }
+
+    // Check the connection again after the previous operation has released its file lock.
+    if (doc._rev) {
+        const record = () => handler.tryRecordUntrackedFileRevision(file, doc._rev!, ...reportLocalReadError);
+        if (await (plan ? plan.run(record) : record())) {
+            log("STORAGE == DB :" + file.path, LOG_LEVEL_DEBUG);
+            return FilePairProcessResults.COMPLETED;
+        }
+    }
+    log("STORAGE ? DB :" + file.path + " Checking content", LOG_LEVEL_DEBUG);
+    try {
+        const store = () => handler.storeFileToDB(file, false, false, { revalidateStorage: true });
+        return (await (plan ? plan.run(store) : store()))
+            ? FilePairProcessResults.COMPLETED
+            : FilePairProcessResults.FAILED;
+    } catch (error) {
+        if (error instanceof ScanInterrupted) {
+            throw error;
+        }
+        plan?.reportReadFailure(error);
+        log(`STORAGE ? DB : Could not reconcile ${file.path}`, plan ? LOG_LEVEL_VERBOSE : LOG_LEVEL_NOTICE);
+        log(error, LOG_LEVEL_VERBOSE);
+        return FilePairProcessResults.FAILED;
     }
 }
 
@@ -319,7 +346,8 @@ export async function updateToStorage(
     log: LogFunction,
     logLevel: LOG_LEVEL,
     w: MetaEntry,
-    scanOptions?: VaultScanOptions
+    scanOptions?: VaultScanOptions,
+    plan?: ScanDatabasePlan
 ): Promise<FilePairProcessResult> {
     // Exists in database but not in storage.
     const path = getPathFromEntry(host, w);
@@ -330,7 +358,7 @@ export async function updateToStorage(
                 log(`UPDATE STORAGE: ${path} has conflicts. skipped (x)`, LOG_LEVEL_INFO);
                 return FilePairProcessResults.SKIPPED;
             }
-            const reflected = await reflectScannedEntry(host, w, null, true, scanOptions);
+            const reflected = await reflectScannedEntry(host, log, w, null, true, scanOptions, plan);
             // Keep a failed reflection retryable. Treating it as success would let
             // the caller persist the database mtime as a locally observed file and
             // a later newer-wins scan could misclassify the missing file as deleted.
@@ -362,7 +390,8 @@ export async function syncStorageAndDatabase(
     file: UXFileInfoStub,
     logLevel: LOG_LEVEL,
     doc: MetaEntry,
-    scanOptions?: VaultScanOptions
+    scanOptions?: VaultScanOptions,
+    plan?: ScanDatabasePlan
 ): Promise<FilePairProcessResult> {
     // Prevent applying the conflicted state to the storage.
     if ((doc._conflicts?.length ?? 0) > 0) {
@@ -370,7 +399,7 @@ export async function syncStorageAndDatabase(
         return FilePairProcessResults.SKIPPED;
     }
     if (!host.services.vault.isFileSizeTooLarge(file.stat.size) && !host.services.vault.isFileSizeTooLarge(doc.size)) {
-        return await syncFileBetweenDBandStorage(host, log, file, doc, scanOptions);
+        return await syncFileBetweenDBandStorage(host, log, file, doc, scanOptions, plan);
     } else {
         log(
             `SYNC DATABASE AND STORAGE: ${getPathFromEntry(host, doc)} has been skipped due to file size exceeding the limit`,

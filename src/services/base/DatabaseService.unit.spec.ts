@@ -5,6 +5,7 @@ import { ServiceContext } from "./ServiceBase";
 import { DatabaseService } from "./DatabaseService";
 import { SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
 import type { openDatabaseParameters } from "./IService";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 
 class TestDatabaseService extends DatabaseService {
     setActiveDatabase(database: LiveSyncLocalDB | null) {
@@ -281,6 +282,217 @@ describe("DatabaseService connection lifetime", () => {
         expect(service.localDatabaseDirect).toBeNull();
         expect(active.close).toHaveBeenCalledOnce();
     });
+});
+
+describe("DatabaseService readiness for use", () => {
+    function mockPhysicalOpen() {
+        return vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockImplementation(async function () {
+            this.isReady = true;
+            return true;
+        });
+    }
+
+    function readyDatabaseService() {
+        const service = createDatabaseService();
+        const active = localDatabase("vault-current");
+        Object.assign(active, { isReady: true, localDatabase: { info: vi.fn(async () => ({})) } });
+        service.setActiveDatabase(active);
+        return service;
+    }
+
+    it("holds consumers through a fresh foreground check after a second hide", async () => {
+        const service = readyDatabaseService();
+        const ordinary = service.readyForUse;
+        await expect(ordinary).resolves.toBe(true);
+
+        service.holdForUse();
+        const waiting = service.readyForUse;
+        const completed = vi.fn();
+        void waiting.then(completed);
+        await Promise.resolve();
+        expect(completed).not.toHaveBeenCalled();
+
+        let finishOldCheck!: (result: boolean) => void;
+        const previous = vi.fn(() => new Promise<boolean>((resolve) => (finishOldCheck = resolve)));
+        const firstResume = service.resumeForUse(previous);
+        await vi.waitFor(() => expect(previous).toHaveBeenCalledOnce());
+        service.holdForUse();
+        await expect(firstResume).resolves.toBe(false);
+        expect(service.readyForUse).toBe(waiting);
+
+        let finishNewCheck!: (result: boolean) => void;
+        const current = vi.fn(() => new Promise<boolean>((resolve) => (finishNewCheck = resolve)));
+        const secondResume = service.resumeForUse(current);
+        expect(service.resumeForUse(current)).toBe(secondResume);
+        await vi.waitFor(() => expect(current).toHaveBeenCalledOnce());
+        finishOldCheck(true);
+        await Promise.resolve();
+        expect(completed).not.toHaveBeenCalled();
+        finishNewCheck(true);
+        await expect(waiting).resolves.toBe(true);
+        await expect(secondResume).resolves.toBe(true);
+        expect(service.localDatabase.localDatabase.info).not.toHaveBeenCalled();
+    });
+
+    it("shares an initial open with foreground and scan consumers without another inspection", async () => {
+        const service = createDatabaseService();
+        const initialisation = promiseWithResolvers<boolean>();
+        const initialise = mockPhysicalOpen().mockImplementationOnce(async function () {
+            this.isReady = true;
+            return await initialisation.promise;
+        });
+        service.holdForUse();
+        const waiting = service.readyForUse;
+        const opening = service.openDatabase(openParameters);
+        const check = vi.fn(async () => true);
+        const resuming = service.resumeForUse(check);
+        await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
+        expect(service.readyForUse).toBe(waiting);
+        expect(service.isDatabaseReady()).toBe(true);
+        expect(check).not.toHaveBeenCalled();
+        initialisation.resolve(true);
+        await expect(Promise.all([opening, resuming, waiting])).resolves.toEqual([true, true, true]);
+        expect(initialise).toHaveBeenCalledOnce();
+        expect(check).not.toHaveBeenCalled();
+    });
+
+    it("releases consumers of a pending open before a manual deletion can acquire the database lock", async () => {
+        const service = createDatabaseService();
+        const openingAllowed = promiseWithResolvers<boolean>();
+        const initialise = mockPhysicalOpen().mockImplementationOnce(async function () {
+            this.isReady = true;
+            return await openingAllowed.promise;
+        });
+        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
+        const opening = service.openDatabase(openParameters);
+        await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
+
+        const openingWait = service.readyForUse;
+        service.holdForUse();
+        const hiddenWait = service.readyForUse;
+        const resumeWait = service.resumeForUse(async () => true);
+        const settled = vi.fn();
+        void Promise.all([openingWait, hiddenWait, resumeWait]).then(settled);
+
+        const deleting = service.resetDatabase({ cancelPendingUse: true });
+        try {
+            await vi.waitFor(() => expect(settled).toHaveBeenCalledWith([false, false, false]));
+            expect(reset).not.toHaveBeenCalled();
+        } finally {
+            openingAllowed.resolve(true);
+            await Promise.all([opening, deleting]);
+        }
+        expect(reset).toHaveBeenCalledOnce();
+        await expect(deleting).resolves.toBe(true);
+        await expect(service.readyForUse).resolves.toBe(true);
+    });
+
+    it.each([false, true])("keeps the replacement usable according to visibility when deletion loses the lock (hidden: %s)", async (hidden) => {
+        const service = createDatabaseService();
+        const initialisation = promiseWithResolvers<boolean>();
+        const initialise = mockPhysicalOpen().mockImplementationOnce(async function () {
+            this.isReady = true;
+            return await initialisation.promise;
+        });
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
+        const physicalReset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase");
+        const firstOpen = service.openDatabase(openParameters);
+        await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
+        const oldOwner = service.localDatabase;
+        const nextOpen = service.openDatabase(openParameters);
+        if (hidden) {
+            service.holdForUse();
+        }
+        const oldWait = service.readyForUse;
+        const deleting = service.resetDatabase({ cancelPendingUse: true });
+
+        initialisation.resolve(true);
+        await expect(Promise.all([oldWait, firstOpen, nextOpen, deleting])).resolves.toEqual([false, true, true, false]);
+        expect(physicalReset).not.toHaveBeenCalled();
+        expect(service.localDatabase).not.toBe(oldOwner);
+        const replacementWait = service.readyForUse;
+        if (hidden) {
+            const settled = vi.fn();
+            void replacementWait.then(settled);
+            await Promise.resolve();
+            expect(settled).not.toHaveBeenCalled();
+            await expect(service.resumeForUse(async () => true)).resolves.toBe(true);
+        }
+        await expect(replacementWait).resolves.toBe(true);
+    });
+
+    it("unblocks existing waiters as unavailable after foreground check failure, until a new successful check", async () => {
+        const service = readyDatabaseService();
+        service.holdForUse();
+        const waiting = service.readyForUse;
+        await expect(service.resumeForUse(async () => false)).resolves.toBe(false);
+        await expect(waiting).resolves.toBe(false);
+        await expect(service.readyForUse).resolves.toBe(false);
+        expect(service.isDatabaseReady()).toBe(true);
+        await expect(service.resumeForUse(async () => true)).resolves.toBe(true);
+        await expect(service.readyForUse).resolves.toBe(true);
+    });
+
+    it("keeps the logical generation and the hold during a physical recovery reopen", async () => {
+        const service = createDatabaseService();
+        const initialise = mockPhysicalOpen();
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
+        await service.openDatabase(openParameters);
+        const owner = service.localDatabase;
+        const generation = service.databaseUseGeneration;
+        const prepareForRecovery = vi.fn(async () => true);
+        const params = {
+            databaseEvents: { onBeforeDatabaseRecovery: prepareForRecovery },
+        } as unknown as openDatabaseParameters;
+        const allowResume = promiseWithResolvers<boolean>();
+        const resuming = service.resumeForUse(async (isCurrent) => {
+            const reopened = await service.reopenDatabase(owner, params, { prepareForRecovery: false, isCurrent });
+            const allowed = await allowResume.promise;
+            return reopened && allowed;
+        });
+        const waiting = service.readyForUse;
+        await vi.waitFor(() => expect(initialise).toHaveBeenCalledTimes(2));
+        expect(service.readyForUse).toBe(waiting);
+        expect(service.databaseUseGeneration).toBe(generation);
+        expect(service.localDatabase).not.toBe(owner);
+        expect(prepareForRecovery).not.toHaveBeenCalled();
+        allowResume.resolve(true);
+        await expect(Promise.all([resuming, waiting])).resolves.toEqual([true, true]);
+    });
+
+    it.each(["close", "reset", "switch", "stop"] as const)(
+        "retires waits immediately on explicit %s",
+        async (transition) => {
+            const service = createDatabaseService();
+            mockPhysicalOpen();
+            vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
+            vi.spyOn(LiveSyncLocalDBClass.prototype, "onunload").mockImplementation(() => {});
+            vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
+            await service.openDatabase(openParameters);
+            const generation = service.databaseUseGeneration;
+            const checked = promiseWithResolvers<boolean>();
+            const check = vi.fn(async () => await checked.promise);
+            const resuming = service.resumeForUse(check);
+            const waiting = service.readyForUse;
+
+            const action = {
+                close: () => service.closeDatabase(),
+                reset: () => service.resetDatabase(),
+                switch: () => service.openDatabase(openParameters),
+                stop: () => service.stopForUse(),
+            }[transition]();
+            expect(service.databaseUseGeneration).not.toBe(generation);
+            await expect(waiting).resolves.toBe(false);
+            await expect(resuming).resolves.toBe(false);
+            checked.resolve(true);
+            await action;
+            const remainsOpen = transition === "reset" || transition === "switch";
+            await expect(service.readyForUse).resolves.toBe(remainsOpen);
+            if (transition === "stop") {
+                expect(service.isDatabaseReady()).toBe(true);
+            }
+        }
+    );
 });
 
 it("rejects recovery when the selected database changes while work drains", async () => {

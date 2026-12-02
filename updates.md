@@ -1,5 +1,15 @@
 # Updates
 
+## Unreleased
+
+### Fixed
+
+- Offline scans can continue after a host verifies or reopens the same local database. The scanner waits before starting another file, reads the file lists again if recovery replaced the connection, and stops if the selected database changes or remains unavailable. Individual file failures appear in the scan summary, with paths in the log. [Self-hosted LiveSync #1393](https://github.com/vrtmrz/obsidian-livesync/issues/1393)
+
+### Compatibility
+
+- Hosts that implement `IDatabaseService` directly must implement the [consumer readiness contract](docs/database-lifecycle.md#consumer-readiness), including `readyForUse`, `databaseUseGeneration`, `holdForUse()`, `resumeForUse()`, and `stopForUse()`. Return the same `readyForUse` promise while readiness is unchanged so that waiting scans can recognise the current state. Hosts using the standard `DatabaseService` inherit this behaviour.
+
 ## 0.8.1
 
 29th November, 2026

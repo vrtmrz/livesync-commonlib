@@ -967,6 +967,11 @@ describe("ordinary scanner with the real deletion handler and revision tree", ()
                         keyValueDB: { kvDB: { get: async (key: string) => persisted.get(key), set } },
                         vault: { ...peer.vault, isValidPath: () => true },
                         database: {
+                            readyForUse: Promise.resolve(true),
+                            databaseUseGeneration: 0,
+                            get localDatabaseDirect() {
+                                return this.localDatabase;
+                            },
                             localDatabase: {
                                 findAllNormalDocs: async function* () {
                                     const docs = await peer.database.allDocs({ include_docs: true, conflicts: true });

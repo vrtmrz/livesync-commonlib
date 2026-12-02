@@ -164,8 +164,12 @@ export abstract class ServiceFileHandlerBase
         return await inspectCurrentFileProvenance(this.context, path, revision);
     }
 
-    async canSkipUnchangedFile(info: UXFileInfoStub, expected: MetaEntry): Promise<boolean> {
-        return await canSkipUnchangedFile(this.context, info, expected);
+    async canSkipUnchangedFile(
+        info: UXFileInfoStub,
+        expected: MetaEntry,
+        propagateLocalReadError = false
+    ): Promise<boolean> {
+        return await canSkipUnchangedFile(this.context, info, expected, propagateLocalReadError);
     }
 
     /**
@@ -208,9 +212,10 @@ export abstract class ServiceFileHandlerBase
      */
     async tryRecordUntrackedFileRevision(
         info: UXFileInfoStub | UXFileInfo,
-        expectedRevision: string
+        expectedRevision: string,
+        propagateLocalReadError = false
     ): Promise<boolean> {
-        return await tryRecordUntrackedFileRevision(this.context, info, expectedRevision);
+        return await tryRecordUntrackedFileRevision(this.context, info, expectedRevision, propagateLocalReadError);
     }
 
     /**

@@ -11,6 +11,7 @@ import {
     type AnyEntry,
 } from "@lib/common/types";
 import { isAnyNote } from "@lib/common/utils";
+import type { ScanDatabasePlan } from "./database";
 import { shouldBeIgnored } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IPathService } from "@lib/services/base/IService";
@@ -436,7 +437,8 @@ export async function repairMetadataDocumentIdentity(
  */
 export async function collectDeletedFiles(
     host: NecessaryServices<"setting" | "database" | "path", never>,
-    log: LogFunction
+    log: LogFunction,
+    plan?: ScanDatabasePlan
 ): Promise<void> {
     const limitDays = host.services.setting.currentSettings().automaticallyDeleteMetadataOfDeletedFiles;
     if (limitDays <= 0) return;
@@ -448,7 +450,8 @@ export async function collectDeletedFiles(
         ttl: number;
         doc: PouchDB.Core.ExistingDocument<EntryDoc & PouchDB.Core.AllDocsMeta>;
     }[] = [];
-    for await (const doc of host.services.database.localDatabase.findAllDocs({ conflicts: true })) {
+    const database = host.services.database.localDatabase;
+    for await (const doc of database.findAllDocs({ conflicts: true })) {
         if (isAnyNote(doc)) {
             if (doc.deleted && doc.mtime - limit < 0) {
                 if (isMetaEntry(doc)) {
@@ -479,7 +482,8 @@ export async function collectDeletedFiles(
         log(`Deletion history expired: ${v.path}`);
         const delDoc = v.doc;
         delDoc._deleted = true;
-        await host.services.database.localDatabase.putRaw(delDoc);
+        const expire = () => database.putRaw(delDoc);
+        await (plan ? plan.run(expire) : expire());
     }
     log(`Checking expired file history done`);
 }
