@@ -3,6 +3,7 @@ import type { CHeader } from "../common/models/fileaccess.const.ts";
 import { isChunk } from "../common/typeUtils.ts";
 import { isTombstoneRevision } from "../common/utils.doc.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "../pouchdb/revisionIdentity.ts";
+import { isDeviceAgreementControlDocument } from "../replication/couchdb/deviceAgreementAuthority.ts";
 import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentLeaves } from "./types.ts";
 
 export interface AgreementPoints {
@@ -13,6 +14,7 @@ export interface AgreementPoints {
 export interface FileRetentionEvidence {
     anchors: Set<string>;
     agreements: Map<string, AgreementPoints>;
+    protectedRevisions: Set<string>;
     exactReferences: Map<string, Set<string>>;
 }
 
@@ -25,6 +27,8 @@ export interface FileRetentionIssue {
     id: string;
     revision: string;
 }
+
+export type MissingRevisionReferenceReader = (id: string, revision: string) => Promise<readonly string[] | undefined>;
 
 type HistoryStatus = "available" | "missing" | "deleted" | "unknown";
 type History = { rev: string; status: HistoryStatus }[];
@@ -95,7 +99,14 @@ function readReferences(document: EntryDoc): { chunkIds: string[]; complete: boo
         (fields.type === undefined || fields.type === EntryTypes.NOTE_LEGACY) &&
         (typeof fields.data === "string" ||
             (Array.isArray(fields.data) && fields.data.every((part) => typeof part === "string")));
-    return { chunkIds: [], complete: tombstone || inlineLegacy || NON_CHUNK_RECORD_TYPES.has(fields.type) };
+    return {
+        chunkIds: [],
+        complete:
+            tombstone ||
+            inlineLegacy ||
+            NON_CHUNK_RECORD_TYPES.has(fields.type) ||
+            isDeviceAgreementControlDocument(fields),
+    };
 }
 
 function latestCommonPoint(
@@ -262,12 +273,28 @@ async function retainConflictHistory(
     }
 }
 
+async function readVerifiedReferences(read: MissingRevisionReferenceReader, id: string, revision: string) {
+    try {
+        const references = await read(id, revision);
+        if (!Array.isArray(references)) {
+            return;
+        }
+        const chunkIds = [...references];
+        if (chunkIds.every(isChunkId)) {
+            return chunkIds;
+        }
+    } catch {
+        // Unavailable exact references leave the revision's required coverage unknown.
+    }
+}
+
 export async function inspectFileChunkReferences({
     source,
     id,
     leaves,
     evidence,
     participantCount,
+    readMissingRevisionReferences,
     signal,
 }: {
     source: DiagnosticDatabaseSource;
@@ -275,6 +302,7 @@ export async function inspectFileChunkReferences({
     leaves?: DiagnosticDocumentLeaves;
     evidence: FileRetentionEvidence;
     participantCount: number;
+    readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[]; retainedAllHistory: boolean }> {
     const issues: FileRetentionIssue[] = [];
@@ -298,7 +326,7 @@ export async function inspectFileChunkReferences({
         }
     };
 
-    const needed = new Set(evidence.anchors);
+    const needed = new Set([...evidence.anchors, ...evidence.protectedRevisions]);
     for (const { latest, previous } of evidence.agreements.values()) {
         needed.add(latest);
         if (previous !== undefined) {
@@ -368,16 +396,33 @@ export async function inspectFileChunkReferences({
     for (const branch of retainedBranches) {
         planBranchReads(planned, branch, commonPoint);
     }
+    await reader.read(planned);
     if (leaves) {
-        await reader.read(planned);
         await retainConflictHistory(liveBranches, planned, needed, evidence.exactReferences, reader, signal);
-        await reader.read(planned);
+        await reader.read(readMissingRevisionReferences ? new Set([...planned, ...needed]) : planned);
     }
 
     for (const revision of new Set([...planned, ...needed])) {
         if (signal?.aborted) break;
         const result = reader.reads.get(revision);
-        if (result?.kind === "missing" && !needed.has(revision)) continue;
+        if (result?.kind === "missing") {
+            if (!needed.has(revision)) {
+                continue;
+            }
+            if (
+                readMissingRevisionReferences &&
+                !evidence.exactReferences.has(revision) &&
+                parseRevisionIdentifier(revision)
+            ) {
+                const references = await readVerifiedReferences(readMissingRevisionReferences, id, revision);
+                if (references !== undefined) {
+                    for (const chunkId of references) {
+                        chunkIds.add(chunkId);
+                    }
+                    continue;
+                }
+            }
+        }
         protect(revision, result?.kind === "body" ? result.body : undefined);
     }
     return { chunkIds, issues, retainedAllHistory: !commonPoint && retainedBranches.length > 0 };

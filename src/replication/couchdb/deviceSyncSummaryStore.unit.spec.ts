@@ -16,7 +16,12 @@ import {
 import { Logger } from "@lib/common/logger.ts";
 import { enableEncryption } from "@lib/pouchdb/encryption.ts";
 import { PouchDB } from "@lib/pouchdb/pouchdb-http.ts";
-import { publishDeviceSyncSummary, publishDeviceSyncSummaryForReadmission } from "../index.ts";
+import {
+    DEVICE_AGREEMENT_CONTROL_ID,
+    publishDeviceSyncSummary,
+    publishDeviceSyncSummaryForReadmission,
+    type DeviceAgreementMember,
+} from "../index.ts";
 import { LiveSyncCouchDBReplicator } from "./LiveSyncReplicator.ts";
 
 const HEAD = "_local/0226942" as DocumentID;
@@ -72,6 +77,8 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
     ]);
     const requests: { path: string; method: string; body: BodyInit | null | undefined }[] = [];
     const errors = new Map<string, { status: number; error: string; reason: string }>();
+    const server = { uuid: "couchdb-server-id" };
+    const agreementReads: { keys: readonly string[]; includeDocs: string | null; conflicts: string | null }[] = [];
     const db = new PouchDB<EntryDoc>(`https://${hostname}/vault`, {
         adapter: "http",
         skip_setup: true,
@@ -81,7 +88,30 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
             const method = options?.method ?? "GET";
             requests.push({ path, method, body: options?.body });
             if (path === "/") {
-                return Response.json({ uuid: "couchdb-server-id" });
+                return Response.json(server);
+            }
+            if (path === "/vault/_all_docs" && method === "POST") {
+                const { keys } = JSON.parse(String(options?.body)) as { keys: string[] };
+                agreementReads.push({
+                    keys,
+                    includeDocs: url.searchParams.get("include_docs"),
+                    conflicts: url.searchParams.get("conflicts"),
+                });
+                const fault = errors.get("_all_docs");
+                if (fault) {
+                    return Response.json({ error: fault.error, reason: fault.reason }, { status: fault.status });
+                }
+                const rows = keys.map((key) => {
+                    const doc = documents.get(key);
+                    if (doc === undefined) {
+                        return { key, error: "not_found" };
+                    }
+                    if (doc._deleted === true) {
+                        return { key, id: key, value: { rev: doc._rev, deleted: true }, doc: null };
+                    }
+                    return { key, id: key, value: { rev: doc._rev }, doc };
+                });
+                return Response.json({ total_rows: rows.length, offset: 0, rows });
             }
             if (!path.startsWith("/vault/_local/")) {
                 throw new Error(`Unexpected request ${method} ${path}`);
@@ -134,6 +164,7 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
     } as never);
     const connect = vi.spyOn(replicator, "connectRemoteCouchDBWithSetting").mockResolvedValue({ db, close } as never);
     return {
+        agreementReads,
         close,
         connect,
         db,
@@ -144,6 +175,7 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
         ordinarySalt,
         replicator,
         requests,
+        server,
         setting,
         syncParameters,
     };
@@ -362,5 +394,119 @@ describe("CouchDB Device Sync Summary transport", () => {
         expect(first).toEqual(same);
         expect(first).not.toEqual(next);
         expect(first).not.toContain("example.test");
+    });
+});
+
+const agreementMembers = [
+    {
+        deviceId: DEVICE,
+        databaseId: DATABASE,
+        floor: { publication: 4, fingerprint: "a".repeat(64), lastAppliedGC: 2 },
+    },
+    {
+        deviceId: "observed-node",
+        databaseId: "local-db-2",
+        floor: { publication: 7, fingerprint: "b".repeat(64), lastAppliedGC: 3 },
+    },
+] satisfies readonly DeviceAgreementMember[];
+
+function agreementControl(remoteId: string) {
+    return {
+        _id: DEVICE_AGREEMENT_CONTROL_ID,
+        _rev: "4-control",
+        version: 1,
+        remoteId,
+        members: agreementMembers,
+        lastCompletedGeneration: 3,
+        runInProgress: { stage: "preparing" },
+    };
+}
+
+describe("CouchDB agreement membership authority", () => {
+    it("reads current Milestone and the keyed control without writing or fetching the roster's reports", async () => {
+        const { agreementReads, documents, milestone, replicator, requests, setting } = createRemote();
+        await replicator.withDeviceSyncSummaryStore(setting, async ({ remoteId, readAgreementAuthority }) => {
+            const read = readAgreementAuthority!;
+            await expect(read()).resolves.toEqual({ revision: null, deviceIds: [DEVICE, "observed-node"] });
+            milestone.accepted_nodes.push("new-node");
+            await expect(read()).resolves.toEqual({ revision: null, deviceIds: [DEVICE, "new-node", "observed-node"] });
+            milestone.accepted_nodes.pop();
+            const control = { ...agreementControl(remoteId), members: [...agreementMembers].reverse() };
+            documents.set(DEVICE_AGREEMENT_CONTROL_ID, control);
+            await expect(read()).resolves.toEqual({
+                revision: "4-control",
+                deviceIds: [DEVICE, "observed-node"],
+                members: agreementMembers,
+            });
+            expect(documents.get(DEVICE_AGREEMENT_CONTROL_ID)).toEqual(control);
+            documents.set(DEVICE_AGREEMENT_CONTROL_ID, { ...control, _rev: "5-control-updated" });
+            await expect(read()).resolves.toMatchObject({ revision: "5-control-updated" });
+        });
+        expect(agreementReads).toEqual(
+            Array(4).fill({ keys: [DEVICE_AGREEMENT_CONTROL_ID], includeDocs: "true", conflicts: "true" })
+        );
+        expect(requests.filter(({ path }) => path === `/vault/${MILESTONE_DOCID}`)).toHaveLength(5);
+        expect(requests.filter(({ method }) => method !== "GET").map(({ path }) => path)).toEqual(
+            Array(4).fill("/vault/_all_docs")
+        );
+    });
+
+    it("distinguishes an unreadable remote from an absent control document", async () => {
+        const { errors, replicator, setting } = createRemote();
+        await replicator.withDeviceSyncSummaryStore(setting, async ({ readAgreementAuthority }) => {
+            errors.set("_all_docs", { status: 404, error: "not_found", reason: "no_db_file" });
+            await expect(readAgreementAuthority!()).rejects.toThrow();
+        });
+    });
+
+    it.each([
+        { _deleted: true },
+        { _conflicts: ["4-conflicting"] },
+        { _deleted_conflicts: ["4-conflicting"] },
+        { _rev: "bad-revision" },
+        { version: 2 },
+        { _id: "other-document" },
+        { remoteId: "other-remote" },
+        { members: [agreementMembers[0]] },
+        { members: [agreementMembers[0], agreementMembers[0]] },
+        { members: [{ ...agreementMembers[0], databaseId: "other-local-database" }, agreementMembers[1]] },
+        {
+            members: [
+                { ...agreementMembers[0], floor: { ...agreementMembers[0].floor, lastAppliedGC: -1 } },
+                agreementMembers[1],
+            ],
+        },
+    ])("rejects an unavailable or inconsistent control record %j", async (fields) => {
+        const { documents, replicator, setting } = createRemote({ encrypt: false });
+        await replicator.withDeviceSyncSummaryStore(setting, async ({ remoteId, readAgreementAuthority }) => {
+            documents.set(DEVICE_AGREEMENT_CONTROL_ID, { ...agreementControl(remoteId), ...fields });
+            await expect(readAgreementAuthority!()).rejects.toThrow();
+        });
+    });
+
+    it.each([
+        "remote physical database",
+        "local physical database",
+        "local device",
+        "Milestone instance",
+        "Milestone roster",
+    ])("rejects a change to the bound %s while reading authority", async (binding) => {
+        const { localDatabase, milestone, replicator, server, setting } = createRemote({ encrypt: false });
+        await replicator.withDeviceSyncSummaryStore(setting, async ({ readAgreementAuthority }) => {
+            const read = readAgreementAuthority!;
+            await expect(read()).resolves.toMatchObject({ revision: null });
+            if (binding === "remote physical database") {
+                server.uuid = "other-server";
+            } else if (binding === "local physical database") {
+                localDatabase.id.mockResolvedValue("other-database");
+            } else if (binding === "local device") {
+                localDatabase.get.mockResolvedValue({ _id: NODEINFO_DOCID, nodeid: "other-node" });
+            } else if (binding === "Milestone instance") {
+                milestone.created += 1;
+            } else {
+                Object.assign(milestone, { accepted_nodes: "unreadable" });
+            }
+            await expect(read()).rejects.toThrow();
+        });
     });
 });

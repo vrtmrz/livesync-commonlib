@@ -186,3 +186,29 @@ export type {
     DeviceSyncSummarySession,
     DeviceSyncSummaryStore,
 } from "./couchdb/deviceSyncSummary.ts";
+
+type DeviceAgreementReportProtocol = typeof import("./couchdb/deviceAgreementReport.ts");
+export const publishDeviceAgreementReport: DeviceAgreementReportProtocol["publishDeviceAgreementReport"] = async (
+    ...args
+) => {
+    const protocol = await import("./couchdb/deviceAgreementReport.ts");
+    return protocol.publishDeviceAgreementReport(...args);
+};
+export const readDeviceAgreementReports: DeviceAgreementReportProtocol["readDeviceAgreementReports"] = async (
+    ...args
+) => {
+    const protocol = await import("./couchdb/deviceAgreementReport.ts");
+    return protocol.readDeviceAgreementReports(...args);
+};
+export type {
+    DeviceAgreementFile,
+    DeviceAgreementMember,
+    DeviceAgreementReport,
+    DeviceAgreementReportParticipant,
+} from "./couchdb/deviceAgreementReport.ts";
+
+export {
+    DEVICE_AGREEMENT_CONTROL_ID,
+    isDeviceAgreementControlDocument,
+    type DeviceAgreementAuthority,
+} from "./couchdb/deviceAgreementAuthority.ts";

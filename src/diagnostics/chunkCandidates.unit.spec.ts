@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import type { DocumentID, EntryDoc } from "../common/types.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "../replication/couchdb/deviceAgreementAuthority.ts";
 import {
     DiagnosticReadError,
     createLocalDiagnosticSource,
@@ -32,6 +33,24 @@ function revision(id: string, path: string[], children: string[], fields: object
 
 function participant(id: string, files: readonly ChunkCandidateFileEvidence[] = []) {
     return { id, evidence: { coverage: { status: "complete" as const }, files } };
+}
+
+function agreementControl(id: string = DEVICE_AGREEMENT_CONTROL_ID, fields: object = {}): FixtureRevision {
+    return {
+        _id: id,
+        _rev: "1-authority",
+        _revisions: { start: 1, ids: ["authority"] },
+        version: 1,
+        remoteId: "a".repeat(64),
+        members: [
+            {
+                deviceId: "observed-device",
+                databaseId: "physical-db",
+                floor: { publication: 2, fingerprint: "b".repeat(64), lastAppliedGC: 1 },
+            },
+        ],
+        ...fields,
+    } as unknown as FixtureRevision;
 }
 
 describe("GC V4 candidate inspection", () => {
@@ -114,6 +133,43 @@ describe("GC V4 candidate inspection", () => {
             candidates: [],
             held: ["h:compacted", "h:discarded", "h:intermediate", "h:orphan"],
             issues: [{ reason: "revision-unavailable", id, revision: "5-intermediate" }],
+        });
+    });
+
+    it("resolves a protection-only revision without widening the qualified interval", async () => {
+        const id = "readmission.md";
+        const path = ["discarded", "oldPoint", "previous", "latest"];
+        const chunks = ["h:discarded", "h:old-point", "h:previous", "h:latest", "h:orphan"];
+        await store(
+            path.map((_, index) => revision(id, path.slice(0, index + 1), [chunks[index]])),
+            chunks
+        );
+        const agreements = { latest: "4-latest", previous: "3-previous" };
+        const participants = [participant("A", [{ id, agreements, revisions: [{ revision: "2-oldPoint" }] }])];
+        const source = sourceWithRevisionPaths();
+        expect(await inspectChunkCandidates({ source, participants })).toMatchObject({
+            status: "complete",
+            protected: ["h:latest", "h:old-point", "h:previous"],
+            candidates: ["h:discarded", "h:orphan"],
+            held: [],
+        });
+
+        const denied = sourceWithRevisionPaths({ "2-oldPoint": new DiagnosticReadError("document-unreadable") });
+        expect(await inspectChunkCandidates({ source: denied, participants })).toMatchObject({
+            status: "partial",
+            protected: ["h:latest", "h:previous"],
+            candidates: [],
+            held: ["h:discarded", "h:old-point", "h:orphan"],
+            issues: [{ reason: "revision-unavailable", id, revision: "2-oldPoint" }],
+        });
+        const exact = [
+            participant("A", [{ id, agreements, revisions: [{ revision: "2-oldPoint", chunkIds: ["h:old-point"] }] }]),
+        ];
+        expect(await inspectChunkCandidates({ source: denied, participants: exact })).toMatchObject({
+            status: "complete",
+            protected: ["h:latest", "h:old-point", "h:previous"],
+            candidates: ["h:discarded", "h:orphan"],
+            held: [],
         });
     });
 
@@ -333,13 +389,21 @@ describe("GC V4 candidate inspection", () => {
             ])
         );
         const agreements = { latest: "3-latest", previous: "1-previous" };
+        const readMissingRevisionReferences = vi.fn(
+            async (): Promise<readonly string[] | undefined> => ["h:missing-previous"]
+        );
         expect(
-            await inspectChunkCandidates({ source, participants: [participant("A", [{ id, agreements }])] })
+            await inspectChunkCandidates({
+                source,
+                participants: [participant("A", [{ id, agreements }])],
+                readMissingRevisionReferences,
+            })
         ).toMatchObject({
             status: "complete",
             candidates: ["h:missing-intermediate", "h:missing-previous", "h:orphan"],
             protected: ["h:head", "h:latest", "h:previous"],
         });
+        expect(readMissingRevisionReferences).not.toHaveBeenCalled();
 
         const compactedAgreement = { latest: "3-latest", previous: "2-missingPrevious" };
         expect(
@@ -353,9 +417,63 @@ describe("GC V4 candidate inspection", () => {
             held: ["h:missing-intermediate", "h:missing-previous", "h:orphan", "h:previous"],
             issues: [{ reason: "revision-unavailable", id, revision: "2-missingPrevious" }],
         });
+        const participants = [participant("A", [{ id, agreements: compactedAgreement }])];
+        expect(await inspectChunkCandidates({ source, participants, readMissingRevisionReferences })).toMatchObject({
+            status: "complete",
+            protected: ["h:head", "h:latest", "h:missing-previous"],
+            candidates: ["h:missing-intermediate", "h:orphan", "h:previous"],
+        });
+        expect(readMissingRevisionReferences).toHaveBeenCalledExactlyOnceWith(id, "2-missingPrevious");
+
+        readMissingRevisionReferences.mockClear();
+        const denied = sourceWithRevisionPaths({ "2-missingPrevious": new DiagnosticReadError("document-unreadable") });
+        expect(
+            await inspectChunkCandidates({ source: denied, participants, readMissingRevisionReferences })
+        ).toMatchObject({
+            status: "partial",
+            candidates: [],
+            issues: [{ reason: "revision-unavailable", id, revision: "2-missingPrevious" }],
+        });
+        expect(readMissingRevisionReferences).not.toHaveBeenCalled();
+
+        readMissingRevisionReferences.mockResolvedValueOnce([]);
+        expect(await inspectChunkCandidates({ source, participants, readMissingRevisionReferences })).toMatchObject({
+            status: "complete",
+            protected: ["h:head", "h:latest"],
+            candidates: ["h:missing-intermediate", "h:missing-previous", "h:orphan", "h:previous"],
+        });
+
+        readMissingRevisionReferences.mockResolvedValueOnce(["h:missing-previous", "not-a-chunk"]);
+        expect(await inspectChunkCandidates({ source, participants, readMissingRevisionReferences })).toMatchObject({
+            status: "partial",
+            protected: ["h:head", "h:latest"],
+            candidates: [],
+            issues: [{ reason: "revision-unavailable", id, revision: "2-missingPrevious" }],
+        });
+
         expect(
             await inspectChunkCandidates({
                 source,
+                readMissingRevisionReferences,
+                participants: [
+                    {
+                        id: "A",
+                        evidence: { coverage: { status: "partial" }, files: [{ id, agreements: compactedAgreement }] },
+                    },
+                ],
+            })
+        ).toMatchObject({
+            status: "partial",
+            protected: ["h:head", "h:latest", "h:missing-previous"],
+            candidates: [],
+            held: ["h:missing-intermediate", "h:orphan", "h:previous"],
+        });
+
+        readMissingRevisionReferences.mockClear();
+        expect(
+            await inspectChunkCandidates({
+                source,
+                readMissingRevisionReferences,
                 participants: [
                     participant("A", [
                         {
@@ -371,6 +489,7 @@ describe("GC V4 candidate inspection", () => {
             protected: ["h:head", "h:latest", "h:missing-previous"],
             candidates: ["h:missing-intermediate", "h:orphan", "h:previous"],
         });
+        expect(readMissingRevisionReferences).not.toHaveBeenCalled();
     });
 
     it("allows a compacted intermediate only when all required references are still known", async () => {
@@ -523,6 +642,48 @@ describe("GC V4 candidate inspection", () => {
             candidates: [],
             held: ["h:orphan"],
             issues: [{ reason: "unsupported-references", id: "unknown.md", revision: "1-unknown" }],
+        });
+    });
+
+    it("continues inspecting candidates when a supported GC control document is present", async () => {
+        await store([agreementControl()], ["h:orphan"]);
+        expect(await inspectChunkCandidates({ source: sourceWithRevisionPaths(), participants: [] })).toMatchObject({
+            status: "complete",
+            protected: [],
+            candidates: ["h:orphan"],
+            held: [],
+            issues: [],
+        });
+    });
+
+    it("protects Metadata references from a conflicting leaf under the control ID", async () => {
+        const id = DEVICE_AGREEMENT_CONTROL_ID;
+        await store([agreementControl(), revision(id, ["file"], ["h:live"])], ["h:live", "h:orphan"]);
+        const result = await inspectChunkCandidates({ source: sourceWithRevisionPaths(), participants: [] });
+        expect(result.protected).toEqual(["h:live"]);
+        expect(result.candidates).not.toContain("h:live");
+    });
+
+    it.each([
+        ["control fields under another ID", "other-document", {}],
+        ["unsupported version", DEVICE_AGREEMENT_CONTROL_ID, { version: 2 }],
+        ["invalid remote identity", DEVICE_AGREEMENT_CONTROL_ID, { remoteId: "not-a-remote-identity" }],
+        [
+            "invalid floor",
+            DEVICE_AGREEMENT_CONTROL_ID,
+            {
+                members: [{ deviceId: "observed-device", databaseId: "physical-db", floor: { publication: 2 } }],
+            },
+        ],
+        ["unknown document fields", DEVICE_AGREEMENT_CONTROL_ID, { future: { references: ["h:orphan"] } }],
+    ] as const)("keeps unrelated chunks held for %s", async (_case, id, fields) => {
+        await store([agreementControl(id, fields)], ["h:orphan"]);
+        expect(await inspectChunkCandidates({ source: sourceWithRevisionPaths(), participants: [] })).toMatchObject({
+            status: "partial",
+            protected: [],
+            candidates: [],
+            held: ["h:orphan"],
+            issues: [{ reason: "unsupported-references", id, revision: "1-authority" }],
         });
     });
 

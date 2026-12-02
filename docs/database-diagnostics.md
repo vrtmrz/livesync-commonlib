@@ -49,6 +49,25 @@ Pass each observer's current anchors, latest and previous distinct all-device ag
 
 The result reports distinct live IDs as `protected`, `candidates`, or `held`, with inspection coverage and issue reasons. Without a proven common point and a preceding distinct agreement for each observer, the inspection retains all available revisions on relevant branches. Complete device references for the same exact revision can cover an unavailable required body. An explicitly missing intermediate body on an ordinary chain may be skipped. Access, transport, and decoding failures leave its references uncertain. If that uncertainty is unbounded, the remaining IDs are held. A change to the source sequence also holds the remaining alternatives. Results reflect the evidence inspected and are a read-only estimate. Collection requires separate coordination and validation.
 
+The replication entry point exposes `publishDeviceAgreementReport` and
+`readDeviceAgreementReports` for the CouchDB Device Sync Summary session.
+Each owner binds its report to its verified Head, the physical databases
+in the enrolment, and the applicable readmission publications. A small
+report takes one owner document. Larger reports publish verified pages
+before replacing that document. Use the session store to apply the Vault's
+encryption policy to both forms.
+
+Check membership with `readAgreementAuthority` and read each owner's Head
+before using its report. Recheck the authority, the Heads, and the report
+editions after inspection. Pass earlier revisions whose agreement has
+expired as `revisions`. Omitting their Chunk list asks the inspector to
+read those exact bodies. An empty list confirms that a revision references
+no Chunks. Supply `readMissingRevisionReferences` to ask an enrolled
+device for the references of a required revision whose body is missing on
+CouchDB. The callback receives the exact Metadata ID and revision. Readable
+bodies use the existing source. Pending saves and transfers require
+separate device evidence.
+
 ### Compact Integrity Markdown report
 
 Integrity Markdown retains its status, name mode, versions, settings, scope, coverage, and count summary, with separate counts for content and Vault checks which were not performed. **State counts** count observations, not unique files; each local or remote observation contributes to its state total. The **Review index** lists references to observations which match review conditions, before **Findings**. Those conditions are identity mismatches, current conflicts, case- or NFC-equivalent paths, non-NFC paths, a missing group in the other inspected source, missing or unreadable content or Vault files, unavailable Chunks, different or unavailable comparisons, non-zero measured differences, and absent Metadata. These are review candidates, not findings of corruption. An observation outside the index is still present in **Findings**, and unchecked content or Vault state is not evidence of health.

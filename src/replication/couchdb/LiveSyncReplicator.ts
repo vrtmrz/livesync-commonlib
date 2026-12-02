@@ -113,6 +113,7 @@ import {
 } from "@lib/replication/joinedDevices.ts";
 import { Sha256 } from "@aws-crypto/sha256-js";
 import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID, projectDeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
 import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
 
@@ -149,6 +150,27 @@ function assertSummaryReadmissionOpen(milestone: EntryMilestoneInfo): void {
     if (milestone.locked !== false) {
         throw new Error("The remote is locked for Device Sync Summary readmission.");
     }
+}
+
+function agreementMilestoneDeviceIds(milestone: EntryMilestoneInfo): readonly string[] {
+    const { accepted_nodes, node_info, node_chunk_info, tweak_values } = milestone;
+    const rosterMaps = [node_info, node_chunk_info, tweak_values];
+    if (
+        milestone._id !== MILESTONE_DOCID ||
+        !Array.isArray(accepted_nodes) ||
+        !accepted_nodes.every((id) => typeof id === "string" && id.trim().length > 0) ||
+        !rosterMaps.every(
+            (map) =>
+                map === undefined ||
+                (typeof map === "object" &&
+                    map !== null &&
+                    !Array.isArray(map) &&
+                    Object.keys(map).every((id) => id.trim().length > 0))
+        )
+    ) {
+        throw new Error("The remote Milestone roster is unavailable.");
+    }
+    return projectJoinedDevices(milestone).devices.map(({ id }) => id);
 }
 
 type SyncProcessingResult =
@@ -2573,11 +2595,53 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 async () => assertSummaryWriteAdmission(await checkCurrentDatabase(), deviceId)
             );
             const boundLocal = local as typeof local & { id?: () => Promise<string> };
+            let authorityLocalDatabaseId: string | undefined;
             return await use({
                 remoteId,
                 deviceId,
                 deviceIds,
                 store,
+                readAgreementAuthority: async () => {
+                    const databaseId = await boundLocal.id?.();
+                    if (
+                        typeof databaseId !== "string" ||
+                        databaseId.length === 0 ||
+                        (authorityLocalDatabaseId !== undefined && authorityLocalDatabaseId !== databaseId) ||
+                        this.rawDatabase !== local
+                    ) {
+                        throw new Error("The local agreement membership binding changed.");
+                    }
+                    authorityLocalDatabaseId = databaseId;
+                    const { rows } = await remote.allDocs({
+                        keys: [DEVICE_AGREEMENT_CONTROL_ID],
+                        include_docs: true,
+                        conflicts: true,
+                    });
+                    const [current, remoteDatabaseId, localDatabaseId, localDeviceId] = await Promise.all([
+                        readMilestone(),
+                        remote.id(),
+                        boundLocal.id?.(),
+                        this.getOwnJoinedDeviceId(),
+                    ]);
+                    if (
+                        this.rawDatabase !== local ||
+                        localDatabaseId !== databaseId ||
+                        localDeviceId !== deviceId ||
+                        remoteSummaryInstanceId(remoteDatabaseId, current.created) !== remoteId
+                    ) {
+                        throw new Error("The local or remote agreement membership binding changed.");
+                    }
+                    const authority = await projectDeviceAgreementAuthority(
+                        rows,
+                        remoteId,
+                        agreementMilestoneDeviceIds(current),
+                        { deviceId, databaseId }
+                    );
+                    if (this.rawDatabase !== local) {
+                        throw new Error("The local agreement membership binding changed.");
+                    }
+                    return authority;
+                },
                 publishForReadmission: async (evidence, previous, check) => {
                     const databaseId = evidence.databaseId;
                     const checkBinding = async () => {

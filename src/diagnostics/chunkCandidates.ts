@@ -5,6 +5,7 @@ import {
     type AgreementPoints,
     type FileRetentionEvidence,
     type FileRetentionIssue,
+    type MissingRevisionReferenceReader,
 } from "./chunkCandidateHistory.ts";
 import { isDiagnosticSequence } from "./documentLeaves.ts";
 import type { DiagnosticDatabaseSource, DiagnosticDocumentLeaves, DiagnosticStatus } from "./types.ts";
@@ -14,8 +15,8 @@ export interface ChunkCandidateFileEvidence {
     anchor?: string;
     /** Points already verified against the same membership by this observer. */
     agreements?: AgreementPoints;
-    /** Complete Chunk references for an exact revision, including revisions readable only on a device. */
-    revisions?: readonly { revision: string; chunkIds: readonly string[] }[];
+    /** Exact revisions to protect, with optional complete references when known to a device. */
+    revisions?: readonly { revision: string; chunkIds?: readonly string[] }[];
 }
 
 export interface ChunkCandidateParticipant {
@@ -33,6 +34,8 @@ export interface ChunkCandidateOptions {
     source: DiagnosticDatabaseSource;
     /** The caller supplies the verified roster and evidence for this remote and enrolment. Omit for an unknown roster. */
     participants?: readonly ChunkCandidateParticipant[];
+    /** Read verified complete references for a required revision confirmed missing on the source. */
+    readMissingRevisionReferences?: MissingRevisionReferenceReader;
     /** Code-unit ordering of Chunk IDs. Metadata is inspected across the entire source. */
     range?: { startInclusive?: string; endExclusive?: string };
     signal?: AbortSignal;
@@ -58,7 +61,7 @@ export interface ChunkCandidateResult {
 }
 
 function emptyFileEvidence(): FileRetentionEvidence {
-    return { anchors: new Set(), agreements: new Map(), exactReferences: new Map() };
+    return { anchors: new Set(), agreements: new Map(), protectedRevisions: new Set(), exactReferences: new Map() };
 }
 
 function collectParticipantEvidence(participants: ChunkCandidateOptions["participants"]) {
@@ -116,11 +119,19 @@ function collectParticipantEvidence(participants: ChunkCandidateOptions["partici
                 indexed.agreements.set(id, file.agreements);
             }
             for (const { revision, chunkIds } of file.revisions ?? []) {
-                const known = chunkIds.filter(isChunkId);
+                const known = chunkIds?.filter(isChunkId) ?? [];
                 for (const chunkId of known) {
                     protectedIds.add(chunkId);
                 }
-                if (known.length !== chunkIds.length || parseRevisionIdentifier(revision) === undefined) {
+                if (!parseRevisionIdentifier(revision)) {
+                    markCoverage(id);
+                    continue;
+                }
+                indexed.protectedRevisions.add(revision);
+                if (chunkIds === undefined) {
+                    continue;
+                }
+                if (known.length !== chunkIds.length) {
                     markCoverage(id);
                     continue;
                 }
@@ -165,6 +176,7 @@ function inRange(id: string, range: ChunkCandidateOptions["range"]): boolean {
 export async function inspectChunkCandidates({
     source,
     participants,
+    readMissingRevisionReferences,
     range,
     signal,
 }: ChunkCandidateOptions): Promise<ChunkCandidateResult> {
@@ -185,6 +197,7 @@ export async function inspectChunkCandidates({
             leaves,
             evidence: files.get(id) ?? emptyFileEvidence(),
             participantCount,
+            readMissingRevisionReferences,
             signal,
         });
         files.delete(id);
