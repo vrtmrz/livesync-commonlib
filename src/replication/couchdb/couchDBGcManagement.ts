@@ -8,8 +8,11 @@ import {
 } from "@lib/common/types.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
+import { declareRemoteFeatures } from "@lib/pouchdb/negotiation.ts";
+import { COUCHDB_GC_GENERATION_LOCKS_FEATURE } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID, type DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import { readDeviceSyncSummaries, type DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
+import { enrolGcGenerationZero, type GcInitialEnrolmentResult } from "./gcInitialEnrolment.ts";
 import {
     cancelGcBatch,
     collectGcBatch,
@@ -28,6 +31,7 @@ import {
     type GcRecoveryIO,
 } from "./gcRecoveryCompletion.ts";
 import { publishGcRepairRequest, serviceGcRepairRequests } from "./gcRepairRequests.ts";
+import { settleRetiredGcMetadataReferences } from "./gcLiveMetadataReferences.ts";
 import {
     isGcRecoveryReleased,
     pruneGcReleasedLocalRecovery,
@@ -56,8 +60,11 @@ export type CouchDBGcChunkRestoreRequest = GcDeletion & {
 export type CouchDBGcResumeRequest = Pick<CouchDBGcCollectionRequest, "runId" | "recheckCandidates" | "signal">;
 export type CouchDBGcCancelRequest = Pick<CouchDBGcCollectionRequest, "runId" | "signal">;
 export type CouchDBGcReleaseRequest = { readonly settlement?: GcRecoverySettlement; readonly signal?: AbortSignal };
+export type CouchDBGcEnrolmentRequest = { readonly signal?: AbortSignal };
+export type CouchDBGcEnrolmentResult = GcInitialEnrolmentResult;
 
 export interface CouchDBGcManagement {
+    enrolCouchDBGc(setting: RemoteDBSettings, request?: CouchDBGcEnrolmentRequest): Promise<CouchDBGcEnrolmentResult>;
     collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest): Promise<GcCollectionOutcome>;
     resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest): ReturnType<typeof resumeGcBatch>;
     cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest): ReturnType<typeof cancelGcBatch>;
@@ -123,6 +130,23 @@ function createGcRecoveryIO(context: CouchDBGcContext) {
             ),
         restoreRepairRequest: (request: CouchDBGcChunkRestoreRequest) => restoreGcRepairRequest(context, request, true),
         recovery: createGcCollectorRecoveryStore(local, binding, verifyChunk),
+        verifyRetiredLiveMetadataReferences: (completion, deletions) =>
+            settleRetiredGcMetadataReferences(
+                remote,
+                deletions,
+                verifyChunk,
+                (deletion) =>
+                    restoreGcRepairRequest(
+                        context,
+                        {
+                            ...deletion,
+                            runId: completion.runId,
+                            generation: completion.generation,
+                        },
+                        true
+                    ),
+                checkActive
+            ),
         checkActive,
     } satisfies GcRecoveryIO;
 }
@@ -243,6 +267,63 @@ function createGcCollectorIO(
 
 function gcRunIdentity({ remoteId, deviceId, databaseId }: GcLocalBinding, runId: string) {
     return { remoteId, owner: { deviceId, databaseId }, runId };
+}
+
+export function enrolCouchDBGc(context: CouchDBGcContext): Promise<GcInitialEnrolmentResult> {
+    const { binding, remote, summaries, readAuthority, checkActive } = context;
+    const controlDb = remote as GcDatabase;
+    return enrolGcGenerationZero({
+        binding,
+        readAuthority,
+        readHeads: ({ deviceIds }) =>
+            readDeviceSyncSummaries({
+                remoteId: binding.remoteId,
+                deviceId: binding.deviceId,
+                deviceIds,
+                store: summaries,
+            }),
+        declareGcCapability: () => declareRemoteFeatures(controlDb, [COUCHDB_GC_GENERATION_LOCKS_FEATURE]),
+        compareAndSwapControl: async (expectedRevision, members, gc) => {
+            const current = await readAuthority();
+            const expectedDeviceIds = members.map(({ deviceId }) => deviceId).sort();
+            const currentDeviceIds = [...current.deviceIds].sort();
+            if (
+                current.revision !== expectedRevision ||
+                JSON.stringify(currentDeviceIds) !== JSON.stringify(expectedDeviceIds) ||
+                (expectedRevision !== null && JSON.stringify(current.members) !== JSON.stringify(members))
+            ) {
+                return undefined;
+            }
+            checkActive();
+            const id = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+            const writeDocument = {
+                _id: id,
+                ...(expectedRevision === null ? {} : { _rev: expectedRevision }),
+                version: 1,
+                remoteId: binding.remoteId,
+                members,
+                gc,
+            };
+            try {
+                const write = await controlDb.put(writeDocument);
+                if (!write.ok || write.id !== id || !parseRevisionIdentifier(write.rev)) {
+                    throw new Error("Could not verify the CouchDB garbage collection initial control write.");
+                }
+                return write.rev;
+            } catch (error) {
+                if (
+                    typeof error === "object" &&
+                    error !== null &&
+                    "status" in error &&
+                    (error as { status?: unknown }).status === 409
+                ) {
+                    return undefined;
+                }
+                throw error;
+            }
+        },
+        checkActive,
+    });
 }
 
 export function collectCouchDBGcBatch(context: CouchDBGcContext, request: CouchDBGcCollectionRequest) {

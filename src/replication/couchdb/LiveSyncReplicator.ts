@@ -117,6 +117,7 @@ import { DEVICE_AGREEMENT_CONTROL_ID, projectDeviceAgreementAuthority } from "./
 import {
     cancelCouchDBGcBatch,
     collectCouchDBGcBatch,
+    enrolCouchDBGc as enrolCouchDBGcControl,
     releaseCouchDBGcRecovery,
     requestCouchDBGcChunkRepair,
     restoreCouchDBGcChunk,
@@ -126,6 +127,8 @@ import {
     type CouchDBGcChunkRestoreRequest,
     type CouchDBGcCollectionRequest,
     type CouchDBGcContext,
+    type CouchDBGcEnrolmentRequest,
+    type CouchDBGcEnrolmentResult,
     type CouchDBGcManagement,
     type CouchDBGcReleaseRequest,
     type CouchDBGcResumeRequest,
@@ -134,7 +137,7 @@ import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceS
 import { createGcChunkVerifier } from "./gcChunkRepair.ts";
 import { createGcCollectorRecoveryStore } from "./gcCollectorRecovery.ts";
 import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
-import { planGcGeneration, readGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
+import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
 import {
     GcAdmissionChangedError,
     prepareGcTransfer,
@@ -850,6 +853,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                                 )
                             ) {
                                 // The ordinary pull carries lock changes and notifications for private repair requests.
+                                syncHandler.cancel();
+                                await syncHandler;
                                 return { action: "NEED_RESURRECT" };
                             }
                         } else {
@@ -1062,6 +1067,75 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         const remoteID = (remoteMilestone as { created?: number })?.created ?? 0;
         const localOwner = this.env.services.database.localDatabase;
         const localDB = localOwner.localDatabase;
+        const gcRemote = remoteDB as IdentifiedDatabase & { type?: () => string };
+        type ManualGcChunkSendAdmission = {
+            binding: GcLocalBinding;
+            controlRevision: string | null;
+            deviceIds: readonly string[];
+            completedGeneration: number | undefined;
+            deferredChunkIds: ReadonlySet<string>;
+        };
+        let gcChunkSendAdmission: ManualGcChunkSendAdmission | undefined;
+        if (gcRemote.type?.() === "http") {
+            let admission = await this.readGcAdmission(localOwner, localDB, gcRemote);
+            let state = await this.readLocalDatabase(localOwner, (pouch) =>
+                readGcLocalState(pouch, admission.binding)
+            );
+            const plan = planGcGeneration(admission.authority, admission.binding, state);
+            if (plan.kind === "catch-up") {
+                throw new Error(
+                    "The local CouchDB garbage collection position must catch up before manual Chunk sending."
+                );
+            }
+            if (admission.authority.gc !== undefined && plan.kind === "baseline") {
+                state = await this.readLocalDatabase(localOwner, (pouch) =>
+                    writeGcLocalState(pouch, admission.binding, state, { lastAppliedGC: 0, rechecks: new Map() })
+                );
+                const confirmed = await this.readGcAdmission(localOwner, localDB, gcRemote);
+                if (
+                    confirmed.binding.remoteId !== admission.binding.remoteId ||
+                    confirmed.binding.deviceId !== admission.binding.deviceId ||
+                    confirmed.binding.databaseId !== admission.binding.databaseId ||
+                    confirmed.authority.revision !== admission.authority.revision ||
+                    confirmed.authority.gc?.state !== "open" ||
+                    confirmed.authority.gc.completedGeneration !== 0 ||
+                    JSON.stringify([...confirmed.authority.deviceIds].sort()) !==
+                        JSON.stringify([...admission.authority.deviceIds].sort())
+                ) {
+                    throw new Error(
+                        "The CouchDB garbage collection control changed while establishing the manual Chunk baseline."
+                    );
+                }
+                admission = confirmed;
+            }
+            gcChunkSendAdmission = {
+                binding: admission.binding,
+                controlRevision: admission.authority.revision,
+                deviceIds: [...admission.authority.deviceIds].sort(),
+                completedGeneration: admission.authority.gc?.completedGeneration,
+                deferredChunkIds: new Set(state ? state.rechecks.keys() : []),
+            };
+        }
+        const checkManualGcChunkSendBoundary = async () => {
+            if (!gcChunkSendAdmission) {
+                return;
+            }
+            const current = await this.readGcAdmission(localOwner, localDB, gcRemote);
+            if (
+                current.binding.remoteId !== gcChunkSendAdmission.binding.remoteId ||
+                current.binding.deviceId !== gcChunkSendAdmission.binding.deviceId ||
+                current.binding.databaseId !== gcChunkSendAdmission.binding.databaseId ||
+                current.authority.revision !== gcChunkSendAdmission.controlRevision ||
+                JSON.stringify([...current.authority.deviceIds].sort()) !==
+                    JSON.stringify(gcChunkSendAdmission.deviceIds) ||
+                (gcChunkSendAdmission.completedGeneration === undefined
+                    ? current.authority.gc !== undefined
+                    : current.authority.gc?.state !== "open" ||
+                      current.authority.gc.completedGeneration !== gcChunkSendAdmission.completedGeneration)
+            ) {
+                throw new Error("The CouchDB garbage collection control changed during manual Chunk sending.");
+            }
+        };
         const te = new TextEncoder();
         this.log(
             this.translate("liveSyncReplicator.checkingLastSyncPoint"),
@@ -1102,8 +1176,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             const remoteDocMap = Object.fromEntries(
                 remoteDocs.rows.map((e) => [e.key, "error" in e ? e.error : e.value])
             );
-            const sendDocs = checkDocs.filter((e) => remoteDocMap[e.id] == "not_found");
+            const missingDocs = checkDocs.filter((e) => remoteDocMap[e.id] == "not_found");
+            const deferredDocs = missingDocs.filter((e) => gcChunkSendAdmission?.deferredChunkIds.has(e.id));
+            const sendDocs = missingDocs.filter((e) => !gcChunkSendAdmission?.deferredChunkIds.has(e.id));
             const sentDocs = checkDocs.filter((e) => remoteDocMap[e.id] != "not_found");
+            deferredDocs.forEach((e) => (sentMap[e.seq] = false));
             sendDocs.forEach((e) => (sentMap[e.seq] = false));
             sentDocs.forEach((e) => (sentMap[e.seq] = true));
             const sendDocsMap = Object.fromEntries(sendDocs.map((e) => [e.id, e.seq]));
@@ -1139,6 +1216,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 "send"
             );
             try {
+                await checkManualGcChunkSendBoundary();
                 const uploadBulkDocTasks = bulkDocs.map((e) => preprocessOutgoing(e));
                 const uploadBulkDocs = (await Promise.all(uploadBulkDocTasks)) as EntryLeaf[];
                 await remoteDB.bulkDocs(uploadBulkDocs, { new_edits: false });
@@ -1325,7 +1403,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         db,
                         gcSession.signal,
                         cancellationRequested,
-                        false
+                        syncMode === "pushOnly"
                     );
                     if ("status" in gc) {
                         return gc;
@@ -1366,7 +1444,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         docArrivedOnStart,
                         syncMode,
                         retrying,
-                        false
+                        false,
+                        gc.controlRevision
                     );
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -2699,7 +2778,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         db: PouchDB.Database<EntryDoc>,
         signal: AbortSignal,
         cancellationRequested: () => boolean,
-        continuous: boolean
+        checkControlPerBatch: boolean
     ): Promise<{ target: PouchDB.Database<EntryDoc>; controlRevision?: string | null } | CouchDBReplicationFailure> {
         const remote = db as IdentifiedDatabase & { type?: () => string };
         if (remote.type?.() !== "http") {
@@ -2761,7 +2840,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         withSameManagementBinding(binding, (context) => requestCouchDBGcChunkRepair(context, deletion)),
                     checkActive,
                     getTransferSignal: () => this.controller?.signal,
-                    continuous,
+                    checkControlPerBatch,
                 }
             );
             const notify = this.env.services.replication?.onCouchDBGcApplied;
@@ -2832,6 +2911,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     /** Execute one explicitly confirmed, bounded collection on the configured remote. */
+    enrolCouchDBGc(
+        setting: RemoteDBSettings,
+        request: CouchDBGcEnrolmentRequest = {}
+    ): Promise<CouchDBGcEnrolmentResult> {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => enrolCouchDBGcControl(context));
+    }
+
     collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
         return this.withCouchDBGcManagement(setting, request.signal, (context) =>
             collectCouchDBGcBatch(context, request)

@@ -45,6 +45,10 @@ export interface GcRecoveryIO {
         members: readonly DeviceAgreementMember[],
         control: GcOpenGenerationControl
     ): Promise<string>;
+    verifyRetiredLiveMetadataReferences?(
+        completion: GcRecoveryCompletion,
+        deletions: readonly GcDeletion[]
+    ): Promise<boolean>;
     verifyLive(deletions: readonly GcDeletion[]): Promise<void>;
     restoreRepairRequest?(request: GcDeletion & { runId: string; generation: number }): Promise<void>;
     checkActive?(): void;

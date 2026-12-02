@@ -122,7 +122,7 @@ async function removeReleasedRun(io: GcRecoveryIO, completion: GcRecoveryComplet
     await removeGcRecoveryCompletion(io.documents, completion);
 }
 
-/** Require verified acknowledgement and transport evidence before retiring the result and its recovery source. */
+/** Keep recovery data until member acknowledgements, known requests, and retired live references verify. */
 export async function releaseGcRecovery(
     io: GcRecoveryIO,
     settlement?: GcRecoverySettlement,
@@ -145,7 +145,7 @@ export async function releaseGcRecovery(
     }
 
     if (gc.result) {
-        if (!settlement) {
+        if (!settlement && !io.verifyRetiredLiveMetadataReferences) {
             return false;
         }
         const heads = await io.readHeads(authority);
@@ -153,7 +153,10 @@ export async function releaseGcRecovery(
             return false;
         }
         const { plan, deletions } = await readPublishedGcRecovery(io, gc);
-        if ((await settlement(structuredClone({ authority, plan, deletions, heads }))) !== true) {
+        if (
+            settlement &&
+            (await settlement(structuredClone({ authority, plan, deletions, heads }))) !== true
+        ) {
             return false;
         }
         if (!(await repairsSettled(io, completion, deletions))) {
@@ -188,7 +191,18 @@ export async function releaseGcRecovery(
         return (await readGcRecoveryCompletion(io.documents, completion.remoteId, completion.generation)) === undefined;
     }
 
-    const { plan, deletions } = await readRetiredGcRecovery(io, completion.remoteId, completion.generation);
+    const { completion: retiredCompletion, plan, deletions } = await readRetiredGcRecovery(
+        io,
+        completion.remoteId,
+        completion.generation
+    );
+    // The retained pages and body copies remain available until this current remote check succeeds.
+    if (
+        io.verifyRetiredLiveMetadataReferences &&
+        (await io.verifyRetiredLiveMetadataReferences(retiredCompletion, deletions)) !== true
+    ) {
+        return false;
+    }
     if (!(await settleGcRepairRequests(io, completion, plan, deletions, "retired"))) {
         return false;
     }

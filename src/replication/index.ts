@@ -135,6 +135,7 @@ export type { CentralCompatibilityRecoveryHint, CentralCompatibilityRejectionRea
 export {
     assessRemoteFeatureDocument,
     describeRemoteFeatureRejection,
+    COUCHDB_GC_GENERATION_LOCKS_FEATURE,
     ENCRYPTED_INTERNAL_METADATA_FEATURE,
     NFC_PATH_IDENTITY_FEATURE,
     REMOTE_FEATURE_GENERATION,
@@ -223,6 +224,8 @@ export type {
     CouchDBGcCancelRequest,
     CouchDBGcChunkRestoreRequest,
     CouchDBGcCollectionRequest,
+    CouchDBGcEnrolmentRequest,
+    CouchDBGcEnrolmentResult,
     CouchDBGcManagement,
     CouchDBGcReleaseRequest,
     CouchDBGcResumeRequest,

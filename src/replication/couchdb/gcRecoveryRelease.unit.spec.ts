@@ -3,15 +3,26 @@ import MemoryAdapter from "pouchdb-adapter-memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, E2EEAlgorithms, type DatabaseEntry, type DocumentID } from "@lib/common/types.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID, type DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
+import { releaseCouchDBGcRecovery, type CouchDBGcContext } from "./couchDBGcManagement.ts";
 import { digestEntries } from "./deviceSummaryTransport.ts";
-import type { DeviceSyncSummaryParticipant } from "./deviceSyncSummary.ts";
+import {
+    publishDeviceSyncSummary,
+    type DeviceSyncSummaryParticipant,
+    type DeviceSyncSummaryStore,
+} from "./deviceSyncSummary.ts";
 import { gcCollectionRunDocumentIds, type GcCollectionPlan } from "./gcCollector.ts";
 import { createGcCollectorRecoveryStore } from "./gcCollectorRecovery.ts";
-import { buildGcGenerationResult, type GcOpenGenerationControl } from "./gcGeneration.ts";
-import { readGcRecoveryCompletion, stageGcRecoveryCompletion, type GcRecoveryIO } from "./gcRecoveryCompletion.ts";
+import { buildGcGenerationResult, type GcDeletion, type GcOpenGenerationControl } from "./gcGeneration.ts";
+import {
+    readGcRecoveryCompletion,
+    stageGcRecoveryCompletion,
+    type GcRecoveryCompletion,
+    type GcRecoveryIO,
+} from "./gcRecoveryCompletion.ts";
 import { gcRepairRequestDocumentId, publishGcRepairRequest, serviceGcRepairRequests } from "./gcRepairRequests.ts";
 import { readGcRecoveryReleaseReceipt } from "./gcRecoveryReleaseReceipt.ts";
 import { isGcRecoveryReleased, pruneGcReleasedLocalRecovery, releaseGcRecovery } from "./gcRecoveryRelease.ts";
+import { settleRetiredGcMetadataReferences } from "./gcLiveMetadataReferences.ts";
 import { createVaultRemoteLocalDocuments } from "./remoteLocalDocument.ts";
 
 const MemoryPouch = PouchDB.plugin(MemoryAdapter).defaults({ adapter: "memory" });
@@ -167,6 +178,8 @@ async function fixture() {
         live,
         peer: recoveryIO(peer, peerLocal),
         remote,
+        local,
+        verifyChunk,
         reopenHolder: () => recoveryIO(owner, local),
         runDocuments,
         writeControl,
@@ -203,7 +216,7 @@ describe("CouchDB GC durable repair and release", () => {
         await expect(f.documents.read(requestId)).resolves.toMatchObject({ deletions });
     });
 
-    it("keeps the result and bodies until effective Heads, transport, and requested content all verify", async () => {
+    it("keeps the result and bodies until effective Heads, injected settlement, and requested content verify", async () => {
         const f = await fixture();
         const settled = vi.fn(async () => true);
         f.acknowledged.set(peer.deviceId, 0);
@@ -226,6 +239,89 @@ describe("CouchDB GC durable repair and release", () => {
         }
         await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeUndefined();
         await expect(isGcRecoveryReleased(f.holder, await f.holder.readAuthority())).resolves.toBe(true);
+    });
+
+    it("holds the retained result when post-retirement Metadata references are inconclusive", async () => {
+        const f = await fixture();
+        const verifyRetiredLiveMetadataReferences = vi.fn(async () => false);
+        const io = { ...f.holder, verifyRetiredLiveMetadataReferences };
+
+        await expect(releaseGcRecovery(io, async () => true)).resolves.toBe(false);
+
+        expect(verifyRetiredLiveMetadataReferences).toHaveBeenCalledOnce();
+        await expect(readGcRecoveryReleaseReceipt(f.documents, remoteId, owner)).resolves.toBeUndefined();
+        await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeDefined();
+        await expect(f.holder.recovery.read()).resolves.toBeDefined();
+    });
+
+    it("releases with current acknowledgements after verifying an empty remote Metadata-reference set", async () => {
+        const f = await fixture();
+        const verifyRetiredLiveMetadataReferences = vi.fn(
+            (_completion: GcRecoveryCompletion, currentDeletions: readonly GcDeletion[]) =>
+                settleRetiredGcMetadataReferences(
+                    f.remote,
+                    currentDeletions,
+                    f.verifyChunk,
+                    async () => {
+                        throw new Error("The empty reference set cannot require a Chunk restore.");
+                    },
+                    () => {}
+                )
+        );
+        const io = { ...f.holder, verifyRetiredLiveMetadataReferences };
+
+        await expect(releaseGcRecovery(io)).resolves.toBe(true);
+
+        expect(verifyRetiredLiveMetadataReferences).toHaveBeenCalledOnce();
+        await expect(f.holder.recovery.read()).resolves.toBeUndefined();
+        await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeUndefined();
+    });
+
+    it("uses the production remote scan without an injected settlement callback", async () => {
+        const f = await fixture();
+        const records = new Map<string, { payload: unknown; rev: string }>();
+        const summaries: DeviceSyncSummaryStore = {
+            async read(id) {
+                const record = records.get(id);
+                return record ? structuredClone(record) : undefined;
+            },
+            async prepare(id, payload, rev) {
+                return {
+                    bytes: new TextEncoder().encode(JSON.stringify(payload)).byteLength,
+                    async write() {
+                        records.set(id, { payload: structuredClone(payload), rev: rev ?? "1-summary" });
+                    },
+                };
+            },
+            async remove(id, rev) {
+                if (records.get(id)?.rev === rev) {
+                    records.delete(id);
+                }
+            },
+        };
+        const deviceIds = members.map(({ deviceId }) => deviceId);
+        for (const member of members) {
+            await expect(
+                publishDeviceSyncSummary(
+                    { remoteId, deviceId: member.deviceId, deviceIds, store: summaries },
+                    { databaseId: member.databaseId, through: 1, anchors: [], lastAppliedGC: 1 }
+                )
+            ).resolves.toBeDefined();
+        }
+        const context: CouchDBGcContext = {
+            binding: { remoteId, ...owner },
+            remote: f.remote as never,
+            local: f.local as never,
+            documents: f.documents,
+            summaries,
+            readAuthority: f.holder.readAuthority,
+            verifyChunk: f.verifyChunk,
+            checkActive: () => {},
+        };
+
+        await expect(releaseCouchDBGcRecovery(context, {})).resolves.toBe(true);
+        await expect(f.holder.recovery.read()).resolves.toBeUndefined();
+        await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeUndefined();
     });
 
     it("rejects stale retirement when another enrolment registers a repair and retries interrupted cleanup", async () => {

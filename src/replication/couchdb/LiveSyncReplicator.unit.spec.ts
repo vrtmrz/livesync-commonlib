@@ -562,11 +562,10 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 ).resolves.toBe(true);
                 expect((await readGcLocalState(peer, peerBinding))?.lastAppliedGC).toBe(1);
                 expect((await remote.get<PlainEntry>(metadataId)).children).toEqual([chunkId]);
-                await Promise.all([collector.publishPosition(1), requester.publishPosition(1)]);
                 await expect(collector.replicator.releaseCouchDBGcRecovery(settings)).resolves.toBe(false);
-                await expect(
-                    collector.replicator.releaseCouchDBGcRecovery(settings, { settlement: async () => true })
-                ).resolves.toBe(true);
+                await Promise.all([collector.publishPosition(1), requester.publishPosition(1)]);
+                await expect(collector.replicator.releaseCouchDBGcRecovery(settings)).resolves.toBe(true);
+                expect((await remote.get<EntryLeaf>(chunkId)).data).toBe(data);
 
                 const another = await remote.put<EntryLeaf>({
                     _id: chunkId,
@@ -2439,6 +2438,75 @@ describe("LiveSyncCouchDBReplicator initial-fetch Fast Forward ownership", () =>
 });
 
 describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
+    it.each(["sync", "pushOnly"] as const)(
+        "observes GC lock admission during finite %s replication",
+        async (syncMode) => {
+            const remoteDatabase = { close: vi.fn().mockResolvedValue(undefined) };
+            const replicator = createOneShotReplicator(remoteDatabase);
+            const controlRevision = "2-control";
+            const prepare = vi
+                .spyOn(
+                    replicator as unknown as { prepareGcTransfer: (...args: unknown[]) => Promise<unknown> },
+                    "prepareGcTransfer"
+                )
+                .mockResolvedValue({ target: remoteDatabase, controlRevision });
+            const transfer = vi.spyOn(operations(replicator), "runSyncTransfer").mockResolvedValue({ action: "DONE" });
+            const setting = { useRequestAPI: true, batch_size: 20, batches_limit: 20 } as RemoteDBSettings;
+
+            await expect(replicator.openOneShotReplication(setting, false, false, syncMode)).resolves.toBe(true);
+
+            expect(prepare.mock.calls[0]?.[6]).toBe(syncMode === "pushOnly");
+            expect(transfer.mock.calls[0]?.[7]).toBe(controlRevision);
+        }
+    );
+
+    it("waits for the cancelled Pouch sync before returning a changed GC control", async () => {
+        const replicator = createOneShotReplicator({ close: vi.fn().mockResolvedValue(undefined) });
+        const completion = promiseWithResolvers<unknown>();
+        let thenCalls = 0;
+        const handler = Object.assign(new EventEmitter(), {
+            pull: new EventEmitter(),
+            push: new EventEmitter(),
+            cancel: vi.fn(),
+            then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) => {
+                thenCalls += 1;
+                return completion.promise.then(resolve, reject);
+            },
+        });
+        vi.spyOn(replicator, "replicationChangeDetected").mockResolvedValue();
+        const transfer = operations(replicator).runSyncTransfer(
+            handler as never,
+            false,
+            0,
+            0,
+            "sync",
+            false,
+            false,
+            "1-control"
+        );
+
+        handler.emit("change", {
+            direction: "pull",
+            change: {
+                last_seq: "1-pull",
+                docs: [{ _id: DEVICE_AGREEMENT_CONTROL_ID, _rev: "2-control" }],
+            },
+        });
+        await vi.waitFor(() => expect(handler.cancel).toHaveBeenCalled());
+        expect(thenCalls).toBe(2);
+
+        let settled = false;
+        void transfer.then(() => {
+            settled = true;
+        });
+        expect(settled).toBe(false);
+        completion.resolve({ ok: true, status: "cancelled" });
+        handler.emit("complete", { ok: true, status: "cancelled" });
+
+        await expect(transfer).resolves.toEqual({ action: "NEED_RESURRECT" });
+        expect(settled).toBe(true);
+    });
+
     it("passes its prepared owned remote database into the transfer before disposal", async () => {
         const missingMilestone = { status: 404 };
         const remoteDatabase = {
@@ -3092,6 +3160,8 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
             }),
         });
         const localDatabase = {
+            get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }),
+            put: vi.fn(async (document: { _id: string }) => ({ ok: true, id: document._id, rev: "1-state" })),
             changes: vi.fn(() => changes),
             allDocs: vi.fn(async ({ keys }: { keys: string[] }) => ({
                 rows: keys.map((id) => ({
@@ -3132,7 +3202,7 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
         vi.spyOn(operations(replicator), "closeRemoteConnection").mockResolvedValue(undefined);
         vi.spyOn(replicator, "updateMaxTransferredSeqOnChunks").mockResolvedValue({} as never);
 
-        return { remoteDatabase, replicator };
+        return { localDatabase, remoteDatabase, replicator };
     }
 
     it("returns false when a scheduled batch reports a handled upload failure", async () => {
@@ -3168,6 +3238,136 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
         const sentIDs = bulkDocs.mock.calls.flatMap(([docs]) => (docs as Array<{ _id: string }>).map((doc) => doc._id));
         expect(sentIDs).toHaveLength(251);
         expect(new Set(sentIDs).size).toBe(251);
+    });
+
+    it("establishes the enrolled G0 baseline before manually sending chunks", async () => {
+        const bulkDocs = vi.fn().mockResolvedValue([]);
+        const { localDatabase, remoteDatabase, replicator } = createChunkSendingFixture(1, bulkDocs);
+        const binding = { remoteId: "a".repeat(64), deviceId: "send-test", databaseId: "database-send-test" };
+        const authority = {
+            revision: "1-control",
+            deviceIds: [binding.deviceId],
+            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            gc: { state: "open", completedGeneration: 0 },
+        };
+        Object.assign(remoteDatabase, { type: () => "http" });
+        const readAdmission = vi.fn(async () => ({ binding, authority }));
+        Object.assign(replicator, { readGcAdmission: readAdmission });
+
+        await expect(
+            replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
+        ).resolves.toBe(true);
+
+        expect(localDatabase.put).toHaveBeenCalledOnce();
+        expect(localDatabase.put.mock.invocationCallOrder[0]).toBeLessThan(
+            localDatabase.changes.mock.invocationCallOrder[0]!
+        );
+        expect(readAdmission.mock.calls.length).toBeGreaterThanOrEqual(3);
+        expect(bulkDocs).toHaveBeenCalledOnce();
+    });
+
+    it("keeps manual Chunk sending available for an un-enrolled HTTP remote", async () => {
+        const bulkDocs = vi.fn().mockResolvedValue([]);
+        const { localDatabase, remoteDatabase, replicator } = createChunkSendingFixture(1, bulkDocs);
+        const binding = { remoteId: "e".repeat(64), deviceId: "send-test", databaseId: "database-send-test" };
+        const authority = { revision: null, deviceIds: [binding.deviceId] };
+        Object.assign(remoteDatabase, { type: () => "http" });
+        const readAdmission = vi.fn(async () => ({ binding, authority }));
+        Object.assign(replicator, { readGcAdmission: readAdmission });
+
+        await expect(
+            replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
+        ).resolves.toBe(true);
+
+        expect(localDatabase.put).not.toHaveBeenCalled();
+        expect(readAdmission.mock.calls.length).toBeGreaterThanOrEqual(2);
+        expect(bulkDocs).toHaveBeenCalledOnce();
+    });
+
+    it("does not manually re-upload a deferred GC recheck Chunk", async () => {
+        const bulkDocs = vi.fn().mockResolvedValue([]);
+        const { localDatabase, remoteDatabase, replicator } = createChunkSendingFixture(2, bulkDocs);
+        const binding = { remoteId: "b".repeat(64), deviceId: "send-test", databaseId: "database-send-test" };
+        const authority = {
+            revision: "1-control",
+            deviceIds: [binding.deviceId],
+            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            gc: { state: "open", completedGeneration: 1 },
+        };
+        localDatabase.get.mockImplementation(async (id: string) => ({
+            _id: id,
+            _rev: "1-state",
+            version: 1,
+            ...binding,
+            lastAppliedGC: 1,
+            rechecks: [["h:chunk-0", "1-deleted"]],
+        }));
+        Object.assign(remoteDatabase, { type: () => "http" });
+        Object.assign(replicator, { readGcAdmission: vi.fn(async () => ({ binding, authority })) });
+
+        await expect(
+            replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
+        ).resolves.toBe(true);
+
+        const sentIDs = bulkDocs.mock.calls.flatMap(([docs]) => (docs as Array<{ _id: string }>).map((doc) => doc._id));
+        expect(sentIDs).toEqual(["h:chunk-1"]);
+        expect(replicator.updateMaxTransferredSeqOnChunks).toHaveBeenCalledWith(
+            localDatabase,
+            1,
+            expect.objectContaining({ 1: false, 2: true })
+        );
+    });
+
+    it("does not send chunks while the enrolled GC control is locked", async () => {
+        const bulkDocs = vi.fn().mockResolvedValue([]);
+        const { localDatabase, remoteDatabase, replicator } = createChunkSendingFixture(1, bulkDocs);
+        const binding = { remoteId: "c".repeat(64), deviceId: "send-test", databaseId: "database-send-test" };
+        const authority = {
+            revision: "1-control",
+            deviceIds: [binding.deviceId],
+            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            gc: { state: "preparing", completedGeneration: 0, runId: "run", owner: binding.deviceId, started: 1 },
+        };
+        Object.assign(remoteDatabase, { type: () => "http" });
+        Object.assign(replicator, { readGcAdmission: vi.fn(async () => ({ binding, authority })) });
+
+        await expect(
+            replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
+        ).rejects.toThrow("locked by");
+        expect(localDatabase.changes).not.toHaveBeenCalled();
+        expect(bulkDocs).not.toHaveBeenCalled();
+    });
+
+    it("stops later direct upload batches when the GC generation locks", async () => {
+        const bulkDocs = vi.fn().mockResolvedValue([]);
+        const { remoteDatabase, replicator } = createChunkSendingFixture(201, bulkDocs);
+        const binding = { remoteId: "d".repeat(64), deviceId: "send-test", databaseId: "database-send-test" };
+        const openAuthority = {
+            revision: "1-control",
+            deviceIds: [binding.deviceId],
+            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            gc: { state: "open", completedGeneration: 0 },
+        };
+        const lockedAuthority = {
+            ...openAuthority,
+            revision: "2-control",
+            gc: { state: "preparing", completedGeneration: 0, runId: "run", owner: binding.deviceId, started: 1 },
+        };
+        let admissionRead = 0;
+        Object.assign(remoteDatabase, { type: () => "http" });
+        Object.assign(replicator, {
+            readGcAdmission: vi.fn(async () => {
+                admissionRead += 1;
+                return { binding, authority: admissionRead >= 4 ? lockedAuthority : openAuthority };
+            }),
+        });
+
+        await expect(
+            replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
+        ).resolves.toBe(false);
+
+        expect(admissionRead).toBe(4);
+        expect(bulkDocs.mock.calls.length).toBeLessThanOrEqual(1);
     });
 
     it("closes only the connection it creates when sending fails", async () => {

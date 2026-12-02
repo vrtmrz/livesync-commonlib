@@ -25,6 +25,7 @@ type ChunkRepairSources = {
 
 type ConfirmedDeletion = { id: DocumentID; rev: string };
 type CurrentChunk = { kind: "live"; data: string } | { kind: "deleted" };
+export type GcCurrentChunk = CurrentChunk;
 type ConflictedChunk = { id: DocumentID; data: string; revisions: Set<string> };
 
 const CHUNK_READ_BATCH_SIZE = 100;
@@ -111,7 +112,7 @@ async function readIdenticalLiveSiblings(
 async function readCurrentChunks(
     remote: RemoteChunks,
     deletions: readonly ConfirmedDeletion[],
-    { verifyChunk, checkActive }: ChunkRepairSources
+    { verifyChunk, checkActive }: Pick<ChunkRepairSources, "verifyChunk" | "checkActive">
 ): Promise<Map<DocumentID, CurrentChunk>> {
     checkActive?.();
     const { rows } = await remote.allDocs({
@@ -166,6 +167,28 @@ async function readCurrentChunks(
         }
     }
     checkActive?.();
+    return current;
+}
+
+/** Read a bounded set of current Chunks, retrying rows whose initial result is unclear. */
+export async function readCurrentGcChunks(
+    remote: RemoteChunks,
+    deletions: readonly GcDeletion[],
+    sources: Pick<ChunkRepairSources, "verifyChunk" | "checkActive">
+): Promise<Map<DocumentID, GcCurrentChunk>> {
+    const confirmed = deletions.map(({ id, rev }) => ({ id: id as DocumentID, rev }));
+    const current = await readCurrentChunks(remote, confirmed, sources);
+    const unclear = confirmed.filter(({ id }) => !current.has(id));
+    if (unclear.length > 0) {
+        const reread = await readCurrentChunks(remote, unclear, sources);
+        for (const { id } of unclear) {
+            const state = reread.get(id);
+            if (state === undefined) {
+                throw new Error(`Could not verify current remote Chunk ${id}`);
+            }
+            current.set(id, state);
+        }
+    }
     return current;
 }
 
@@ -267,18 +290,7 @@ export async function reconcileGcChunks(
         needed.push({ id: id as DocumentID, rev });
     }
     for (const batch of arrayToChunkedArray(needed, CHUNK_READ_BATCH_SIZE)) {
-        const current = await readCurrentChunks(remote, batch, sources);
-        const unclear = batch.filter(({ id }) => !current.has(id));
-        if (unclear.length > 0) {
-            const confirmed = await readCurrentChunks(remote, unclear, sources);
-            for (const { id } of unclear) {
-                const state = confirmed.get(id);
-                if (state === undefined) {
-                    throw new Error(`Could not verify current remote Chunk ${id}`);
-                }
-                current.set(id, state);
-            }
-        }
+        const current = await readCurrentGcChunks(remote, batch, sources);
         await restoreChunks(
             remote,
             batch.filter(({ id }) => current.get(id)?.kind === "deleted"),

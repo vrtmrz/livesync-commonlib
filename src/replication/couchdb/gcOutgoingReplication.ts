@@ -213,7 +213,7 @@ type GcTransferOptions = {
     requestRepair(binding: GcLocalBinding, deletion: GcDeletion): Promise<void>;
     checkActive(): void;
     getTransferSignal(): AbortSignal | undefined;
-    continuous: boolean;
+    checkControlPerBatch: boolean;
 };
 
 /** Reconcile one applied generation before offering PouchDB a guarded replication target. */
@@ -228,7 +228,7 @@ export async function prepareGcTransfer(
         requestRepair,
         checkActive,
         getTransferSignal,
-        continuous,
+        checkControlPerBatch,
     }: GcTransferOptions
 ): Promise<{ target: Db; controlRevision: string | null; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
     const { read: readLocal } = local;
@@ -336,7 +336,7 @@ export async function prepareGcTransfer(
             }
             position = await writeGcLocalState(local.db, binding, position, { lastAppliedGC, rechecks });
             await assertCurrent();
-        } else if (continuous) {
+        } else if (checkControlPerBatch) {
             const rows = await readGcControlRows(remote);
             const current = projectGcAuthority(rows, binding, deviceIds);
             if (current.revision !== authority.revision) {
@@ -348,6 +348,9 @@ export async function prepareGcTransfer(
     return {
         target,
         controlRevision: authority.revision,
-        applied: lastAppliedGC > 0 ? { ...binding, lastAppliedGC } : undefined,
+        applied:
+            authority.gc?.state === "open" && authority.gc.completedGeneration === lastAppliedGC
+                ? { ...binding, lastAppliedGC }
+                : undefined,
     };
 }
