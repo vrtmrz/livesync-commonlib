@@ -49,12 +49,8 @@ export {
     updateToStorage,
     syncStorageAndDatabase,
 } from "./offlineScanner/files";
-export {
-    getFilePairState,
-    resolveFilePairAction,
-    processFilePair,
-    synchroniseAllFilesBetweenDBandStorage,
-} from "./offlineScanner/scan";
+export { getFilePairState, resolveFilePairAction, processFilePair } from "./offlineScanner/scan.filePair";
+export { synchroniseAllFilesBetweenDBandStorage } from "./offlineScanner/scan";
 
 /**
  * Check configuration, suspension, and remediation policy before a full scan.
@@ -182,7 +178,7 @@ async function scanFullVault(
     const { runOnDatabase } = attempt;
     const showingNotice = options.showingNotice ?? false;
     log("Opening the key-value database", LOG_LEVEL_VERBOSE);
-    const kvDB = host.services.keyValueDB.kvDB;
+    const { kvDB } = attempt.fileStatus;
     const isInitialized = (await kvDB.get("initialized")) || false;
 
     if (showingNotice) {

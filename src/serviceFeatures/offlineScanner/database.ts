@@ -5,7 +5,7 @@ import type { DatabaseUse, IDatabaseService } from "@lib/services/base/IService"
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import { VaultScanResults, type VaultScanResult } from "@lib/services/base/VaultScanResult";
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
-import { fileStatus } from "./fileStatus";
+import { captureFileStatus, type FileStatusContext } from "./fileStatus";
 import { FilePairProcessResults, type FilePairProcessResult } from "./types";
 
 type DatabaseOwner = IDatabaseService["localDatabase"];
@@ -73,6 +73,8 @@ type RunScanFile = (operation: ScanFileOperation) => Promise<FilePairProcessResu
  * Operations bound to one physical connection for a single scan attempt.
  */
 export type ScanAttemptContext = {
+    /** Backing store and last-seen state shared by this attempt and its scan lock. */
+    fileStatus: FileStatusContext;
     runOnDatabase: RunOnScanDatabase;
     /**
      * Admit a file operation with the read-failure state current at the moment it starts.
@@ -233,9 +235,10 @@ async function scanWithOwner(
         reportScanReadFailure(failureState, error, isOwnerCurrent, notifyOwner, log);
     const runFile: RunScanFile = (operation) =>
         runScannedFile(run, failureState, isOwnerCurrent, reportReadFailure, operation);
-    const attempt: ScanAttemptContext = { runOnDatabase: run, runFile };
     try {
-        return await withLock(fileStatus(host).scanLock, () => run(() => scan(attempt)));
+        const fileStatus = captureFileStatus(host.services.keyValueDB);
+        const attempt: ScanAttemptContext = { fileStatus, runOnDatabase: run, runFile };
+        return await withLock(fileStatus.state.scanLock, () => run(() => scan(attempt)));
     } catch (error) {
         if (error instanceof ScanInterruptedError) {
             throw error;
