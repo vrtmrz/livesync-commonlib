@@ -87,7 +87,21 @@ and recheck its eligibility under the lock. The collector verifies the Heads
 of the enrolled devices and keeps a separate, bounded copy of the exact
 Chunk bodies on its own device before issuing conditional deletions.
 The completed result identifies the tombstone revisions confirmed on CouchDB.
-An interrupted outcome requires reconciliation of the recorded run.
+If the original collector stops, `resumeCouchDBGcBatch` reconciles the
+recorded writes with the exact tombstone revisions on CouchDB. The original
+collector can cancel a run still in preparation with `cancelCouchDBGcBatch`.
+An ambiguous deletion keeps the run locked.
+
+An on-demand device that needs a deleted Chunk and lacks its body records
+an authenticated request before retrying its transfer. The original
+collector services requests on connection. In LiveSync mode a change to the
+regular control document wakes an idle connection to service a new request.
+The host can also call `serviceCouchDBGcRepairs`. A host can call
+`releaseCouchDBGcRecovery` once it has verified that late transfers have
+settled. Release checks every enrolled device's acknowledgement and verifies
+the requested Chunks on CouchDB. The original collector keeps its recovery
+copy if a request recorded during retirement still needs a body. An offline collector can discard its own recovery copy on return
+after it verifies the receipt for that exact run.
 
 ### Compact Integrity Markdown report
 

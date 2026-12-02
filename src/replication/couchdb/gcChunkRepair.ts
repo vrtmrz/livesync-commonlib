@@ -12,12 +12,14 @@ import {
 } from "@lib/common/types.ts";
 import type { HashManager } from "@lib/managers/HashManager/HashManager.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
+import type { GcDeletion } from "./gcGeneration.ts";
 
 type RemoteChunks = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "bulkGet">;
 type ChunkVerifier = (id: DocumentID, data: string) => Promise<boolean>;
 type ChunkRepairSources = {
     readLocalChunk: (id: DocumentID) => Promise<EntryLeaf | false | undefined>;
     verifyChunk: ChunkVerifier;
+    requestRepair?: (deletion: GcDeletion) => Promise<void>;
     checkActive?: () => void;
 };
 
@@ -192,8 +194,10 @@ async function restoreChunks(
     sources: ChunkRepairSources
 ): Promise<void> {
     const docs: EntryLeaf[] = [];
+    let pending: DocumentID | undefined;
     const deletionById = new Map(deletions.map((deletion) => [deletion.id, deletion]));
-    for (const { id } of deletions) {
+    for (const deletion of deletions) {
+        const { id } = deletion;
         sources.checkActive?.();
         const chunk = await sources.readLocalChunk(id);
         sources.checkActive?.();
@@ -202,7 +206,12 @@ async function restoreChunks(
             !hasNoLiveConflicts(chunk._conflicts) ||
             !(await sources.verifyChunk(id, chunk.data))
         ) {
-            throw new Error(`Could not verify local bytes for Chunk ${id}`);
+            if (!sources.requestRepair) {
+                throw new Error(`Could not verify local bytes for Chunk ${id}`);
+            }
+            await sources.requestRepair(deletion);
+            pending ??= id;
+            continue;
         }
         // The CouchDB new-edit path recreates the deleted document without a supplied revision.
         // Copy only the decoded Chunk fields so the configured remote transform encodes the new edit.
@@ -226,6 +235,9 @@ async function restoreChunks(
                 throw writeError ?? new Error(`Could not verify restored Chunk ${id}`);
             }
         }
+    }
+    if (pending) {
+        throw new Error(`Waiting for the collector to restore Chunk ${pending}`);
     }
 }
 

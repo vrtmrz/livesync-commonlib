@@ -7,17 +7,35 @@ import {
     type RemoteDBSettings,
 } from "@lib/common/types.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
+import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID, type DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import { readDeviceSyncSummaries, type DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
 import {
+    cancelGcBatch,
     collectGcBatch,
     readGcCollectionPlan,
+    resumeGcBatch,
+    type GcCollectorIO,
     type GcCollectionOutcome,
     type GcCollectionPlan,
 } from "./gcCollector.ts";
 import { createGcCollectorRecoveryStore } from "./gcCollectorRecovery.ts";
+import {
+    matchesGcRecoveryOwner,
+    readPublishedGcRecovery,
+    readRetiredGcRecovery,
+    stageGcRecoveryCompletion,
+    type GcRecoveryIO,
+} from "./gcRecoveryCompletion.ts";
+import { publishGcRepairRequest, serviceGcRepairRequests } from "./gcRepairRequests.ts";
+import {
+    isGcRecoveryReleased,
+    pruneGcReleasedLocalRecovery,
+    releaseGcRecovery,
+    type GcRecoverySettlement,
+} from "./gcRecoveryRelease.ts";
 import { reconcileGcChunks } from "./gcChunkRepair.ts";
-import { isGcChunkId, readGcGenerationResult, type GcDeletion } from "./gcGeneration.ts";
+import { isGcChunkId, type GcDeletion } from "./gcGeneration.ts";
 import type { GcLocalBinding } from "./gcGenerationState.ts";
 import type { createVaultRemoteLocalDocuments } from "./remoteLocalDocument.ts";
 
@@ -35,9 +53,20 @@ export type CouchDBGcChunkRestoreRequest = GcDeletion & {
     readonly generation: number;
 };
 
+export type CouchDBGcResumeRequest = Pick<CouchDBGcCollectionRequest, "runId" | "recheckCandidates" | "signal">;
+export type CouchDBGcCancelRequest = Pick<CouchDBGcCollectionRequest, "runId" | "signal">;
+export type CouchDBGcReleaseRequest = { readonly settlement?: GcRecoverySettlement; readonly signal?: AbortSignal };
+
 export interface CouchDBGcManagement {
     collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest): Promise<GcCollectionOutcome>;
+    resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest): ReturnType<typeof resumeGcBatch>;
+    cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest): ReturnType<typeof cancelGcBatch>;
     restoreCouchDBGcChunk(setting: RemoteDBSettings, request: CouchDBGcChunkRestoreRequest): Promise<void>;
+    serviceCouchDBGcRepairs(setting: RemoteDBSettings, signal?: AbortSignal): ReturnType<typeof serviceGcRepairRequests>;
+    releaseCouchDBGcRecovery(
+        setting: RemoteDBSettings,
+        request?: CouchDBGcReleaseRequest
+    ): ReturnType<typeof releaseGcRecovery>;
 }
 
 type GcDatabase = PouchDB.Database<DatabaseEntry>;
@@ -54,106 +83,220 @@ export type CouchDBGcContext = {
     checkActive(): void;
 };
 
-export async function collectCouchDBGcBatch(
-    { binding, remote, local, documents, summaries, readAuthority, verifyChunk, checkActive }: CouchDBGcContext,
-    request: CouchDBGcCollectionRequest
-): Promise<GcCollectionOutcome> {
-    const { remoteId, deviceId, databaseId } = binding;
-    const { runId, started, candidates } = request;
+function createGcRecoveryIO(context: CouchDBGcContext) {
+    const { binding, remote, local, documents, summaries, readAuthority, verifyChunk, checkActive } = context;
+    const { remoteId, deviceId } = binding;
     const controlDb = remote as GcDatabase;
-    const recovery = createGcCollectorRecoveryStore(local, binding, verifyChunk);
-    return await collectGcBatch(
-        {
-            remoteId,
-            owner: { deviceId, databaseId },
-            runId,
-            started,
-            candidates,
-        },
-        {
-            readAuthority,
-            readHeads: ({ deviceIds }) =>
-                readDeviceSyncSummaries({
-                    remoteId,
-                    deviceId,
-                    deviceIds,
-                    store: summaries,
-                }),
-            // A prior run needs explicit release, including when its holder was on a different device.
-            checkPreviousRun: async ({ gc }) => (gc?.completedGeneration ?? 0) === 0 && !(await recovery.read()),
-            compareAndSwapControl: async (expectedRevision, members, gc) => {
-                const current = await readAuthority();
-                const id = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
-                if (current.revision !== expectedRevision) {
-                    throw new Error("The CouchDB garbage collection control changed before the write.");
-                }
-                if (gc.state === "open" && gc.result && gc.result.deletionCount > 0) {
-                    checkActive();
-                    await recovery.bindResult(runId, gc.completedGeneration, gc.result.digest);
-                }
-                const control = {
-                    _id: id,
-                    _rev: expectedRevision,
-                    version: 1,
-                    remoteId,
-                    members,
-                    gc,
-                };
-                checkActive();
-                const write = await controlDb.put(control);
-                if (!write.ok || write.id !== id || !parseRevisionIdentifier(write.rev)) {
-                    throw new Error("Could not verify the CouchDB garbage collection control write.");
-                }
-                return write.rev;
-            },
-            readDocument: (id) => documents.read(id),
-            writeDocument: async (doc) => {
-                const prepared = await documents.prepare({
-                    ...doc,
-                    _id: doc._id as DocumentID,
-                });
-                checkActive();
-                const write = await prepared.write();
-                if (!write.ok || write.id !== doc._id || !write.rev) {
-                    throw new Error("Could not verify the CouchDB garbage collection document write.");
-                }
-            },
-            recheckCandidates: (plan) => request.recheckCandidates(structuredClone(plan)),
-            readChunkRows: async (ids) => {
-                const { rows } = await remote.allDocs({
-                    keys: [...ids],
-                    include_docs: true,
-                    conflicts: true,
-                });
-                return rows;
-            },
-            retainChunks: (plan, chunks) => recovery.retain(plan, chunks),
-            verifyChunk: (id, data) => verifyChunk(id as DocumentID, data),
-            deleteChunks: async (sources) => {
-                const { gc } = await readAuthority();
-                if (gc?.state !== "deleting" || gc.runId !== runId || gc.owner !== deviceId) {
-                    throw new Error("The CouchDB garbage collection run changed before its Chunk deletion.");
-                }
-                checkActive();
-                return controlDb.bulkDocs(
-                    sources.map(({ id, rev }) => ({
-                        _id: id as DocumentID,
-                        _rev: rev,
-                        _deleted: true,
-                    })),
-                    { new_edits: true }
-                );
-            },
-            checkActive,
+    const compareAndSwapControl: GcCollectorIO["compareAndSwapControl"] = async (expectedRevision, members, gc) => {
+        const current = await readAuthority();
+        const id = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+        if (current.revision !== expectedRevision) {
+            throw new Error("The CouchDB garbage collection control changed before the write.");
         }
+        checkActive();
+        const write = await controlDb.put({
+            _id: id,
+            _rev: expectedRevision,
+            version: 1,
+            remoteId,
+            members,
+            gc,
+        });
+        if (!write.ok || write.id !== id || !parseRevisionIdentifier(write.rev)) {
+            throw new Error("Could not verify the CouchDB garbage collection control write.");
+        }
+        return write.rev;
+    };
+    return {
+        binding,
+        documents,
+        readAuthority,
+        readHeads: ({ deviceIds }: DeviceAgreementAuthority) =>
+            readDeviceSyncSummaries({ remoteId, deviceId, deviceIds, store: summaries }),
+        compareAndSwapControl,
+        verifyLive: (deletions: readonly GcDeletion[]) =>
+            reconcileGcChunks(
+                remote,
+                new Map(deletions.map(({ id, rev }) => [id, rev])),
+                deletions.map(({ id }) => id),
+                { readLocalChunk: async () => undefined, verifyChunk, checkActive }
+            ),
+        restoreRepairRequest: (request: CouchDBGcChunkRestoreRequest) => restoreGcRepairRequest(context, request, true),
+        recovery: createGcCollectorRecoveryStore(local, binding, verifyChunk),
+        checkActive,
+    } satisfies GcRecoveryIO;
+}
+
+async function discardCancelledStaging(io: GcRecoveryIO, authority: DeviceAgreementAuthority): Promise<void> {
+    if (authority.gc?.state !== "open") {
+        return;
+    }
+    const staged = await io.recovery.read();
+    if (!staged || staged.resultDigest || staged.generation > authority.gc.completedGeneration + 1) {
+        return;
+    }
+    // Each run binds its retained copy before reopening after deletion, including an empty result.
+    const plan = await readGcCollectionPlan(io.documents.read, io.binding.remoteId, staged.runId);
+    if (staged.generation !== plan.precedingGeneration + 1 || !matchesGcRecoveryOwner(plan.owner, io.binding)) {
+        throw new Error("The cancelled CouchDB garbage collection staging could not be verified.");
+    }
+    if ((await io.readAuthority()).revision === authority.revision) {
+        io.checkActive?.();
+        await io.recovery.releaseUnbound(staged);
+    }
+}
+
+function createGcCollectorIO(
+    context: CouchDBGcContext,
+    runId: string,
+    recheckCandidates: CouchDBGcCollectionRequest["recheckCandidates"]
+): GcCollectorIO {
+    const { binding, documents, remote, readAuthority, verifyChunk, checkActive } = context;
+    const recoveryIO = createGcRecoveryIO(context);
+    return {
+        readAuthority,
+        readHeads: recoveryIO.readHeads,
+        checkPreviousRun: async (authority) => {
+            await pruneGcReleasedLocalRecovery(recoveryIO, authority);
+            await discardCancelledStaging(recoveryIO, authority);
+            return await isGcRecoveryReleased(recoveryIO, authority);
+        },
+        compareAndSwapControl: recoveryIO.compareAndSwapControl,
+        readDocument: documents.read,
+        writeDocument: async (doc) => {
+            const prepared = await documents.prepare({ ...doc, _id: doc._id as DocumentID });
+            checkActive();
+            const write = await prepared.write();
+            if (!write.ok || write.id !== doc._id || !write.rev) {
+                throw new Error("Could not verify the CouchDB garbage collection document write.");
+            }
+        },
+        stageCompletion: async (plan, control) => {
+            if (!control.result) {
+                throw new Error("The CouchDB garbage collection result is unavailable for publication.");
+            }
+            const retained = await recoveryIO.recovery.read();
+            if (retained || control.result.deletionCount > 0) {
+                checkActive();
+                await recoveryIO.recovery.bindResult(plan.runId, control.completedGeneration, control.result.digest);
+            }
+            await stageGcRecoveryCompletion(documents, plan, control, checkActive);
+        },
+        recheckCandidates: (plan) => recheckCandidates(structuredClone(plan)),
+        readChunkRows: async (ids) => {
+            const { rows } = await remote.allDocs({ keys: [...ids], include_docs: true, conflicts: true });
+            return rows;
+        },
+        retainChunks: async (plan, chunks) => {
+            const { gc, revision } = await readAuthority();
+            if (gc?.state !== "preparing" || gc.runId !== runId || gc.owner !== binding.deviceId) {
+                throw new Error("The CouchDB garbage collection run changed before retaining its Chunk bodies.");
+            }
+            checkActive();
+            const retained = await recoveryIO.recovery.retain(plan, chunks);
+            const current = await readAuthority();
+            if (current.revision !== revision) {
+                await discardCancelledStaging(recoveryIO, current);
+                throw new Error("The CouchDB garbage collection run changed while retaining its Chunk bodies.");
+            }
+            return retained;
+        },
+        readRetainedChunks: (plan, sources) => recoveryIO.recovery.readRetainedChunks(plan, sources),
+        verifyChunk: (id, data) => verifyChunk(id as DocumentID, data),
+        readTombstone: async (id, rev) => {
+            checkActive();
+            try {
+                return await remote.get(id, { rev, revs: true });
+            } catch (error) {
+                if (!isErrorOfMissingDoc(error)) {
+                    throw error;
+                }
+                return undefined;
+            }
+        },
+        deleteChunks: async (sources, controlRevision) => {
+            const { revision, gc, members } = await readAuthority();
+            if (
+                revision !== controlRevision ||
+                (gc?.state !== "deleting" && gc?.state !== "reconciling") ||
+                gc.runId !== runId ||
+                gc.owner !== binding.deviceId ||
+                !members?.some((member) => matchesGcRecoveryOwner(member, binding))
+            ) {
+                throw new Error("The CouchDB garbage collection run changed before its Chunk deletion.");
+            }
+            checkActive();
+            return (remote as GcDatabase).bulkDocs(
+                sources.map(({ id, rev, marker }) => ({
+                    _id: id as DocumentID,
+                    _rev: rev,
+                    _deleted: true,
+                    type: EntryTypes.CHUNK,
+                    data: marker,
+                })),
+                { new_edits: true }
+            );
+        },
+        checkActive,
+    };
+}
+
+function gcRunIdentity({ remoteId, deviceId, databaseId }: GcLocalBinding, runId: string) {
+    return { remoteId, owner: { deviceId, databaseId }, runId };
+}
+
+export function collectCouchDBGcBatch(context: CouchDBGcContext, request: CouchDBGcCollectionRequest) {
+    const { runId, started, candidates, recheckCandidates } = request;
+    return collectGcBatch(
+        { ...gcRunIdentity(context.binding, runId), started, candidates },
+        createGcCollectorIO(context, runId, recheckCandidates)
     );
+}
+
+export function resumeCouchDBGcBatch(context: CouchDBGcContext, request: CouchDBGcResumeRequest) {
+    return resumeGcBatch(
+        gcRunIdentity(context.binding, request.runId),
+        createGcCollectorIO(context, request.runId, request.recheckCandidates)
+    );
+}
+
+export function cancelCouchDBGcBatch(context: CouchDBGcContext, request: CouchDBGcCancelRequest) {
+    return cancelGcBatch(
+        gcRunIdentity(context.binding, request.runId),
+        createGcCollectorIO(context, request.runId, async () => new Set())
+    );
+}
+
+export function requestCouchDBGcChunkRepair(context: CouchDBGcContext, deletion: GcDeletion) {
+    return publishGcRepairRequest(createGcRecoveryIO(context), deletion);
+}
+
+export async function serviceCouchDBGcRepairs(context: CouchDBGcContext) {
+    const io = createGcRecoveryIO(context);
+    const authority = await io.readAuthority();
+    await pruneGcReleasedLocalRecovery(io, authority);
+    await discardCancelledStaging(io, authority);
+    return serviceGcRepairRequests(io, (request) => restoreGcRepairRequest(context, request, true), authority);
+}
+
+export function releaseCouchDBGcRecovery(context: CouchDBGcContext, request: CouchDBGcReleaseRequest) {
+    return releaseGcRecovery(createGcRecoveryIO(context), request.settlement);
 }
 
 /** Repair one requested deletion from a verified copy on the original collector. */
 export async function restoreCouchDBGcChunk(
-    { binding, remote, local, documents, readAuthority, verifyChunk, checkActive }: CouchDBGcContext,
+    context: CouchDBGcContext,
     request: CouchDBGcChunkRestoreRequest
 ): Promise<void> {
+    return restoreGcRepairRequest(context, request, false);
+}
+
+async function restoreGcRepairRequest(
+    context: CouchDBGcContext,
+    request: CouchDBGcChunkRestoreRequest,
+    allowRetired: boolean
+): Promise<void> {
+    const { binding, remote, readAuthority, verifyChunk, checkActive } = context;
     const { id, rev, runId, generation } = request;
     if (!isGcChunkId(id) || !parseRevisionIdentifier(rev)) {
         throw new Error("The requested CouchDB garbage collection deletion is invalid.");
@@ -164,32 +307,29 @@ export async function restoreCouchDBGcChunk(
     if (
         control?.state !== "open" ||
         control.completedGeneration !== generation ||
-        !control.result ||
-        !authority.members?.some(
-            ({ deviceId, databaseId }) => deviceId === binding.deviceId && databaseId === binding.databaseId
-        )
+        (!control.result && !allowRetired) ||
+        !authority.members?.some((member) => matchesGcRecoveryOwner(member, binding))
     ) {
         throw new Error("The requested CouchDB garbage collection result is unavailable.");
     }
-    const result = await readGcGenerationResult(documents.read, binding.remoteId, control);
-    if (!result.some((deletion) => deletion.id === id && deletion.rev === rev)) {
+    const io = createGcRecoveryIO(context);
+    const { completion, plan, deletions } = control.result
+        ? await readPublishedGcRecovery(io, control)
+        : await readRetiredGcRecovery(io, binding.remoteId, generation);
+    if (!deletions.some((deletion) => deletion.id === id && deletion.rev === rev)) {
         throw new Error("The requested Chunk deletion does not belong to the retained result.");
     }
-    const [plan, retained] = await Promise.all([
-        readGcCollectionPlan(documents.read, binding.remoteId, runId),
-        createGcCollectorRecoveryStore(local, binding, verifyChunk).read(),
-    ]);
+    const retained = await io.recovery.read();
     const chunk = retained?.chunks.find((candidate) => candidate.id === id);
     const planned = plan.candidates.find((candidate) => candidate.id === id);
     const chunkId = id as DocumentID;
     if (
+        completion.runId !== runId ||
+        !matchesGcRecoveryOwner(completion.owner, binding) ||
         !retained ||
         retained.runId !== runId ||
         retained.generation !== generation ||
-        retained.resultDigest !== control.result.digest ||
-        plan.owner.deviceId !== binding.deviceId ||
-        plan.owner.databaseId !== binding.databaseId ||
-        plan.precedingGeneration + 1 !== generation ||
+        retained.resultDigest !== completion.resultDigest ||
         !chunk ||
         planned?.rev !== chunk.rev ||
         !(await verifyChunk(chunkId, chunk.data))

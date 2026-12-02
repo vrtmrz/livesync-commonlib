@@ -5,10 +5,13 @@ import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
 import { HashManager } from "@lib/managers/HashManager/HashManager.ts";
+import { enableEncryption } from "@lib/pouchdb/encryption.ts";
 import type { ISettingService } from "@lib/services/base/IService.ts";
 import { digestGcResult, gcResultPageId } from "./gcGeneration.ts";
 import { readGcLocalState, writeGcLocalState } from "./gcGenerationState.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
+import { publishDeviceSyncSummary } from "./deviceSyncSummary.ts";
+import { gcRepairRequestDocumentId } from "./gcRepairRequests.ts";
 import { assert, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
@@ -21,6 +24,7 @@ import {
     DEFAULT_SYNC_PARAMETERS,
     DEVICE_ID_PREFERRED,
     E2EEAlgorithms,
+    IDPrefixes,
     MILESTONE_DOCID,
     NODEINFO_DOCID,
     VER,
@@ -59,9 +63,11 @@ PouchDB.plugin(MemoryAdapter);
 PouchDB.plugin(HttpAdapter);
 
 type ReplicationOperations = {
+    connectForJoinedDevices: LiveSyncCouchDBReplicator["connectForJoinedDevices"];
     closeRemoteConnection: LiveSyncCouchDBReplicator["closeRemoteConnection"];
     openRemoteCouchDBWithSetting: LiveSyncCouchDBReplicator["openRemoteCouchDBWithSetting"];
     openReplicationConnection: LiveSyncCouchDBReplicator["openReplicationConnection"];
+    openOwnedConnection: LiveSyncCouchDBReplicator["openOwnedConnection"];
     prepareSecuritySeed: LiveSyncCouchDBReplicator["prepareSecuritySeed"];
     runOneShotReplication: LiveSyncCouchDBReplicator["runOneShotReplication"];
     runSyncTransfer: LiveSyncCouchDBReplicator["runSyncTransfer"];
@@ -322,6 +328,264 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
             await Promise.all([local.destroy(), remote.destroy()]);
         }
     });
+
+    it.each([
+        ["unencrypted", undefined],
+        ["ForceV1", E2EEAlgorithms.ForceV1],
+        ["V2", E2EEAlgorithms.V2],
+    ] as const)(
+        "services an on-demand peer's pending Chunk through management before the holder transfers ordinary data (%s)",
+        async (_mode, algorithm) => {
+            const holder = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+            const peer = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+            const remoteName = crypto.randomUUID();
+            const remote = new HttpPouchDB<EntryDoc>(remoteName, { adapter: "memory" });
+            const rawRemote = new HttpPouchDB<EntryDoc>(remoteName, { adapter: "memory" });
+            const settings = {
+                ...DEFAULT_SETTINGS,
+                encrypt: algorithm !== undefined,
+                passphrase: "GC test vault",
+                E2EEAlgorithm: algorithm ?? DEFAULT_SETTINGS.E2EEAlgorithm,
+            };
+            const transferMode = algorithm === undefined ? "sync" : "pushOnly";
+            const hashManager = new HashManager({
+                settingService: { currentSettings: () => settings } as ISettingService,
+            });
+            const id = (pouch: PouchDB.Database) => (pouch as PouchDB.Database & { id(): Promise<string> }).id();
+            const remoteId = createHash("sha256")
+                .update(JSON.stringify([await id(remote), 1]))
+                .digest("hex");
+            const holderBinding = { remoteId, deviceId: "holder", databaseId: await id(holder) };
+            const peerBinding = { remoteId, deviceId: "peer", databaseId: await id(peer) };
+
+            const createDevice = async (local: PouchDB.Database<EntryDoc>, binding: typeof holderBinding) => {
+                await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: binding.deviceId });
+                await writeGcLocalState(local, binding, undefined, { lastAppliedGC: 0, rechecks: new Map() });
+                const replicator = createOneShotReplicator({ close: async () => {} });
+                Object.assign(replicator.env.services, {
+                    database: {
+                        localDatabase: {
+                            ...localDatabaseOwner(local),
+                            managers: {
+                                hashManager,
+                                chunkManager: { getCachedChunk: () => false, clearCaches: vi.fn() },
+                            },
+                        },
+                    },
+                    replication: { parseSynchroniseResult: vi.fn(async () => undefined) },
+                    remote: { hadLastPostFailedBySize: false },
+                });
+                const connection = { db: remote, info: await remote.info(), close: async () => {} };
+                vi.spyOn(operations(replicator), "openOwnedConnection").mockResolvedValue(connection as never);
+                vi.spyOn(operations(replicator), "connectForJoinedDevices").mockResolvedValue(connection);
+                vi.mocked(operations(replicator).openReplicationConnection).mockResolvedValue({
+                    ...connection,
+                    syncOptionBase: {},
+                } as never);
+                const publishPosition = (lastAppliedGC: number) =>
+                    replicator.withDeviceSyncSummaryStore(settings, async (session) => {
+                        const head = await publishDeviceSyncSummary(session, {
+                            databaseId: binding.databaseId,
+                            through: "0",
+                            lastAppliedGC,
+                            anchors: [],
+                        });
+                        expect(head?.databaseId).toBe(binding.databaseId);
+                    });
+                await publishPosition(0);
+                return { replicator, publishPosition };
+            };
+
+            try {
+                if (algorithm !== undefined) {
+                    const seed = Buffer.alloc(32);
+                    await rawRemote.put({ ...DEFAULT_SYNC_PARAMETERS, pbkdf2salt: seed.toString("base64") });
+                    enableEncryption(
+                        remote,
+                        settings.passphrase,
+                        false,
+                        false,
+                        async () => new Uint8Array(seed),
+                        algorithm
+                    );
+                }
+                const holderMilestone = gcMilestone("holder", 1);
+                await remote.put<EntryMilestoneInfo>({
+                    ...holderMilestone,
+                    node_info: { ...holderMilestone.node_info, ...gcMilestone("peer", 1).node_info },
+                });
+                await (remote as PouchDB.Database).put({
+                    _id: DEVICE_AGREEMENT_CONTROL_ID,
+                    version: 1,
+                    remoteId,
+                    members: [holderBinding, peerBinding].map(({ deviceId, databaseId }) => ({ deviceId, databaseId })),
+                    gc: { state: "open", completedGeneration: 0 },
+                });
+                Object.assign(remote, { type: () => "http" });
+                const collector = await createDevice(holder, holderBinding);
+                const requester = await createDevice(peer, peerBinding);
+                const data = "The on-demand peer has no copy of this Chunk.";
+                await hashManager.initialise();
+                if (algorithm !== undefined) {
+                    const body = "An ordinary Chunk deletion with a body.";
+                    const id = `${IDPrefixes.Chunk}${await hashManager.computeHash(body)}` as DocumentID;
+                    const original = await remote.put<EntryLeaf>({ _id: id, type: "leaf", data: body });
+                    const deletion = await remote.put<EntryLeaf>({
+                        _id: id,
+                        _rev: original.rev,
+                        _deleted: true,
+                        type: "leaf",
+                        data: body,
+                    });
+                    const raw = await rawRemote.get<EntryLeaf>(id, { rev: deletion.rev });
+                    expect(raw).toMatchObject({ _deleted: true, e_: true });
+                    expect(raw.data).not.toBe(body);
+                    expect(await remote.get<EntryLeaf>(id, { rev: deletion.rev })).toMatchObject({
+                        _deleted: true,
+                        data: body,
+                    });
+                }
+                const chunkId = `${IDPrefixes.Chunk}${await hashManager.computeHash(data)}` as DocumentID;
+                const original = await remote.put<EntryLeaf>({ _id: chunkId, type: "leaf", data });
+                const collect = (runId: string, rev: string) =>
+                    collector.replicator.collectCouchDBGcBatch(settings, {
+                        runId,
+                        started: 1,
+                        candidates: [{ id: chunkId, rev }],
+                        recheckCandidates: async () => new Set([chunkId]),
+                    });
+                const retained = promiseWithResolvers<void>();
+                const finishRetention = promiseWithResolvers<void>();
+                const put = holder.put.bind(holder);
+                const pauseRetain = vi.spyOn(holder, "put").mockImplementation(async (...args) => {
+                    const [doc] = args;
+                    const write = await put(...args);
+                    if (doc._id?.startsWith("_local/livesync-gc-recovery-v1-")) {
+                        retained.resolve();
+                        await finishRetention.promise;
+                    }
+                    return write;
+                });
+                const cancelledCollection = collect("cancel-me", original.rev);
+                try {
+                    await Promise.race([retained.promise, cancelledCollection]);
+                    await expect(
+                        collector.replicator.cancelCouchDBGcBatch(settings, { runId: "cancel-me" })
+                    ).resolves.toEqual({
+                        kind: "cancelled",
+                        runId: "cancel-me",
+                    });
+                } finally {
+                    finishRetention.resolve();
+                    pauseRetain.mockRestore();
+                }
+                expect(await cancelledCollection).toMatchObject({ kind: "interrupted", runId: "cancel-me" });
+                expect((await remote.get(chunkId))._rev).toBe(original.rev);
+                const putRemote = remote.put.bind(remote);
+                let lostOpenReply = false;
+                const interruptPublication = vi.spyOn(remote, "put").mockImplementation(async (...args) => {
+                    const [doc] = args;
+                    const write = await putRemote(...args);
+                    if (doc._id === DEVICE_AGREEMENT_CONTROL_ID && "gc" in doc) {
+                        const gc = doc.gc as { state?: string; completedGeneration?: number };
+                        if (gc.state === "open" && gc.completedGeneration === 1) {
+                            lostOpenReply = true;
+                            throw new TypeError("Connection closed after publication");
+                        }
+                    }
+                    return write;
+                });
+                const collected = await collect("run-one", original.rev).finally(() =>
+                    interruptPublication.mockRestore()
+                );
+                assert(
+                    collected.kind === "completed",
+                    collected.kind === "interrupted" ? String(collected.error) : collected.kind
+                );
+                expect(lostOpenReply).toBe(true);
+                const [deleted] = collected.deletions;
+                expect(deleted?.id).toBe(chunkId);
+                const tombstone = await remote.get<EntryLeaf>(chunkId, { rev: deleted.rev, revs: true });
+                expect(tombstone).toMatchObject({
+                    _deleted: true,
+                    type: "leaf",
+                    data: expect.any(String),
+                });
+                expect(tombstone.data).not.toEqual(data);
+                if (algorithm !== undefined) {
+                    const rawTombstone = await rawRemote.get<EntryLeaf>(chunkId, { rev: deleted.rev, revs: true });
+                    expect(rawTombstone).toMatchObject({ _deleted: true, e_: true, type: "leaf" });
+                    expect(rawTombstone.data).not.toEqual(tombstone.data);
+                    expect(rawTombstone.data).not.toEqual(data);
+                }
+                await expect(
+                    collector.replicator.resumeCouchDBGcBatch(settings, {
+                        runId: "run-one",
+                        recheckCandidates: async () => new Set(),
+                    })
+                ).resolves.toEqual(collected);
+
+                const metadataId = "on-demand.md" as DocumentID;
+                await peer.put<PlainEntry>(gcMetadata(metadataId, [chunkId]));
+                const requestId = gcRepairRequestDocumentId(remoteId, peerBinding);
+                const requestRevisions: string[] = [];
+                for (let attempt = 0; attempt < 2; attempt++) {
+                    await expect(
+                        requester.replicator.openOneShotReplication(settings, false, false, transferMode)
+                    ).resolves.toBe(false);
+                    expect((await readGcLocalState(peer, peerBinding))?.lastAppliedGC).toBe(0);
+                    await expect(remote.get(metadataId)).rejects.toMatchObject({ status: 404 });
+                    const request = await requester.replicator.fetchRemoteDocument(settings, requestId, remote, {
+                        followVaultEncryption: true,
+                    });
+                    assert(request && request._rev);
+                    expect(request).toMatchObject({ runId: "run-one", generation: 1, deletions: [deleted] });
+                    requestRevisions.push(request._rev);
+                }
+                expect(new Set(requestRevisions).size).toBe(1);
+
+                const enableHolderTransfer = operations(collector.replicator).runSyncTransfer.bind(
+                    collector.replicator
+                );
+                const holderTransfer = vi
+                    .spyOn(operations(collector.replicator), "runSyncTransfer")
+                    .mockImplementation(async (...args) => {
+                        expect((await remote.get<EntryLeaf>(chunkId)).data).toBe(data);
+                        return await enableHolderTransfer(...args);
+                    });
+                await expect(
+                    collector.replicator.openOneShotReplication(settings, false, false, transferMode)
+                ).resolves.toBe(true);
+                expect(holderTransfer).toHaveBeenCalledOnce();
+                await expect(
+                    requester.replicator.openOneShotReplication(settings, false, false, transferMode)
+                ).resolves.toBe(true);
+                expect((await readGcLocalState(peer, peerBinding))?.lastAppliedGC).toBe(1);
+                expect((await remote.get<PlainEntry>(metadataId)).children).toEqual([chunkId]);
+                await Promise.all([collector.publishPosition(1), requester.publishPosition(1)]);
+                await expect(collector.replicator.releaseCouchDBGcRecovery(settings)).resolves.toBe(false);
+                await expect(
+                    collector.replicator.releaseCouchDBGcRecovery(settings, { settlement: async () => true })
+                ).resolves.toBe(true);
+
+                const another = await remote.put<EntryLeaf>({
+                    _id: chunkId,
+                    _rev: (await remote.get(chunkId))._rev,
+                    type: "leaf",
+                    data,
+                });
+                const next = await collector.replicator.collectCouchDBGcBatch(settings, {
+                    runId: "run-two",
+                    started: 2,
+                    candidates: [{ id: chunkId, rev: another.rev }],
+                    recheckCandidates: async () => new Set(),
+                });
+                expect(next).toMatchObject({ kind: "completed", generation: 2, deletions: [] });
+            } finally {
+                await Promise.all([holder.destroy(), peer.destroy(), remote.destroy()]);
+            }
+        }
+    );
 
     it.each([false, true])(
         "rejects NFC remote identity with legacy settings even when checks are skipped (%s)",
@@ -1146,7 +1410,7 @@ function stubContinuousRemoteCompatibility(negotiationModule = negotiation, comp
 }
 
 describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
-    it("reopens through checked catch-up when the control changes during a live push", async () => {
+    it.each(["push", "idle"] as const)("reopens checked catch-up on a control change during %s LiveSync", async (activity) => {
         const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remoteWire: PouchDB.Database = remote;
@@ -1188,8 +1452,13 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
                 _rev: initialControl.rev,
                 gc: { state: "open", completedGeneration: 0 },
             });
-            await local.put<PlainEntry>(gcMetadata(metadataId, [], 0));
+            if (activity === "push") {
+                await local.put<PlainEntry>(gcMetadata(metadataId, [], 0));
+            }
             await vi.waitFor(() => expect(openCouchDBConnection).toHaveBeenCalledTimes(4));
+            if (activity === "idle") {
+                await local.put<PlainEntry>(gcMetadata(metadataId, [], 0));
+            }
             await vi.waitFor(async () => {
                 await expect(remote.get(metadataId)).resolves.toMatchObject({ _id: metadataId });
             });

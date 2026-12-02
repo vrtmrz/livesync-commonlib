@@ -4,11 +4,15 @@ import type { DeviceAgreementAuthority, DeviceAgreementMember } from "./deviceAg
 import type { DeviceSyncSummaryParticipant } from "./deviceSyncSummary.ts";
 import {
     GC_MAX_COLLECTION_CANDIDATES,
+    cancelGcBatch,
     collectGcBatch,
+    gcCollectionRunDocumentIds,
     readGcCollectionPlan,
+    resumeGcBatch,
     type GcCollectionRequest,
     type GcCollectorIO,
 } from "./gcCollector.ts";
+import { readGcDeletionIntent, type GcDeletionIntentEntry } from "./gcCollectorRun.ts";
 import { gcResultPageId, readGcGenerationResult, type GcDeletion } from "./gcGeneration.ts";
 
 const remoteId = "a".repeat(64);
@@ -66,6 +70,7 @@ function fixture(overrides: Partial<DeviceAgreementAuthority> = {}) {
         ...overrides,
     };
     const documents = new Map<string, Record<string, unknown>>();
+    const tombstones = new Map<string, Record<string, unknown>>();
     const rows = new Map<string, unknown>(candidates.map((item) => [item.id, live(item)]));
     const readDocument = vi.fn<GcCollectorIO["readDocument"]>(async (id) => structuredClone(documents.get(id)));
     const writeDocument = vi.fn<GcCollectorIO["writeDocument"]>(async (doc) => {
@@ -102,17 +107,41 @@ function fixture(overrides: Partial<DeviceAgreementAuthority> = {}) {
         retainChunks: vi.fn<GcCollectorIO["retainChunks"]>(
             async (_plan, chunks) => new Map(chunks.map(({ id, data }) => [id, data]))
         ),
+        readRetainedChunks: vi.fn<GcCollectorIO["readRetainedChunks"]>(),
+        readTombstone: vi.fn<GcCollectorIO["readTombstone"]>(async (id, rev) =>
+            structuredClone(tombstones.get(`${id}/${rev}`))
+        ),
+        stageCompletion: vi.fn<GcCollectorIO["stageCompletion"]>(async () => undefined),
         verifyChunk: vi.fn<GcCollectorIO["verifyChunk"]>(async (id, data) => id === data),
         deleteChunks: vi.fn<GcCollectorIO["deleteChunks"]>(async (sources) => sources.map(deleteSource)),
     };
 
-    function deleteSource({ id, rev }: GcDeletion) {
-        const deletion = { id, rev: `${Number(rev.split("-")[0]) + 1}-tombstone` };
+    io.readRetainedChunks.mockImplementation(async (_plan, sources) => {
+        const stored = await io.retainChunks.mock.results.at(-1)?.value;
+        return new Map(
+            sources.flatMap(({ id }) => {
+                const data = stored?.get(id);
+                return data === undefined ? [] : [[id, data]];
+            })
+        );
+    });
+
+    function deleteSource({ id, rev, marker }: GcDeletionIntentEntry) {
+        const generation = Number(rev.split("-")[0]) + 1;
+        const deletion = { id, rev: `${generation}-tombstone` };
         rows.set(id, deleted(deletion));
+        tombstones.set(`${id}/${deletion.rev}`, {
+            _id: id,
+            _rev: deletion.rev,
+            _deleted: true,
+            type: "leaf",
+            data: marker,
+            _revisions: { start: generation, ids: ["tombstone", rev.split("-").slice(1).join("-")] },
+        });
         return { ok: true, ...deletion };
     }
 
-    return { io, rows, documents, deleteSource, state: () => authority.gc };
+    return { io, rows, documents, tombstones, deleteSource, state: () => authority.gc };
 }
 
 describe("one CouchDB garbage collection batch", () => {
@@ -137,12 +166,12 @@ describe("one CouchDB garbage collection batch", () => {
             return cas(rev, members, gc);
         });
         const deleteChunks = io.deleteChunks.getMockImplementation()!;
-        io.deleteChunks.mockImplementation(async (sources) => {
+        io.deleteChunks.mockImplementation(async (sources, rev) => {
             expect(state()).toMatchObject({
                 state: "deleting",
                 runId: request.runId,
             });
-            return deleteChunks(sources);
+            return deleteChunks(sources, rev);
         });
 
         expect(await collectGcBatch(request, io)).toEqual({
@@ -159,12 +188,39 @@ describe("one CouchDB garbage collection batch", () => {
             candidates.map((item) => ({ ...item, data: item.id }))
         );
         expect(io.deleteChunks).toHaveBeenCalledOnce();
-        expect(io.deleteChunks).toHaveBeenCalledWith(candidates);
+        expect(io.deleteChunks).toHaveBeenCalledWith(
+            candidates.map((item) => expect.objectContaining(item)),
+            "3-control"
+        );
         expect(io.compareAndSwapControl.mock.calls.map(([rev, , gc]) => [rev, gc.state])).toEqual([
             ["1-control", "preparing"],
             ["2-control", "deleting"],
             ["3-control", "open"],
         ]);
+    });
+
+    it("persists the exact marked deletion intent before sending a conditional write", async () => {
+        const { io, documents } = fixture();
+        const send = io.deleteChunks.getMockImplementation()!;
+        let evidenceAtSend: readonly Record<string, unknown>[] = [];
+        io.deleteChunks.mockImplementation(async (sources, rev) => {
+            evidenceAtSend = [...documents.values()];
+            const plan = await readGcCollectionPlan(io.readDocument, remoteId, request.runId);
+            expect((await readGcDeletionIntent(io, plan)).entries).toEqual(sources);
+            return send(sources, rev);
+        });
+
+        await expect(collectGcBatch(request, io)).resolves.toMatchObject({ kind: "completed" });
+        expect(evidenceAtSend).toHaveLength(2);
+        const [instructions] = io.deleteChunks.mock.calls[0];
+        expect(instructions).toEqual(
+            candidates.map((item) => ({
+                ...item,
+                marker: expect.any(String),
+                bodyDigest: expect.any(String),
+            }))
+        );
+        expect(new Set(instructions.map((item) => item.marker)).size).toBe(2);
     });
 
     it("admits one collector when two confirmed plans begin against the same revision", async () => {
@@ -274,16 +330,16 @@ describe("one CouchDB garbage collection batch", () => {
             deletions: [{ id: "h:y", rev: "4-tombstone" }],
             skipped: [candidates[0], ...extra],
         });
-        expect(io.deleteChunks).toHaveBeenCalledWith([candidates[1]]);
+        expect(io.deleteChunks).toHaveBeenCalledWith([expect.objectContaining(candidates[1])], "3-control");
         expect(state()).toMatchObject({ state: "open", completedGeneration: 1 });
     });
 
     it("includes a verified deletion while safely skipping an explicit conflict response", async () => {
-        const { io, deleteSource } = fixture();
-        io.deleteChunks.mockImplementation(async ([x, y]) => [
-            { id: x.id, error: "conflict", status: 409 },
-            deleteSource(y),
-        ]);
+        const { io, deleteSource, rows } = fixture();
+        io.deleteChunks.mockImplementation(async ([x, y]) => {
+            rows.set(x.id, live({ id: x.id, rev: "3-new-live" }));
+            return [{ id: x.id, error: "conflict", status: 409 }, deleteSource(y)];
+        });
         await expect(collectGcBatch(request, io)).resolves.toMatchObject({
             kind: "completed",
             deletions: [{ id: "h:y", rev: "4-tombstone" }],
@@ -347,7 +403,7 @@ describe("one CouchDB garbage collection batch", () => {
         const cas = io.compareAndSwapControl.getMockImplementation()!;
         io.compareAndSwapControl.mockImplementation(async (rev, members, gc) => {
             if (gc.state === "deleting") {
-                await cas(rev, members, { state: "open", completedGeneration: 0 });
+                await expect(cancelGcBatch(request, io)).resolves.toEqual({ kind: "cancelled", runId: request.runId });
             }
             return cas(rev, members, gc);
         });
@@ -357,5 +413,121 @@ describe("one CouchDB garbage collection batch", () => {
         });
         expect(state()).toEqual({ state: "open", completedGeneration: 0 });
         expect(io.deleteChunks).not.toHaveBeenCalled();
+    });
+});
+
+describe("interrupted CouchDB garbage collection", () => {
+    it("proves a lost deletion by intent marker and exact parent, and retries only the unchanged source", async () => {
+        const { io, deleteSource, state } = fixture();
+        io.deleteChunks.mockImplementationOnce(async ([first]) => {
+            deleteSource(first);
+            throw new Error("lost partial bulk response");
+        });
+        await expect(collectGcBatch(request, io)).resolves.toMatchObject({ kind: "interrupted" });
+        expect(state()).toMatchObject({ state: "deleting" });
+
+        await expect(resumeGcBatch(request, io)).resolves.toEqual({
+            kind: "completed",
+            generation: 1,
+            deletions: [
+                { id: "h:x", rev: "2-tombstone" },
+                { id: "h:y", rev: "4-tombstone" },
+            ],
+            skipped: [],
+        });
+        expect(io.deleteChunks.mock.calls[1]).toEqual([[io.deleteChunks.mock.calls[0][0][1]], "4-control"]);
+        expect(io.readTombstone).toHaveBeenCalledWith("h:x", "2-tombstone");
+        expect(io.stageCompletion).toHaveBeenCalledWith(
+            expect.objectContaining({ runId: request.runId }),
+            expect.objectContaining({ state: "open", completedGeneration: 1 })
+        );
+    });
+
+    it.each(["bare 404", "foreign marker", "wrong type", "wrong parent", "restored", "new protection", "unavailable holder"])(
+        "keeps the run locked with %s evidence",
+        async (reason) => {
+            const { io, deleteSource, state, rows, tombstones } = fixture();
+            io.deleteChunks.mockImplementationOnce(async ([first]) => {
+                if (reason !== "new protection") {
+                    deleteSource(first);
+                }
+                throw new Error("ambiguous bulk response");
+            });
+            await expect(collectGcBatch(request, io)).resolves.toMatchObject({ kind: "interrupted" });
+            const tombstone = tombstones.get("h:x/2-tombstone");
+            switch (reason) {
+                case "bare 404":
+                    rows.delete("h:x");
+                    break;
+                case "foreign marker":
+                    tombstone!.data = "foreign";
+                    break;
+                case "wrong type":
+                    tombstone!.type = "plain";
+                    break;
+                case "wrong parent":
+                    tombstone!._revisions = { start: 2, ids: ["tombstone", "different"] };
+                    break;
+                case "restored":
+                    rows.set("h:x", live({ id: "h:x", rev: "3-restored" }));
+                    break;
+                case "new protection":
+                    io.recheckCandidates.mockResolvedValue(new Set(["h:y"]));
+                    break;
+                case "unavailable holder":
+                    io.readRetainedChunks.mockResolvedValue(new Map());
+                    break;
+            }
+            await expect(resumeGcBatch(request, io)).resolves.toMatchObject({ kind: "interrupted" });
+            expect(state()).toMatchObject({ state: "reconciling", completedGeneration: 0 });
+            expect(io.deleteChunks).toHaveBeenCalledOnce();
+        }
+    );
+
+    it("never resends writes after settlement, even when staging the result was interrupted", async () => {
+        const { io, state, documents } = fixture();
+        const page = gcResultPageId(remoteId, 1, 0);
+        const write = io.writeDocument.getMockImplementation()!;
+        io.writeDocument.mockImplementation(async (doc) => {
+            if (doc._id === page && !documents.has(page)) {
+                throw new Error("page not written");
+            }
+            return write(doc);
+        });
+        await expect(collectGcBatch(request, io)).resolves.toMatchObject({ kind: "interrupted" });
+        expect(state()).toMatchObject({ state: "deleting" });
+        expect(gcCollectionRunDocumentIds(remoteId, request.runId).every((id) => documents.has(id))).toBe(true);
+
+        io.writeDocument.mockImplementation(write);
+        await expect(resumeGcBatch(request, io)).resolves.toMatchObject({ kind: "completed", generation: 1 });
+        expect(io.deleteChunks).toHaveBeenCalledOnce();
+    });
+
+    it("reads the exact already-open result after the control response is lost", async () => {
+        const { io, state } = fixture();
+        const cas = io.compareAndSwapControl.getMockImplementation()!;
+        io.compareAndSwapControl.mockImplementation(async (rev, members, control) => {
+            const next = await cas(rev, members, control);
+            if (control.state === "open") {
+                throw new Error("response lost after open CAS");
+            }
+            return next;
+        });
+        const completed = await collectGcBatch(request, io);
+        expect(completed).toMatchObject({ kind: "completed", generation: 1 });
+        expect(state()).toMatchObject({ state: "open", completedGeneration: 1 });
+        await expect(resumeGcBatch(request, io)).resolves.toEqual(completed);
+        expect(io.deleteChunks).toHaveBeenCalledOnce();
+    });
+
+    it("refuses resume or cancellation from a different physical enrolment", async () => {
+        const { io } = fixture();
+        io.deleteChunks.mockRejectedValueOnce(new Error("lost response"));
+        await collectGcBatch(request, io);
+        const different = { ...request, owner: { ...own, databaseId: "different" } };
+        await expect(resumeGcBatch(different, io)).resolves.toEqual({ kind: "blocked", reason: "run-mismatch" });
+        await expect(cancelGcBatch(request, io)).resolves.toEqual({ kind: "blocked", reason: "run-mismatch" });
+        expect(io.compareAndSwapControl).toHaveBeenCalledTimes(2);
+        expect(io.deleteChunks).toHaveBeenCalledOnce();
     });
 });

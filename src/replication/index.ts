@@ -220,9 +220,13 @@ export {
 } from "./couchdb/deviceAgreementAuthority.ts";
 export type { GcGenerationControl } from "./couchdb/gcGeneration.ts";
 export type {
+    CouchDBGcCancelRequest,
     CouchDBGcChunkRestoreRequest,
     CouchDBGcCollectionRequest,
     CouchDBGcManagement,
+    CouchDBGcReleaseRequest,
+    CouchDBGcResumeRequest,
 } from "./couchdb/couchDBGcManagement.ts";
 export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/gcCollector.ts";
-export type { GcCollectionOutcome, GcCollectionPlan } from "./couchdb/gcCollector.ts";
+export type { GcCancellationOutcome, GcCollectionOutcome, GcCollectionPlan } from "./couchdb/gcCollector.ts";
+export type { GcRecoverySettlement } from "./couchdb/gcRecoveryRelease.ts";

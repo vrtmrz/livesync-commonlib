@@ -55,6 +55,10 @@ describe("collector-local GC recovery", () => {
             expect((await local.changes({ since: 0 })).results).toEqual([]);
             await local.compact();
             await holder.bindResult(manifest.runId, 1, resultDigest);
+            await holder.bindResult(manifest.runId, 1, resultDigest);
+            await expect(holder.bindResult(manifest.runId, 1, "d".repeat(64))).rejects.toThrow(
+                "retained Chunk bodies could not be verified"
+            );
             await local.close();
         } catch (error) {
             await local.destroy();
@@ -70,9 +74,23 @@ describe("collector-local GC recovery", () => {
                 resultDigest,
                 chunks: [chunk],
             });
+            await expect(retained.readRetainedChunks(manifest, [chunk])).resolves.toEqual(
+                new Map([[chunk.id, chunk.data]])
+            );
+            await expect(
+                retained.readRetainedChunks(manifest, [{ id: chunk.id, rev: "2-other-source" }])
+            ).resolves.toEqual(new Map());
             await expect(
                 createGcCollectorRecoveryStore(reopened, { ...binding, databaseId: "other-db" }, verify).read()
             ).rejects.toThrow("retained Chunk bodies could not be verified");
+            await retained.release({ runId: "other-run", generation: 1, resultDigest });
+            await expect(retained.read()).resolves.toBeDefined();
+            await expect(
+                retained.release({ runId: manifest.runId, generation: 1, resultDigest: "e".repeat(64) })
+            ).rejects.toThrow("retained Chunk bodies could not be verified");
+            await retained.release({ runId: manifest.runId, generation: 1, resultDigest });
+            await retained.release({ runId: manifest.runId, generation: 1, resultDigest });
+            await expect(retained.read()).resolves.toBeUndefined();
         } finally {
             await reopened.destroy();
         }

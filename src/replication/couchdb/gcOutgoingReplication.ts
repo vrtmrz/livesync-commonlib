@@ -10,7 +10,7 @@ import {
     type DeviceAgreementAuthority,
 } from "./deviceAgreementAuthority.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./gcChunkRepair.ts";
-import { readGcGenerationResult } from "./gcGeneration.ts";
+import { readGcGenerationResult, type GcDeletion } from "./gcGeneration.ts";
 import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
 import type { createVaultRemoteLocalDocuments } from "./remoteLocalDocument.ts";
 
@@ -209,6 +209,8 @@ type GcTransferOptions = {
         deviceIds: readonly string[];
     }>;
     resultPages: Pick<ReturnType<typeof createVaultRemoteLocalDocuments>, "read">;
+    serviceRepairs(binding: GcLocalBinding): Promise<boolean>;
+    requestRepair(binding: GcLocalBinding, deletion: GcDeletion): Promise<void>;
     checkActive(): void;
     getTransferSignal(): AbortSignal | undefined;
     continuous: boolean;
@@ -219,11 +221,28 @@ export async function prepareGcTransfer(
     setting: RemoteDBSettings,
     local: GcTransferLocal,
     remote: Db,
-    { readAdmission, resultPages, checkActive, getTransferSignal, continuous }: GcTransferOptions
-): Promise<{ target: Db; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
+    {
+        readAdmission,
+        resultPages,
+        serviceRepairs,
+        requestRepair,
+        checkActive,
+        getTransferSignal,
+        continuous,
+    }: GcTransferOptions
+): Promise<{ target: Db; controlRevision: string | null; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
     const { read: readLocal } = local;
     checkActive();
-    const { binding, authority, deviceIds } = await readAdmission();
+    let admission = await readAdmission();
+    if (
+        admission.authority.gc?.state === "open" &&
+        admission.authority.gc.completedGeneration > 0 &&
+        (await serviceRepairs(admission.binding))
+    ) {
+        checkActive();
+        admission = await readAdmission();
+    }
+    const { binding, authority, deviceIds } = admission;
     const assertCurrent = async () => {
         checkActive();
         const current = await readAdmission();
@@ -242,7 +261,7 @@ export async function prepareGcTransfer(
     checkActive();
     const plan = planGcGeneration(authority, binding, state);
     if (plan.kind === "unconfigured") {
-        return { target: remote };
+        return { target: remote, controlRevision: null };
     }
 
     const repair = (rechecks: ReadonlyMap<string, string>, references: Set<string>, check: () => void) =>
@@ -251,6 +270,10 @@ export async function prepareGcTransfer(
                 (await readLocalGcChunk(readLocal, id, rechecks.get(id))) ||
                 local.managers.chunkManager.getCachedChunk(id),
             verifyChunk: createGcChunkVerifier(setting, local.managers.hashManager),
+            requestRepair: (deletion) => {
+                check();
+                return requestRepair(binding, deletion);
+            },
             checkActive: check,
         });
 
@@ -322,5 +345,9 @@ export async function prepareGcTransfer(
         }
         check();
     });
-    return { target, applied: lastAppliedGC > 0 ? { ...binding, lastAppliedGC } : undefined };
+    return {
+        target,
+        controlRevision: authority.revision,
+        applied: lastAppliedGC > 0 ? { ...binding, lastAppliedGC } : undefined,
+    };
 }

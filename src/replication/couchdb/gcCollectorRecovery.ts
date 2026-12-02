@@ -2,7 +2,7 @@ import type PouchDB from "pouchdb-core";
 import type { DatabaseEntry, DocumentID } from "@lib/common/types.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
 import { GC_MAX_COLLECTION_CANDIDATES, type GcCollectionPlan, type GcSourceChunk } from "./gcCollector.ts";
-import { isGcChunkId } from "./gcGeneration.ts";
+import { isGcChunkId, type GcDeletion } from "./gcGeneration.ts";
 import type { GcLocalBinding } from "./gcGenerationState.ts";
 import { hasOnlyKeys, isDigest, isNonEmptyString, isPublication, isRecord } from "./deviceSummaryValidation.ts";
 
@@ -20,8 +20,9 @@ const documentFields = [
     "resultDigest",
 ];
 
-type RecoveryDatabase = Pick<PouchDB.Database<DatabaseEntry>, "get" | "put">;
+type RecoveryDatabase = Pick<PouchDB.Database<DatabaseEntry>, "get" | "put" | "remove">;
 type RecoveryIdentity = GcLocalBinding & { runId: string; generation: number };
+type RecoveryCompletion = { runId: string; generation: number; resultDigest: string };
 type VerifyChunk = (id: DocumentID, data: string) => Promise<boolean>;
 type RecoveryDocument = DatabaseEntry &
     RecoveryIdentity & {
@@ -135,8 +136,43 @@ export function createGcCollectorRecoveryStore(
         };
     }
 
+    async function removeRetained(retained: NonNullable<Awaited<ReturnType<typeof read>>>): Promise<void> {
+        const removed = await db.remove(id, retained.revision);
+        requireRecovery(removed.ok && removed.id === id);
+        const remaining = await read();
+        requireRecovery(remaining?.runId !== retained.runId || remaining.generation !== retained.generation);
+    }
+
     return {
         read,
+        async readRetainedChunks(
+            plan: GcCollectionPlan,
+            sources: readonly GcDeletion[]
+        ): Promise<ReadonlyMap<string, string>> {
+            const generation = plan.precedingGeneration + 1;
+            requireRecovery(
+                bodyMatchesOwner({ ...plan.owner, remoteId: plan.remoteId }, binding) &&
+                    isPublication(generation) &&
+                    sources.length <= GC_MAX_COLLECTION_CANDIDATES
+            );
+            const retained = await read();
+            const verified = new Map<string, string>();
+            if (!retained || retained.runId !== plan.runId || retained.generation !== generation) {
+                return verified;
+            }
+            const planned = new Map(plan.candidates.map(({ id, rev }) => [id, rev]));
+            const requested = new Map(sources.map(({ id, rev }) => [id, rev]));
+            for (const { id, rev, data } of retained.chunks) {
+                if (
+                    planned.get(id) === rev &&
+                    requested.get(id) === rev &&
+                    (await verifyChunk(id as DocumentID, data))
+                ) {
+                    verified.set(id, data);
+                }
+            }
+            return verified;
+        },
         async retain(plan: GcCollectionPlan, eligible: readonly GcSourceChunk[]): Promise<ReadonlyMap<string, string>> {
             const generation = plan.precedingGeneration + 1;
             requireRecovery(
@@ -184,8 +220,11 @@ export function createGcCollectorRecoveryStore(
                 retained &&
                     retained.runId === runId &&
                     retained.generation === generation &&
-                    retained.resultDigest === undefined
+                    (retained.resultDigest === undefined || retained.resultDigest === resultDigest)
             );
+            if (retained.resultDigest === resultDigest) {
+                return;
+            }
             const write = await db.put({
                 _id: id,
                 _rev: retained.revision,
@@ -205,6 +244,31 @@ export function createGcCollectorRecoveryStore(
                     stored.generation === generation &&
                     stored.resultDigest === resultDigest
             );
+        },
+        async release({ runId, generation, resultDigest }: RecoveryCompletion): Promise<void> {
+            const retained = await read();
+            if (!retained || retained.runId !== runId || retained.generation !== generation) {
+                return;
+            }
+            requireRecovery(isDigest(resultDigest) && retained.resultDigest === resultDigest);
+            await removeRetained(retained);
+        },
+        async releaseUnbound({
+            runId,
+            generation,
+            revision,
+        }: Pick<RecoveryCompletion, "runId" | "generation"> & { revision: string }): Promise<void> {
+            const retained = await read();
+            if (!retained) {
+                return;
+            }
+            requireRecovery(
+                retained.runId === runId &&
+                    retained.generation === generation &&
+                    retained.revision === revision &&
+                    retained.resultDigest === undefined
+            );
+            await removeRetained(retained);
         },
     };
 }

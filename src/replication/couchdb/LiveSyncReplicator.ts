@@ -115,15 +115,24 @@ import { Sha256 } from "@aws-crypto/sha256-js";
 import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID, projectDeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import {
+    cancelCouchDBGcBatch,
     collectCouchDBGcBatch,
+    releaseCouchDBGcRecovery,
+    requestCouchDBGcChunkRepair,
     restoreCouchDBGcChunk,
+    resumeCouchDBGcBatch,
+    serviceCouchDBGcRepairs,
+    type CouchDBGcCancelRequest,
     type CouchDBGcChunkRestoreRequest,
     type CouchDBGcCollectionRequest,
     type CouchDBGcContext,
     type CouchDBGcManagement,
+    type CouchDBGcReleaseRequest,
+    type CouchDBGcResumeRequest,
 } from "./couchDBGcManagement.ts";
 import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
 import { createGcChunkVerifier } from "./gcChunkRepair.ts";
+import { createGcCollectorRecoveryStore } from "./gcCollectorRecovery.ts";
 import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
 import { planGcGeneration, readGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
 import {
@@ -760,7 +769,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        gcControlRevision?: string | null
     ): Promise<SyncProcessingResult> {
         const outcome = await this.runSyncTransfer(
             syncHandler,
@@ -769,7 +779,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             docArrivedOnStart,
             syncMode,
             retrying,
-            reportCancelledAsDone
+            reportCancelledAsDone,
+            gcControlRevision
         );
         return outcome instanceof UnsupportedEncryptedDocumentFormatError ? outcome : outcome.action;
     }
@@ -791,7 +802,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        gcControlRevision?: string | null
     ): Promise<SyncTransferResult> {
         const databaseOwner = this.env.services.database?.localDatabaseDirect;
         const controller = new AbortController();
@@ -830,6 +842,16 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                                 this.lastSyncPushSeq = Number(`${e.change.last_seq}`.split("-")[0]);
                             }
                             await this.replicationChangeDetected(e, showResult, docSentOnStart, docArrivedOnStart);
+                            if (
+                                gcControlRevision !== undefined &&
+                                e.direction === "pull" &&
+                                e.change.docs.some(
+                                    (doc) => doc._id === DEVICE_AGREEMENT_CONTROL_ID && doc._rev !== gcControlRevision
+                                )
+                            ) {
+                                // The ordinary pull carries lock changes and notifications for private repair requests.
+                                return { action: "NEED_RESURRECT" };
+                            }
                         } else {
                             if (syncMode == "pullOnly") {
                                 this.lastSyncPullSeq = Number(`${e.last_seq}`.split("-")[0]);
@@ -1981,7 +2003,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         docSentOnStart,
                         docArrivedOnStart,
                         syncMode,
-                        retrying
+                        retrying,
+                        true,
+                        gc.controlRevision
                     );
 
                     if (this.continuousStopRequested) {
@@ -2676,7 +2700,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         signal: AbortSignal,
         cancellationRequested: () => boolean,
         continuous: boolean
-    ): Promise<{ target: PouchDB.Database<EntryDoc> } | CouchDBReplicationFailure> {
+    ): Promise<{ target: PouchDB.Database<EntryDoc>; controlRevision?: string | null } | CouchDBReplicationFailure> {
         const remote = db as IdentifiedDatabase & { type?: () => string };
         if (remote.type?.() !== "http") {
             return { target: db };
@@ -2687,6 +2711,25 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             }
         };
         try {
+            const resultPages = this.createVaultRemoteLocalDocuments(setting, remote);
+            const withSameManagementBinding = <T>(binding: GcLocalBinding, use: (context: CouchDBGcContext) => Promise<T>) =>
+                this.withCouchDBGcManagement(setting, signal, (context) => {
+                    checkActive();
+                    if (
+                        context.binding.remoteId !== binding.remoteId ||
+                        context.binding.databaseId !== binding.databaseId ||
+                        context.binding.deviceId !== binding.deviceId
+                    ) {
+                        throw new GcAdmissionChangedError("The CouchDB garbage collection binding has changed.");
+                    }
+                    return use({
+                        ...context,
+                        checkActive: () => {
+                            checkActive();
+                            context.checkActive();
+                        },
+                    });
+                });
             const prepared = await prepareGcTransfer(
                 setting,
                 {
@@ -2699,7 +2742,23 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 remote,
                 {
                     readAdmission: () => this.readGcAdmission(localOwner, local, remote),
-                    resultPages: this.createVaultRemoteLocalDocuments(setting, remote),
+                    resultPages,
+                    serviceRepairs: async (binding) => {
+                        const retained = await this.readLocalDatabase(localOwner, (pouch) =>
+                            createGcCollectorRecoveryStore(
+                                pouch,
+                                binding,
+                                createGcChunkVerifier(setting, localOwner.managers.hashManager)
+                            ).read()
+                        );
+                        if (!retained) {
+                            return false;
+                        }
+                        await withSameManagementBinding(binding, (context) => serviceCouchDBGcRepairs(context));
+                        return true;
+                    },
+                    requestRepair: (binding, deletion) =>
+                        withSameManagementBinding(binding, (context) => requestCouchDBGcChunkRepair(context, deletion)),
                     checkActive,
                     getTransferSignal: () => this.controller?.signal,
                     continuous,
@@ -2779,9 +2838,25 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         );
     }
 
+    resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => resumeCouchDBGcBatch(context, request));
+    }
+
+    cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => cancelCouchDBGcBatch(context, request));
+    }
+
     /** Restore an exact retained deletion from this collector's private recovery source. */
     restoreCouchDBGcChunk(setting: RemoteDBSettings, request: CouchDBGcChunkRestoreRequest): Promise<void> {
         return this.withCouchDBGcManagement(setting, undefined, (context) => restoreCouchDBGcChunk(context, request));
+    }
+
+    serviceCouchDBGcRepairs(setting: RemoteDBSettings, signal?: AbortSignal) {
+        return this.withCouchDBGcManagement(setting, signal, (context) => serviceCouchDBGcRepairs(context));
+    }
+
+    releaseCouchDBGcRecovery(setting: RemoteDBSettings, request: CouchDBGcReleaseRequest = {}) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => releaseCouchDBGcRecovery(context, request));
     }
 
     /** Use the existing remote Milestone without creating a remote or updating membership. */

@@ -210,6 +210,26 @@ describe("reconcileGcChunks", () => {
         expect(writes).toEqual([]);
     });
 
+    it("requests recovery for each exact tombstone without verified local bytes and keeps catch-up pending", async () => {
+        const { db, reads, writes } = remoteFixture(
+            new Map([
+                [CHUNK, { _id: CHUNK, _rev: DELETED, _deleted: true }],
+                [OTHER, { _id: OTHER, _rev: DELETED, _deleted: true }],
+            ])
+        );
+        const requestRepair = vi.fn(async (_deletion: { id: string; rev: string }) => {});
+        await expect(
+            reconcileGcChunks(db, new Map([[CHUNK, DELETED], [OTHER, DELETED]]), [CHUNK, OTHER], {
+                ...fixtureSources(),
+                readLocalChunk: async () => false,
+                requestRepair,
+            })
+        ).rejects.toThrow(CHUNK);
+        expect(requestRepair.mock.calls).toEqual([[{ id: CHUNK, rev: DELETED }], [{ id: OTHER, rev: DELETED }]]);
+        expect(reads).toEqual([[CHUNK, OTHER]]);
+        expect(writes).toEqual([]);
+    });
+
     it.each(["lost response", "conflict"] as const)("verifies the current bytes after a %s", async (outcome) => {
         const { db, reads, writes } = remoteFixture(
             new Map([[CHUNK, { _id: CHUNK, _rev: DELETED, _deleted: true }]]),

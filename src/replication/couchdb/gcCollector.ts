@@ -1,5 +1,9 @@
 import { EntryTypes } from "../../common/types.ts";
-import { matchesRevisionIdentity, parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
+import {
+    matchesRevisionIdentity,
+    parseRevisionIdentifier,
+    readRevisionAncestry,
+} from "../../pouchdb/revisionIdentity.ts";
 import {
     decodeAgreementMembers,
     type DeviceAgreementAuthority,
@@ -13,6 +17,17 @@ import {
     type GcGenerationControl,
     type GcOpenGenerationControl,
 } from "./gcGeneration.ts";
+import {
+    gcRunEvidenceIds,
+    gcSourceBodyDigest,
+    readGcDeletionIntent,
+    readGcSettledDeletions,
+    stageGcDeletionIntent,
+    stageGcRunDocument,
+    stageGcSettledDeletions,
+    type GcDeletionIntent,
+    type GcDeletionIntentEntry,
+} from "./gcCollectorRun.ts";
 import { digestEntries } from "./deviceSummaryTransport.ts";
 import {
     hasOnlyKeys,
@@ -31,10 +46,13 @@ export const GC_MAX_COLLECTION_CANDIDATES = 100;
 type CollectorOwner = Pick<DeviceAgreementMember, "deviceId" | "databaseId">;
 type GcStoredDocument = { _id: string; [field: string]: unknown };
 
-export type GcCollectionRequest = {
+export type GcRunRequest = {
     readonly remoteId: string;
     readonly owner: Readonly<CollectorOwner>;
     readonly runId: string;
+};
+
+export type GcCollectionRequest = GcRunRequest & {
     readonly started: number;
     readonly candidates: readonly Readonly<GcDeletion>[];
 };
@@ -56,10 +74,14 @@ export type GcCollectionOutcome =
       }
     | {
           kind: "blocked";
-          reason: "empty" | "locked" | "membership" | "heads" | "previous-run";
+          reason: "empty" | "locked" | "membership" | "heads" | "previous-run" | "run-mismatch";
           deviceIds?: readonly string[];
       }
     | { kind: "interrupted"; runId: string; error: unknown };
+
+export type GcCancellationOutcome =
+    | { kind: "cancelled"; runId: string }
+    | Exclude<GcCollectionOutcome, { kind: "completed" }>;
 
 export interface GcCollectorIO {
     readAuthority(): Promise<DeviceAgreementAuthority>;
@@ -80,8 +102,11 @@ export interface GcCollectorIO {
     readChunkRows(ids: readonly string[]): Promise<readonly unknown[]>;
     /** Reserve capacity, persist independent exact source bytes, and return their verified readback by ID. */
     retainChunks(plan: GcCollectionPlan, chunks: readonly GcSourceChunk[]): Promise<ReadonlyMap<string, string>>;
+    readRetainedChunks(plan: GcCollectionPlan, sources: readonly GcDeletion[]): Promise<ReadonlyMap<string, string>>;
     verifyChunk(id: string, data: string): Promise<boolean>;
-    deleteChunks(sources: readonly GcDeletion[]): Promise<readonly unknown[]>;
+    readTombstone(id: string, rev: string): Promise<unknown>;
+    deleteChunks(sources: readonly GcDeletionIntentEntry[], controlRevision: string): Promise<readonly unknown[]>;
+    stageCompletion?(plan: GcCollectionPlan, control: GcOpenGenerationControl): Promise<void>;
     checkActive?(): void;
 }
 
@@ -120,6 +145,10 @@ function decodeCollectionRequest(value: Record<string, unknown>): GcCollectionRe
 
 function planId(remoteId: string, runId: string): string {
     return `_local/${PLAN_PROTOCOL}-${digestEntries([PLAN_PROTOCOL, remoteId, runId], [])}`;
+}
+
+export function gcCollectionRunDocumentIds(remoteId: string, runId: string): readonly string[] {
+    return [planId(remoteId, runId), ...gcRunEvidenceIds(remoteId, runId)];
 }
 
 function planDigest(plan: GcCollectionPlan): string {
@@ -214,7 +243,7 @@ function matchesMemberHead(
     );
 }
 
-function missingHeads(
+export function gcMembersWithoutAcknowledgement(
     heads: readonly DeviceSyncSummaryParticipant[],
     members: readonly DeviceAgreementMember[],
     generation: number
@@ -301,7 +330,7 @@ function currentChunkData(rows: ReadonlyMap<string, unknown>, source: GcDeletion
     }
 }
 
-async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): Promise<GcDeletion[]> {
+async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): Promise<GcSourceChunk[]> {
     io.checkActive?.();
     const eligible = await io.recheckCandidates(plan);
     const candidates = plan.candidates.filter(({ id }) => eligible.has(id));
@@ -320,9 +349,7 @@ async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): Promise
     const retained = await io.retainChunks(plan, sources);
     const recoverable = sources.filter(({ id, data }) => retained.get(id) === data);
     const current = await chunkRows(io, recoverable);
-    return recoverable
-        .filter((source) => currentChunkData(current, source) === source.data)
-        .map(({ id, rev }) => ({ id, rev }));
+    return recoverable.filter((source) => currentChunkData(current, source) === source.data);
 }
 
 function requireDeleteOutcome(condition: unknown): asserts condition {
@@ -331,16 +358,18 @@ function requireDeleteOutcome(condition: unknown): asserts condition {
     }
 }
 
-function acceptedDeletions(sources: readonly GcDeletion[], rows: readonly unknown[]): GcDeletion[] {
+function acceptedDeletions(sources: readonly GcDeletionIntentEntry[], rows: readonly unknown[]) {
     requireDeleteOutcome(Array.isArray(rows) && rows.length === sources.length);
-    const expected = new Map(sources.map(({ id, rev }) => [id, parseRevisionIdentifier(rev)]));
+    const expected = new Map(sources.map((source) => [source.id, source]));
     const deletions: GcDeletion[] = [];
+    const conflicts: GcDeletionIntentEntry[] = [];
     for (const row of rows) {
         requireDeleteOutcome(isRecord(row) && typeof row.id === "string");
         const source = expected.get(row.id);
         requireDeleteOutcome(source);
         expected.delete(row.id);
         if (row.error === "conflict" && row.ok !== true && row.rev === undefined) {
+            conflicts.push(source);
             continue;
         }
         const { rev } = row;
@@ -348,25 +377,132 @@ function acceptedDeletions(sources: readonly GcDeletion[], rows: readonly unknow
             row.ok === true &&
                 row.error === undefined &&
                 typeof rev === "string" &&
-                parseRevisionIdentifier(rev)?.generation === source.generation + 1
+                parseRevisionIdentifier(rev)?.generation === parseRevisionIdentifier(source.rev)!.generation + 1
         );
         deletions.push({ id: row.id, rev });
     }
-    return deletions;
+    return { deletions, conflicts };
 }
 
-async function deleteAndVerify(io: GcCollectorIO, sources: readonly GcDeletion[]): Promise<GcDeletion[]> {
+function currentRevision(rows: ReadonlyMap<string, unknown>, id: string): string | undefined {
+    const row = rows.get(id);
+    if (isRecord(row) && row.id === id && row.error === undefined && isRecord(row.value)) {
+        const { rev } = row.value;
+        if (typeof rev === "string" && parseRevisionIdentifier(rev)) {
+            return rev;
+        }
+    }
+}
+
+function isCurrentDeletion(rows: ReadonlyMap<string, unknown>, deletion: GcDeletion): boolean {
+    const row = readRow(rows, deletion);
+    return !!row && isRecord(row.value) && row.value.deleted === true && row.doc == null;
+}
+
+async function confirmedMarkedDeletion(
+    io: GcCollectorIO,
+    rows: ReadonlyMap<string, unknown>,
+    source: GcDeletionIntentEntry
+): Promise<GcDeletion | undefined> {
+    const rev = currentRevision(rows, source.id);
+    const parsed = parseRevisionIdentifier(rev);
+    const parent = parseRevisionIdentifier(source.rev);
+    if (!rev || !parsed || !parent || parsed.generation !== parent.generation + 1) {
+        return undefined;
+    }
+    const deletion = { id: source.id, rev };
+    if (!isCurrentDeletion(rows, deletion)) {
+        return undefined;
+    }
+    io.checkActive?.();
+    const body = await io.readTombstone(source.id, rev);
+    if (
+        matchesRevisionIdentity(body, deletion) &&
+        body._deleted === true &&
+        body.type === EntryTypes.CHUNK &&
+        body.data === source.marker &&
+        readRevisionAncestry(body._revisions, parsed)?.[1] === parent.hash
+    ) {
+        return deletion;
+    }
+}
+
+async function deleteAndVerify(
+    io: GcCollectorIO,
+    sources: readonly GcDeletionIntentEntry[],
+    revision: string
+): Promise<GcDeletion[]> {
     if (sources.length === 0) {
         return [];
     }
     io.checkActive?.();
-    const deletions = acceptedDeletions(sources, await io.deleteChunks(sources));
-    const current = await chunkRows(io, deletions);
+    const { deletions, conflicts } = acceptedDeletions(sources, await io.deleteChunks(sources, revision));
+    const current = await chunkRows(io, [...deletions, ...conflicts]);
     for (const deletion of deletions) {
-        const row = readRow(current, deletion);
-        requireDeleteOutcome(row && isRecord(row.value) && row.value.deleted === true && row.doc == null);
+        requireDeleteOutcome(isCurrentDeletion(current, deletion));
+    }
+    for (const source of conflicts) {
+        const marked = await confirmedMarkedDeletion(io, current, source);
+        if (marked) {
+            deletions.push(marked);
+            continue;
+        }
+        // A same-source conflict alone cannot settle an earlier outstanding conditional write.
+        const rev = currentRevision(current, source.id);
+        requireDeleteOutcome(rev && rev !== source.rev);
+        const data = currentChunkData(current, { id: source.id, rev });
+        requireDeleteOutcome(data !== undefined && (await io.verifyChunk(source.id, data)));
     }
     return deletions;
+}
+
+async function verifiedRecoveryCopies(
+    io: GcCollectorIO,
+    plan: GcCollectionPlan,
+    sources: readonly GcDeletionIntentEntry[]
+): Promise<ReadonlyMap<string, string>> {
+    if (sources.length === 0) {
+        return new Map();
+    }
+    io.checkActive?.();
+    const copies = await io.readRetainedChunks(plan, sources);
+    for (const { id, bodyDigest } of sources) {
+        const data = copies.get(id);
+        requireDeleteOutcome(
+            data !== undefined && gcSourceBodyDigest(data) === bodyDigest && (await io.verifyChunk(id, data))
+        );
+    }
+    return copies;
+}
+
+async function reconcileDeletions(
+    io: GcCollectorIO,
+    plan: GcCollectionPlan,
+    intent: GcDeletionIntent,
+    revision: string
+): Promise<GcDeletion[]> {
+    const copies = await verifiedRecoveryCopies(io, plan, intent.entries);
+    const rows = await chunkRows(io, intent.entries);
+    const deletions: GcDeletion[] = [];
+    const undecided: GcDeletionIntentEntry[] = [];
+    for (const source of intent.entries) {
+        const deletion = await confirmedMarkedDeletion(io, rows, source);
+        if (deletion) {
+            deletions.push(deletion);
+        } else {
+            requireDeleteOutcome(currentChunkData(rows, source) === copies.get(source.id));
+            undecided.push(source);
+        }
+    }
+    if (undecided.length === 0) {
+        return deletions;
+    }
+
+    // An earlier request on an unchanged source could still arrive. Keep the lock if it is now protected.
+    io.checkActive?.();
+    const eligible = await io.recheckCandidates(plan);
+    requireDeleteOutcome(undecided.every(({ id }) => eligible.has(id)));
+    return deletions.concat(await deleteAndVerify(io, undecided, revision));
 }
 
 function checkNewControlRevision(previous: string, next: string): void {
@@ -374,6 +510,97 @@ function checkNewControlRevision(previous: string, next: string): void {
     if (generation === undefined || parseRevisionIdentifier(next)?.generation !== generation + 1) {
         throw new Error("The CouchDB garbage collection control update could not be verified.");
     }
+}
+
+type LockedControl = Exclude<GcGenerationControl, GcOpenGenerationControl>;
+
+function isOriginalRun(authority: DeviceAgreementAuthority, plan: GcCollectionPlan): boolean {
+    const members = membersFor(authority, plan.owner);
+    return !!members && JSON.stringify(members) === JSON.stringify(plan.members);
+}
+
+function sameLockedRun(control: LockedControl, plan: GcCollectionPlan): boolean {
+    return (
+        control.runId === plan.runId &&
+        control.owner === plan.owner.deviceId &&
+        control.started === plan.started &&
+        control.completedGeneration === plan.precedingGeneration
+    );
+}
+
+function ownsPlan(request: GcRunRequest, plan: GcCollectionPlan): boolean {
+    return request.owner.deviceId === plan.owner.deviceId && request.owner.databaseId === plan.owner.databaseId;
+}
+
+function completedOutcome(plan: GcCollectionPlan, deletions: readonly GcDeletion[]): GcCollectionOutcome {
+    const deletedIds = new Set(deletions.map(({ id }) => id));
+    return {
+        kind: "completed",
+        generation: plan.precedingGeneration + 1,
+        deletions,
+        skipped: plan.candidates.filter(({ id }) => !deletedIds.has(id)),
+    };
+}
+
+async function verifyOpenResult(
+    io: GcCollectorIO,
+    plan: GcCollectionPlan,
+    current: DeviceAgreementAuthority,
+    deletions: readonly GcDeletion[]
+): Promise<GcCollectionOutcome> {
+    const expected = buildGcGenerationResult(plan.remoteId, plan.precedingGeneration + 1, deletions).control;
+    requireDeleteOutcome(
+        isOriginalRun(current, plan) &&
+            current.gc?.state === "open" &&
+            current.gc.completedGeneration === expected.completedGeneration &&
+            current.gc.result?.digest === expected.result?.digest &&
+            current.gc.result?.deletionCount === expected.result?.deletionCount &&
+            current.gc.result?.pageCount === expected.result?.pageCount
+    );
+    const verified = await readGcGenerationResult(io.readDocument, plan.remoteId, current.gc);
+    return completedOutcome(plan, verified);
+}
+
+async function publishResult(
+    io: GcCollectorIO,
+    plan: GcCollectionPlan,
+    intent: GcDeletionIntent,
+    revision: string,
+    deletions: readonly GcDeletion[]
+): Promise<GcCollectionOutcome> {
+    const byId = new Map(deletions.map((deletion) => [deletion.id, deletion]));
+    const ordered = intent.entries.flatMap(({ id }) => {
+        const deletion = byId.get(id);
+        return deletion ? [deletion] : [];
+    });
+    requireDeleteOutcome(ordered.length === deletions.length);
+    await verifiedRecoveryCopies(
+        io,
+        plan,
+        intent.entries.filter(({ id }) => byId.has(id))
+    );
+    const settled = await stageGcSettledDeletions(io, plan, intent, ordered);
+    const generation = plan.precedingGeneration + 1;
+    const { control, pages } = buildGcGenerationResult(plan.remoteId, generation, settled);
+
+    for (const page of pages) {
+        await stageGcRunDocument(io, page, (value) => requireDeleteOutcome(value !== undefined));
+    }
+    await readGcGenerationResult(io.readDocument, plan.remoteId, control);
+    await io.stageCompletion?.(plan, control);
+    io.checkActive?.();
+    try {
+        const next = await io.compareAndSwapControl(revision, plan.members, control);
+        checkNewControlRevision(revision, next);
+    } catch (error) {
+        try {
+            io.checkActive?.();
+            return await verifyOpenResult(io, plan, await io.readAuthority(), settled);
+        } catch {
+            throw error;
+        }
+    }
+    return completedOutcome(plan, settled);
 }
 
 export async function collectGcBatch(request: GcCollectionRequest, io: GcCollectorIO): Promise<GcCollectionOutcome> {
@@ -395,7 +622,7 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
         authority.gc?.state === "open" ? authority.gc : { state: "open", completedGeneration: 0 };
     const precedingGeneration = previous.completedGeneration;
     requirePlan(isPublication(precedingGeneration + 1));
-    const delayed = missingHeads(await io.readHeads(authority), members, precedingGeneration);
+    const delayed = gcMembersWithoutAcknowledgement(await io.readHeads(authority), members, precedingGeneration);
     if (delayed.length > 0) {
         return { kind: "blocked", reason: "heads", deviceIds: delayed };
     }
@@ -424,6 +651,7 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
         const preparingRevision = await io.compareAndSwapControl(plan.controlRevision, members, preparing);
         checkNewControlRevision(plan.controlRevision, preparingRevision);
         const sources = await selectSources(io, plan);
+        const intent = await stageGcDeletionIntent(io, plan, preparingRevision, sources);
 
         io.checkActive?.();
         const deletingRevision = await io.compareAndSwapControl(preparingRevision, members, {
@@ -431,25 +659,88 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
             state: "deleting",
         });
         checkNewControlRevision(preparingRevision, deletingRevision);
-        const deletions = await deleteAndVerify(io, sources);
+        const deletions = await deleteAndVerify(io, intent.entries, deletingRevision);
+        return await publishResult(io, plan, intent, deletingRevision, deletions);
+    } catch (error) {
+        return { kind: "interrupted", runId, error };
+    }
+}
 
-        const generation = precedingGeneration + 1;
-        const { control, pages } = buildGcGenerationResult(remoteId, generation, deletions);
-        for (const page of pages) {
-            io.checkActive?.();
-            await io.writeDocument(page);
-        }
-        await readGcGenerationResult(io.readDocument, remoteId, control);
+export async function resumeGcBatch(request: GcRunRequest, io: GcCollectorIO): Promise<GcCollectionOutcome> {
+    const { remoteId, runId } = request;
+    try {
         io.checkActive?.();
-        const openRevision = await io.compareAndSwapControl(deletingRevision, members, control);
-        checkNewControlRevision(deletingRevision, openRevision);
-        const deletedIds = new Set(deletions.map(({ id }) => id));
-        return {
-            kind: "completed",
-            generation,
-            deletions,
-            skipped: plan.candidates.filter(({ id }) => !deletedIds.has(id)),
+        const authority = await io.readAuthority();
+        const current = authority.gc;
+        if (!authority.revision || !current || current.state === "preparing" || current.state === "manual-recovery") {
+            return { kind: "blocked", reason: "run-mismatch" };
+        }
+        if (current.state !== "open" && (current.runId !== runId || current.owner !== request.owner.deviceId)) {
+            return { kind: "blocked", reason: "run-mismatch" };
+        }
+
+        const plan = await readGcCollectionPlan(io.readDocument, remoteId, runId);
+        if (!ownsPlan(request, plan) || !isOriginalRun(authority, plan)) {
+            return { kind: "blocked", reason: "run-mismatch" };
+        }
+        const intent = await readGcDeletionIntent(io, plan);
+        const settled = await readGcSettledDeletions(io, plan, intent);
+        if (current.state === "open") {
+            requireDeleteOutcome(settled);
+            return await verifyOpenResult(io, plan, authority, settled);
+        }
+
+        requireDeleteOutcome(sameLockedRun(current, plan));
+        const preparingGeneration = parseRevisionIdentifier(intent.preparingRevision)!.generation;
+        const currentGeneration = parseRevisionIdentifier(authority.revision)!.generation;
+        requireDeleteOutcome(
+            current.state === "deleting"
+                ? currentGeneration === preparingGeneration + 1
+                : currentGeneration > preparingGeneration + 1
+        );
+        io.checkActive?.();
+        const next = await io.compareAndSwapControl(authority.revision, plan.members, {
+            ...current,
+            state: "reconciling",
+        });
+        checkNewControlRevision(authority.revision, next);
+        const deletions = settled ?? (await reconcileDeletions(io, plan, intent, next));
+        return await publishResult(io, plan, intent, next, deletions);
+    } catch (error) {
+        return { kind: "interrupted", runId, error };
+    }
+}
+
+export async function cancelGcBatch(request: GcRunRequest, io: GcCollectorIO): Promise<GcCancellationOutcome> {
+    const { remoteId, runId } = request;
+    try {
+        io.checkActive?.();
+        const authority = await io.readAuthority();
+        const current = authority.gc;
+        if (
+            !authority.revision ||
+            current?.state !== "preparing" ||
+            current.runId !== runId ||
+            current.owner !== request.owner.deviceId
+        ) {
+            return { kind: "blocked", reason: "run-mismatch" };
+        }
+        const plan = await readGcCollectionPlan(io.readDocument, remoteId, runId);
+        if (!ownsPlan(request, plan) || !isOriginalRun(authority, plan) || !sameLockedRun(current, plan)) {
+            return { kind: "blocked", reason: "run-mismatch" };
+        }
+        checkNewControlRevision(plan.controlRevision, authority.revision);
+
+        const { completedGeneration, result } = current;
+        const previous: GcOpenGenerationControl = {
+            state: "open",
+            completedGeneration,
+            ...(result ? { result } : {}),
         };
+        io.checkActive?.();
+        const next = await io.compareAndSwapControl(authority.revision, plan.members, previous);
+        checkNewControlRevision(authority.revision, next);
+        return { kind: "cancelled", runId };
     } catch (error) {
         return { kind: "interrupted", runId, error };
     }
