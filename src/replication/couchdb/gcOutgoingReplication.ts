@@ -23,6 +23,7 @@ import {
     DEVICE_AGREEMENT_CONTROL_ID,
     projectDeviceAgreementAuthority,
     type DeviceAgreementAuthority,
+    type DeviceAgreementProjectionMode,
 } from "./deviceAgreementAuthority.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./gcChunkRepair.ts";
 import { readGcGenerationResult, type GcDeletion } from "./gcGeneration.ts";
@@ -311,33 +312,63 @@ async function readLocalGcChunk(read: ReadLocal, id: DocumentID, deletionRev: st
 
 /** Guard the public PouchDB target before its configured write transforms and adapter. */
 function guardGcReplicationTarget(remote: Db, guard: (docs: readonly WireDocument[]) => Promise<void>): Db {
+    const checkAdmission = async (docs: readonly WireDocument[]) => {
+        try {
+            await guard(docs);
+        } catch (error) {
+            if (error instanceof GcAdmissionChangedError) {
+                // PouchDB retries other errors in a live controller. Preserve the local cause
+                // so replication can close this controller and re-enter its normal admission.
+                throw Object.assign(new Error(error.message, { cause: error }), { name: "forbidden" });
+            }
+            throw error;
+        }
+    };
     type Request = WireDocument[] | { docs: WireDocument[]; new_edits?: boolean };
     const bulkDocs = async (request: Request, options?: PouchDB.Core.BulkDocsOptions) => {
         const docs = Array.isArray(request) ? request : request.docs;
         const newEdits = options?.new_edits ?? (Array.isArray(request) ? undefined : request.new_edits);
-        if (newEdits === false && docs.some((doc) => !doc._deleted && "children" in doc)) {
-            try {
-                await guard(docs);
-            } catch (error) {
-                if (error instanceof GcAdmissionChangedError) {
-                    // PouchDB retries other errors in a live controller. Preserve the local cause
-                    // so replication can close this controller and re-enter its normal admission.
-                    throw Object.assign(new Error(error.message, { cause: error }), { name: "forbidden" });
-                }
-                throw error;
-            }
+        if (newEdits === false && docs.length > 0) {
+            await checkAdmission(docs);
         }
         // PouchDB also accepts the request-object form used by its replication module.
         return Reflect.apply(remote.bulkDocs, remote, [request, options]);
     };
+    function bulkGet<Model>(
+        options: PouchDB.Core.BulkGetOptions,
+        callback?: PouchDB.Core.Callback<PouchDB.Core.BulkGetResponse<EntryDoc & Model>>
+    ) {
+        const request = checkAdmission([]).then(() => remote.bulkGet<Model>(options));
+        if (callback) {
+            void request.then(
+                (result) => callback(null, result),
+                (error: Error) => callback(error, null)
+            );
+            return;
+        }
+        return request;
+    }
     return new Proxy(remote, {
         get(target, key) {
             if (key === "bulkDocs") {
                 return bulkDocs;
             }
+            if (key === "bulkGet") {
+                return bulkGet;
+            }
             const value: unknown = Reflect.get(target, key, target);
             return typeof value === "function" ? value.bind(target) : value;
         },
+    });
+}
+
+/** Use the checked PouchDB source only for the incoming half of an explicit Fetch. */
+export function guardGcFreshFetchSource(remote: Db, check: () => Promise<void>): Db {
+    return guardGcReplicationTarget(remote, async (docs) => {
+        if (docs.length > 0) {
+            throw new GcAdmissionChangedError("An explicit CouchDB Fetch cannot send wire documents.");
+        }
+        await check();
     });
 }
 
@@ -350,9 +381,14 @@ export async function readGcControlRows(remote: Db) {
     return rows;
 }
 
-export function projectGcAuthority(rows: readonly unknown[], binding: GcLocalBinding, deviceIds: readonly string[]) {
+export function projectGcAuthority(
+    rows: readonly unknown[],
+    binding: GcLocalBinding,
+    deviceIds: readonly string[],
+    mode: DeviceAgreementProjectionMode = "strict"
+) {
     try {
-        return projectDeviceAgreementAuthority(rows, binding.remoteId, deviceIds, binding);
+        return projectDeviceAgreementAuthority(rows, binding.remoteId, deviceIds, binding, mode);
     } catch (error) {
         throw new GcAdmissionChangedError("The CouchDB garbage collection control could not be verified.", {
             cause: error,
@@ -404,6 +440,11 @@ export async function prepareGcTransfer(
     checkActive();
     let admission = await readAdmission();
     if (
+        admission.authority.members?.some(
+            ({ deviceId, databaseId }) =>
+                deviceId === admission.binding.deviceId && databaseId === admission.binding.databaseId
+        ) &&
+        admission.authority.members.length === admission.authority.deviceIds.length &&
         admission.authority.gc?.state === "open" &&
         admission.authority.gc.completedGeneration > 0 &&
         (await serviceRepairs(admission.binding))
@@ -505,9 +546,9 @@ export async function prepareGcTransfer(
             }
             position = await writeGcLocalState(local.db, binding, position, { lastAppliedGC, rechecks });
             await assertCurrent();
-        } else if (checkControlPerBatch) {
+        } else if (checkControlPerBatch || authority.gc !== undefined) {
             const rows = await readGcControlRows(remote);
-            const current = projectGcAuthority(rows, binding, deviceIds);
+            const current = projectGcAuthority(rows, binding, deviceIds, "knownEnrolments");
             if (current.revision !== authority.revision) {
                 throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
             }

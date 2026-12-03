@@ -104,20 +104,58 @@ export async function writeGcLocalState(
     state: GcLocalPosition
 ): Promise<GcLocalState> {
     const documentId = stateDocumentId(binding);
-    const { lastAppliedGC, rechecks } = state;
-    requirePosition(isNonNegativeSafeInteger(lastAppliedGC) && (lastAppliedGC > 0 || rechecks.size === 0));
+    const { lastAppliedGC } = state;
     requirePosition(
         previous
             ? previous.documentId === documentId &&
                   (lastAppliedGC === previous.lastAppliedGC || lastAppliedGC === previous.lastAppliedGC + 1)
             : lastAppliedGC === 0
     );
+    return await persistGcLocalState(db, binding, state, documentId, previous?.revision);
+}
+
+/** Initialise a fresh physical database after Fetch and Vault reconciliation have completed. */
+export async function initialiseGcFreshFetchPosition(
+    db: GcLocalDatabase,
+    binding: GcLocalBinding,
+    generation: number,
+    allowCreate: boolean
+): Promise<void> {
+    const existing = await readGcLocalState(db, binding);
+    if (existing) {
+        requirePosition(existing.lastAppliedGC === generation);
+        return;
+    }
+    requirePosition(allowCreate);
+    try {
+        await persistGcLocalState(
+            db,
+            binding,
+            { lastAppliedGC: generation, rechecks: new Map() },
+            stateDocumentId(binding)
+        );
+    } catch (error) {
+        const readBack = await readGcLocalState(db, binding);
+        if (readBack?.lastAppliedGC !== generation) {
+            throw error;
+        }
+    }
+}
+
+async function persistGcLocalState(
+    db: Pick<GcLocalDatabase, "put">,
+    binding: GcLocalBinding,
+    { lastAppliedGC, rechecks }: GcLocalPosition,
+    documentId: string,
+    revision?: string
+): Promise<GcLocalState> {
+    requirePosition(isNonNegativeSafeInteger(lastAppliedGC) && (lastAppliedGC > 0 || rechecks.size === 0));
     const entries = [...rechecks];
     requirePosition(entries.every(([id, rev]) => validRecheck(id, rev)));
     const write = await db.put({
         ...binding,
         _id: documentId,
-        ...(previous ? { _rev: previous.revision } : {}),
+        ...(revision === undefined ? {} : { _rev: revision }),
         version: 1,
         lastAppliedGC,
         rechecks: entries,

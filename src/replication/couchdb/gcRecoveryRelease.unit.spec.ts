@@ -2,8 +2,16 @@ import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, E2EEAlgorithms, type DatabaseEntry, type DocumentID } from "@lib/common/types.ts";
-import { DEVICE_AGREEMENT_CONTROL_ID, type DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
-import { releaseCouchDBGcRecovery, type CouchDBGcContext } from "./couchDBGcManagement.ts";
+import {
+    DEVICE_AGREEMENT_CONTROL_ID,
+    projectDeviceAgreementAuthority,
+    type DeviceAgreementMember,
+} from "./deviceAgreementAuthority.ts";
+import {
+    releaseCouchDBGcRecovery,
+    removeCouchDBGcDevice,
+    type CouchDBGcMembershipContext,
+} from "./couchDBGcManagement.ts";
 import { digestEntries } from "./deviceSummaryTransport.ts";
 import {
     publishDeviceSyncSummary,
@@ -277,7 +285,7 @@ describe("CouchDB GC durable repair and release", () => {
         await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeUndefined();
     });
 
-    it("uses the production remote scan without an injected settlement callback", async () => {
+    it.each([false, true])("uses the production remote scan after explicit removal %s", async (removePeer) => {
         const f = await fixture();
         const records = new Map<string, { payload: unknown; rev: string }>();
         const summaries: DeviceSyncSummaryStore = {
@@ -300,7 +308,7 @@ describe("CouchDB GC durable repair and release", () => {
             },
         };
         const deviceIds = members.map(({ deviceId }) => deviceId);
-        for (const member of members) {
+        for (const member of removePeer ? [owner] : members) {
             await expect(
                 publishDeviceSyncSummary(
                     { remoteId, deviceId: member.deviceId, deviceIds, store: summaries },
@@ -308,18 +316,39 @@ describe("CouchDB GC durable repair and release", () => {
                 )
             ).resolves.toBeDefined();
         }
-        const context: CouchDBGcContext = {
-            binding: { remoteId, ...owner },
+        const binding = { remoteId, ...owner };
+        let roster = deviceIds;
+        const context: CouchDBGcMembershipContext = {
+            binding,
             remote: f.remote as never,
             local: f.local as never,
             documents: f.documents,
             summaries,
-            readAuthority: f.holder.readAuthority,
+            readAuthority: async () => {
+                const { rows } = await f.remote.allDocs({ keys: [controlId], include_docs: true, conflicts: true });
+                return projectDeviceAgreementAuthority(rows, remoteId, roster, binding);
+            },
+            readAppliedPosition: async () => 1,
+            ensureOwnMilestoneRecord: async () => {},
             verifyChunk: f.verifyChunk,
             checkActive: () => {},
         };
 
+        if (removePeer) {
+            await expect(releaseCouchDBGcRecovery(context, {})).resolves.toBe(false);
+            const { revision } = await context.readAuthority();
+            await removeCouchDBGcDevice(context, {
+                ...peer,
+                remoteId,
+                expectedRevision: revision!,
+                completedGeneration: 1,
+            });
+            roster = [owner.deviceId];
+        }
         await expect(releaseCouchDBGcRecovery(context, {})).resolves.toBe(true);
+        if (removePeer) {
+            await expect(context.readAuthority()).resolves.toMatchObject({ members: [owner], excluded: [peer] });
+        }
         await expect(f.holder.recovery.read()).resolves.toBeUndefined();
         await expect(readGcRecoveryCompletion(f.documents, remoteId, 1)).resolves.toBeUndefined();
     });

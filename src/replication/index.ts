@@ -219,6 +219,7 @@ export {
     isDeviceAgreementControlDocument,
     type DeviceAgreementAuthority,
 } from "./couchdb/deviceAgreementAuthority.ts";
+export type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState } from "./couchdb/gcFreshFetch.ts";
 export type { GcGenerationControl } from "./couchdb/gcGeneration.ts";
 export type {
     CouchDBGcCancelRequest,
@@ -227,7 +228,10 @@ export type {
     CouchDBGcEnrolmentRequest,
     CouchDBGcEnrolmentResult,
     CouchDBGcManagement,
+    CouchDBGcMembershipSnapshot,
+    CouchDBGcRejoinDeviceRequest,
     CouchDBGcReleaseRequest,
+    CouchDBGcRemoveDeviceRequest,
     CouchDBGcResumeRequest,
 } from "./couchdb/couchDBGcManagement.ts";
 export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/gcCollector.ts";

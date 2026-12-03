@@ -10,7 +10,20 @@ import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
 import { declareRemoteFeatures } from "@lib/pouchdb/negotiation.ts";
 import { COUCHDB_GC_GENERATION_LOCKS_FEATURE } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
-import { DEVICE_AGREEMENT_CONTROL_ID, type DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
+import {
+    DEVICE_AGREEMENT_CONTROL_ID,
+    decodeAgreementMembers,
+    type DeviceAgreementAuthority,
+    type DeviceAgreementMember,
+} from "./deviceAgreementAuthority.ts";
+import {
+    removeGcDevice,
+    rejoinGcDevice,
+    type GcMembershipIO,
+    type GcMembershipRequest,
+    type GcMembershipSnapshot,
+    type GcReadmissionRequest,
+} from "./gcMembership.ts";
 import { readDeviceSyncSummaries, type DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
 import { enrolGcGenerationZero, type GcInitialEnrolmentResult } from "./gcInitialEnrolment.ts";
 import {
@@ -39,9 +52,10 @@ import {
     type GcRecoverySettlement,
 } from "./gcRecoveryRelease.ts";
 import { reconcileGcChunks } from "./gcChunkRepair.ts";
-import { isGcChunkId, type GcDeletion } from "./gcGeneration.ts";
+import { isGcChunkId, type GcDeletion, type GcGenerationControl } from "./gcGeneration.ts";
 import type { GcLocalBinding } from "./gcGenerationState.ts";
 import type { createVaultRemoteLocalDocuments } from "./remoteLocalDocument.ts";
+import type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState } from "./gcFreshFetch.ts";
 
 export interface CouchDBGcCollectionRequest {
     readonly runId: string;
@@ -62,14 +76,26 @@ export type CouchDBGcCancelRequest = Pick<CouchDBGcCollectionRequest, "runId" | 
 export type CouchDBGcReleaseRequest = { readonly settlement?: GcRecoverySettlement; readonly signal?: AbortSignal };
 export type CouchDBGcEnrolmentRequest = { readonly signal?: AbortSignal };
 export type CouchDBGcEnrolmentResult = GcInitialEnrolmentResult;
+export type CouchDBGcMembershipSnapshot = GcMembershipSnapshot;
+export type CouchDBGcRemoveDeviceRequest = GcMembershipRequest;
+export type CouchDBGcRejoinDeviceRequest = GcReadmissionRequest;
 
 export interface CouchDBGcManagement {
     enrolCouchDBGc(setting: RemoteDBSettings, request?: CouchDBGcEnrolmentRequest): Promise<CouchDBGcEnrolmentResult>;
+    getCouchDBGcMembership(setting: RemoteDBSettings, signal?: AbortSignal): Promise<CouchDBGcMembershipSnapshot>;
+    getCouchDBGcFreshFetchState(setting: RemoteDBSettings): Promise<CouchDBGcFreshFetchState | undefined>;
+    pullCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<boolean>;
+    completeCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<void>;
+    removeCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRemoveDeviceRequest): Promise<void>;
+    rejoinCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRejoinDeviceRequest): Promise<void>;
     collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest): Promise<GcCollectionOutcome>;
     resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest): ReturnType<typeof resumeGcBatch>;
     cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest): ReturnType<typeof cancelGcBatch>;
     restoreCouchDBGcChunk(setting: RemoteDBSettings, request: CouchDBGcChunkRestoreRequest): Promise<void>;
-    serviceCouchDBGcRepairs(setting: RemoteDBSettings, signal?: AbortSignal): ReturnType<typeof serviceGcRepairRequests>;
+    serviceCouchDBGcRepairs(
+        setting: RemoteDBSettings,
+        signal?: AbortSignal
+    ): ReturnType<typeof serviceGcRepairRequests>;
     releaseCouchDBGcRecovery(
         setting: RemoteDBSettings,
         request?: CouchDBGcReleaseRequest
@@ -90,30 +116,70 @@ export type CouchDBGcContext = {
     checkActive(): void;
 };
 
+export type CouchDBGcMembershipContext = CouchDBGcContext &
+    Pick<GcMembershipIO, "readAppliedPosition" | "ensureOwnMilestoneRecord">;
+
+export async function writeCouchDBGcControl(
+    context: CouchDBGcContext,
+    expectedRevision: string | null,
+    members: readonly DeviceAgreementMember[],
+    gc: GcGenerationControl,
+    excluded?: readonly DeviceAgreementMember[]
+): Promise<string> {
+    const { remote, binding, readAuthority, checkActive } = context;
+    const current = await readAuthority();
+    if (current.revision !== expectedRevision) {
+        throw new Error("The CouchDB garbage collection control changed before the write.");
+    }
+    checkActive();
+    const persistedExclusions = excluded ?? current.excluded;
+    decodeAgreementMembers(members);
+    const id = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+    const write = await (remote as GcDatabase).put({
+        _id: id,
+        ...(expectedRevision === null ? {} : { _rev: expectedRevision }),
+        ...(persistedExclusions === undefined ? { version: 1 } : { version: 2, excluded: persistedExclusions }),
+        remoteId: binding.remoteId,
+        members,
+        gc,
+    });
+    if (!write.ok || write.id !== id || !parseRevisionIdentifier(write.rev)) {
+        throw new Error("Could not verify the CouchDB garbage collection control write.");
+    }
+    return write.rev;
+}
+
+function membershipIO(context: CouchDBGcMembershipContext): GcMembershipIO {
+    const { binding, summaries } = context;
+    return {
+        ...context,
+        readHead: async (deviceId) => {
+            const [head] = await readDeviceSyncSummaries({
+                remoteId: binding.remoteId,
+                deviceId,
+                deviceIds: [deviceId],
+                store: summaries,
+            });
+            return head;
+        },
+        compareAndSwap: (revision, members, excluded, gc) =>
+            writeCouchDBGcControl(context, revision, members, gc, excluded),
+    };
+}
+
+export function removeCouchDBGcDevice(context: CouchDBGcMembershipContext, request: CouchDBGcRemoveDeviceRequest) {
+    return removeGcDevice(membershipIO(context), request);
+}
+
+export function rejoinCouchDBGcDevice(context: CouchDBGcMembershipContext, request: CouchDBGcRejoinDeviceRequest) {
+    return rejoinGcDevice(membershipIO(context), request);
+}
+
 function createGcRecoveryIO(context: CouchDBGcContext) {
     const { binding, remote, local, documents, summaries, readAuthority, verifyChunk, checkActive } = context;
     const { remoteId, deviceId } = binding;
-    const controlDb = remote as GcDatabase;
-    const compareAndSwapControl: GcCollectorIO["compareAndSwapControl"] = async (expectedRevision, members, gc) => {
-        const current = await readAuthority();
-        const id = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
-        if (current.revision !== expectedRevision) {
-            throw new Error("The CouchDB garbage collection control changed before the write.");
-        }
-        checkActive();
-        const write = await controlDb.put({
-            _id: id,
-            _rev: expectedRevision,
-            version: 1,
-            remoteId,
-            members,
-            gc,
-        });
-        if (!write.ok || write.id !== id || !parseRevisionIdentifier(write.rev)) {
-            throw new Error("Could not verify the CouchDB garbage collection control write.");
-        }
-        return write.rev;
-    };
+    const compareAndSwapControl: GcCollectorIO["compareAndSwapControl"] = (expectedRevision, members, gc) =>
+        writeCouchDBGcControl(context, expectedRevision, members, gc);
     return {
         binding,
         documents,

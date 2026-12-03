@@ -24,6 +24,7 @@ export type DeviceAgreementAuthority = {
     revision: string | null;
     deviceIds: readonly string[];
     members?: readonly DeviceAgreementMember[];
+    excluded?: readonly DeviceAgreementMember[];
     gc?: GcGenerationControl;
 };
 
@@ -38,6 +39,7 @@ const CONTROL_FIELDS = [
     "version",
     "remoteId",
     "members",
+    "excluded",
     "gc",
 ];
 
@@ -56,9 +58,13 @@ function decodeFloor(value: unknown): NonNullable<DeviceAgreementMember["floor"]
 
 export function decodeAgreementMembers(value: unknown): DeviceAgreementMember[] {
     requireValid(Array.isArray(value) && validParticipantCount(value.length));
+    return decodeAgreementBindings(value);
+}
+
+function decodeAgreementBindings(value: readonly unknown[]): DeviceAgreementMember[] {
     const members: DeviceAgreementMember[] = [];
     const seen = new Set<string>();
-    for (const raw of value as unknown[]) {
+    for (const raw of value) {
         requireValid(isRecord(raw) && hasOnlyKeys(raw, ["deviceId", "databaseId", "floor"]));
         const { deviceId, databaseId, floor } = raw;
         requireValid(isNonEmptyString(deviceId) && isNonEmptyString(databaseId) && !seen.has(deviceId));
@@ -80,15 +86,27 @@ function decodeAgreementControl(document: unknown) {
             (document._deleted === undefined || document._deleted === false) &&
             hasNoConflicts(document._conflicts) &&
             hasNoConflicts(document._deleted_conflicts) &&
-            document.version === 1 &&
+            (document.version === 1 || document.version === 2) &&
             isDigest(remoteId)
     );
     const members = decodeAgreementMembers(document.members);
     const gc = document.gc === undefined ? undefined : decodeGcGenerationControl(document.gc);
-    return { revision, remoteId, members, gc };
+    if (document.version === 1) {
+        requireAuthority(document.excluded === undefined);
+        return { revision, remoteId, members, gc };
+    }
+
+    requireAuthority(gc !== undefined && Array.isArray(document.excluded));
+    const excluded = decodeAgreementBindings(document.excluded);
+    const activeIds = new Set(members.map(({ deviceId }) => deviceId));
+    requireAuthority(!excluded.some(({ deviceId }) => activeIds.has(deviceId)));
+    requireAuthority(
+        [...members, ...excluded].every(({ floor }) => !floor || floor.lastAppliedGC <= gc.completedGeneration)
+    );
+    return { revision, remoteId, members, excluded, gc };
 }
 
-/** Identifies a supported v1 control document that contains no file references. */
+/** Identifies a supported control document that contains no file references. */
 export function isDeviceAgreementControlDocument(document: unknown): boolean {
     if (!isRecord(document) || document._id !== DEVICE_AGREEMENT_CONTROL_ID || !hasOnlyKeys(document, CONTROL_FIELDS)) {
         return false;
@@ -101,17 +119,31 @@ export function isDeviceAgreementControlDocument(document: unknown): boolean {
     }
 }
 
+export function isMissingDeviceAgreementControl(rows: readonly unknown[]): boolean {
+    const row = rows[0];
+    return (
+        rows.length === 1 &&
+        isRecord(row) &&
+        row.key === DEVICE_AGREEMENT_CONTROL_ID &&
+        row.error === "not_found" &&
+        hasOnlyKeys(row, ["key", "error"])
+    );
+}
+
+export type DeviceAgreementProjectionMode = "strict" | "knownEnrolments" | "freshFetch" | "freshFetchDiscovery";
+
 /** Projects the keyed CouchDB result, preserving the distinction between missing and deleted. */
 export function projectDeviceAgreementAuthority(
     rows: readonly unknown[],
     remoteId: string,
     deviceIds: readonly string[],
-    local: Pick<DeviceAgreementMember, "deviceId" | "databaseId">
+    local: Pick<DeviceAgreementMember, "deviceId" | "databaseId">,
+    mode: DeviceAgreementProjectionMode = "strict"
 ): DeviceAgreementAuthority {
     requireAuthority(Array.isArray(rows) && rows.length === 1);
     const row = rows[0];
     requireAuthority(isRecord(row) && row.key === DEVICE_AGREEMENT_CONTROL_ID);
-    if (row.error === "not_found" && hasOnlyKeys(row, ["key", "error"])) {
+    if (isMissingDeviceAgreementControl(rows)) {
         return { revision: null, deviceIds };
     }
 
@@ -123,13 +155,37 @@ export function projectDeviceAgreementAuthority(
             (value.deleted === undefined || value.deleted === false) &&
             isRecord(doc)
     );
-    const { revision, remoteId: documentRemoteId, members, gc } = decodeAgreementControl(doc);
+    const { revision, remoteId: documentRemoteId, members, excluded, gc } = decodeAgreementControl(doc);
     requireAuthority(value.rev === revision && documentRemoteId === remoteId);
-    const ids = new Set(deviceIds);
-    requireAuthority(members.length === ids.size && members.every(({ deviceId }) => ids.has(deviceId)));
+    const excludedIds = new Set(excluded?.map(({ deviceId }) => deviceId));
+    const effectiveIds = deviceIds.filter((id) => !excludedIds.has(id));
     const own = members.find(({ deviceId }) => deviceId === local.deviceId);
-    requireAuthority(own === undefined || own.databaseId === local.databaseId);
-    return { revision, deviceIds, members, ...(gc ? { gc } : {}) };
+    const verifiedOwn = own !== undefined && own.databaseId === local.databaseId;
+    requireAuthority(own === undefined || verifiedOwn || mode === "freshFetchDiscovery");
+    const ids = new Set(effectiveIds);
+    requireAuthority(ids.size === effectiveIds.length);
+    const forFreshFetch = mode === "freshFetch" || mode === "freshFetchDiscovery";
+    if (forFreshFetch && !excludedIds.has(local.deviceId)) {
+        // Only the physical database completing its Fetch can reconcile its own Milestone record.
+        if (verifiedOwn) {
+            ids.add(local.deviceId);
+        } else if (!own) {
+            ids.delete(local.deviceId);
+        }
+    }
+    if (mode === "knownEnrolments") {
+        const memberIds = new Set(members.map(({ deviceId }) => deviceId));
+        requireAuthority(effectiveIds.every((deviceId) => memberIds.has(deviceId)));
+    } else {
+        requireAuthority(members.length === ids.size && members.every(({ deviceId }) => ids.has(deviceId)));
+    }
+    return {
+        revision,
+        deviceIds: [...ids].sort(compareStrings),
+        members,
+        ...(excluded !== undefined ? { excluded } : {}),
+        ...(gc ? { gc } : {}),
+    };
 }
 
 function hasNoConflicts(value: unknown): boolean {

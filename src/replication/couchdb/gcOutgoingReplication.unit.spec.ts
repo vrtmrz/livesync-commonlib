@@ -78,16 +78,23 @@ describe("initial CouchDB GC Head acknowledgement", () => {
         }
     });
 
-    it("checks the control once before each push-only Metadata batch and stops after a lock", async () => {
+    const transferCases = [
+        { batch: "Metadata", doc: { _id: "after-lock.md", type: "plain", children: [] } },
+        { batch: "Chunk", doc: { _id: "h:chunk", type: "leaf", data: "late bytes" } },
+        { batch: "tombstone", doc: { _id: "after-lock.md", _deleted: true } },
+    ].flatMap((batch) => (["lock", "removal"] as const).map((transition) => ({ ...batch, transition })));
+    it.each(transferCases)("fences a $batch push and a pull after $transition", async ({ doc, transition }) => {
         const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
         const binding = { remoteId: "c".repeat(64), deviceId: "device-c", databaseId: await local.id() };
+        const peer = { deviceId: "device-a", databaseId: "peer-db" };
+        const member = { deviceId: binding.deviceId, databaseId: binding.databaseId };
         const authority: DeviceAgreementAuthority = {
             revision: "1-control",
-            deviceIds: [binding.deviceId],
-            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            deviceIds: [peer.deviceId, binding.deviceId],
+            members: [peer, member],
             gc: { state: "open", completedGeneration: 0 },
         };
-        let control = {
+        const initialControl = {
             _id: DEVICE_AGREEMENT_CONTROL_ID,
             _rev: "1-control",
             version: 1,
@@ -95,11 +102,13 @@ describe("initial CouchDB GC Head acknowledgement", () => {
             members: authority.members,
             gc: authority.gc,
         };
+        let control: typeof initialControl & { excluded?: typeof authority.members } = initialControl;
         const remote = {
             allDocs: vi.fn(async () => ({
                 rows: [{ key: control._id, id: control._id, value: { rev: control._rev }, doc: control }],
             })),
             bulkDocs: vi.fn().mockResolvedValue([]),
+            bulkGet: vi.fn().mockResolvedValue({ results: [] }),
         };
         const outgoingMetadata = (id: string) => ({
             _id: id as never,
@@ -122,13 +131,13 @@ describe("initial CouchDB GC Head acknowledgement", () => {
                 remote as never,
                 {
                     readLocalMergeSettings: () => DEFAULT_SETTINGS,
-                    readAdmission: async () => ({ binding, authority, deviceIds: [binding.deviceId] }),
+                    readAdmission: async () => ({ binding, authority, deviceIds: authority.deviceIds }),
                     resultPages: { read: async () => undefined },
                     serviceRepairs: async () => false,
                     requestRepair: async () => {},
                     checkActive: () => {},
                     getTransferSignal: () => undefined,
-                    checkControlPerBatch: true,
+                    checkControlPerBatch: false,
                 }
             );
 
@@ -136,16 +145,29 @@ describe("initial CouchDB GC Head acknowledgement", () => {
             expect(remote.allDocs).toHaveBeenCalledOnce();
             expect(remote.bulkDocs).toHaveBeenCalledOnce();
 
-            control = {
-                ...control,
-                _rev: "2-control",
-                gc: { state: "preparing", completedGeneration: 0, runId: "run", owner: binding.deviceId, started: 1 },
-            };
+            control =
+                transition === "lock"
+                    ? {
+                          ...control,
+                          _rev: "2-control",
+                          gc: {
+                              state: "preparing",
+                              completedGeneration: 0,
+                              runId: "run",
+                              owner: peer.deviceId,
+                              started: 1,
+                          },
+                      }
+                    : { ...control, _rev: "2-control", version: 2, members: [peer], excluded: [member] };
             await expect(
-                prepared.target.bulkDocs([outgoingMetadata("after-lock.md") as never], { new_edits: false })
+                prepared.target.bulkDocs([{ ...doc, _rev: "1-local" } as never], { new_edits: false })
             ).rejects.toThrow("admission has changed");
-            expect(remote.allDocs).toHaveBeenCalledTimes(2);
+            await expect(prepared.target.bulkGet({ docs: [{ id: "incoming.md" }] })).rejects.toThrow(
+                "admission has changed"
+            );
+            expect(remote.allDocs).toHaveBeenCalledTimes(3);
             expect(remote.bulkDocs).toHaveBeenCalledOnce();
+            expect(remote.bulkGet).not.toHaveBeenCalled();
         } finally {
             await local.destroy();
         }

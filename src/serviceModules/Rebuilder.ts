@@ -13,7 +13,7 @@ import type { ReplicatorService } from "@lib/services/base/ReplicatorService";
 import type { SettingService } from "@lib/services/base/SettingService";
 import type { VaultService } from "@lib/services/base/VaultService";
 import type { UIService } from "@lib/services/implements/base/UIService";
-import type { Rebuilder } from "@lib/interfaces/DatabaseRebuilder";
+import type { FetchCompletionOptions, Rebuilder } from "@lib/interfaces/DatabaseRebuilder";
 import type { StorageAccess } from "@lib/interfaces/StorageAccess";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 import { delay } from "octagonal-wheels/promises";
@@ -26,7 +26,11 @@ import { getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { assertMetadataPathIdentities, assertUniqueStoragePathIdentities } from "@lib/common/pathIdentity";
 import { VERSIONING_DOCID, type EntryDoc } from "@lib/common/types";
 import { assertDatabasePathIdentity, assertMatchingPathIdentityFeature } from "@lib/pouchdb/pathIdentityCompatibility";
-import { assessRemoteFeatureDocument, describeRemoteFeatureRejection } from "@lib/pouchdb/remoteFeatureCompatibility";
+import {
+    assessRemoteFeatureDocument,
+    COUCHDB_GC_GENERATION_LOCKS_FEATURE,
+    describeRemoteFeatureRejection,
+} from "@lib/pouchdb/remoteFeatureCompatibility";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
 import {
     checkRemoteFeaturesForInitialSync,
@@ -43,16 +47,35 @@ import { isRemediationModeActive, parseHeaderValues } from "@lib/common/utils";
 import { sizeToHumanReadable } from "octagonal-wheels/number";
 import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance.ts";
-import type { InitialFetchFastForward, InitialFetchFastForwardResource } from "@lib/replication";
+import type {
+    CouchDBGcFreshFetchScope,
+    CouchDBGcFreshFetchState,
+    InitialFetchFastForward,
+    InitialFetchFastForwardResource,
+} from "@lib/replication";
+import { VaultScanResults } from "@lib/services/base/VaultScanResult";
+import {
+    canResumeGcFetch,
+    isGcFetchScope,
+    requireFreshGcFetchScope,
+    sameGcFetchBinding,
+    withGcFreshFetchProvider,
+} from "./rebuilderGcFetch.ts";
 
 const FAST_FETCH_CHECKPOINT_KEY = "fast-fetch-checkpoint";
 const FAST_FETCH_RETRY_DELAYS = [2000, 5000, 10000, 20000];
 
-type FastFetchCheckpoint = {
-    remote: string;
-    sequence: number | string;
-    pathNormalizationVersion?: number;
-};
+type Settings = ReturnType<SettingService["currentSettings"]>;
+
+type FetchCheckpoint =
+    | { remote: string; sequence: number | string; gc?: CouchDBGcFreshFetchScope; complete?: never }
+    | { remote: string; complete: true; gc: CouchDBGcFreshFetchScope; sequence?: never };
+
+function couchDBFetchURL(settings: Settings): string {
+    return (
+        settings.couchDB_URI.replace(/\/+$/, "") + (settings.couchDB_DBNAME === "" ? "" : "/" + settings.couchDB_DBNAME)
+    );
+}
 
 /** Legacy reset facet used only by the central-remote rebuild workflow. */
 interface CentralRemoteResetter extends ReplicatorInstance {
@@ -121,6 +144,7 @@ export class ServiceRebuilder extends ServiceModuleBase<ServiceRebuilderDependen
     private fileProcessing: IFileProcessingService;
     private control: ControlService;
     private path: IPathService;
+    private pendingGcFetch: CouchDBGcFreshFetchScope | undefined;
     constructor(services: ServiceRebuilderDependencies) {
         super(services);
         this.events = services.events;
@@ -289,7 +313,7 @@ Please enable them from the settings screen after setup is complete.`,
         }
     }
 
-    private async checkRemotePathIdentityBeforeFetch(): Promise<void> {
+    private async checkRemotePathIdentityBeforeFetch(): Promise<boolean> {
         const settings = this.setting.currentSettings();
         if (settings.remoteType === REMOTE_MINIO) {
             const trial = await this.replicator.getNewReplicator(settings);
@@ -302,12 +326,10 @@ Please enable them from the settings screen after setup is complete.`,
             } finally {
                 await trial.closeReplication();
             }
-            return;
+            return false;
         }
-        if (settings.remoteType !== REMOTE_COUCHDB) return;
-        const remote =
-            settings.couchDB_URI.replace(/\/+$/, "") +
-            (settings.couchDB_DBNAME === "" ? "" : "/" + settings.couchDB_DBNAME);
+        if (settings.remoteType !== REMOTE_COUCHDB) return false;
+        const remote = couchDBFetchURL(settings);
         const connection = await this.remote.connect(
             remote,
             generateCredentialObject(settings),
@@ -331,20 +353,28 @@ Please enable them from the settings screen after setup is complete.`,
                 document = await connection.db.get(VERSIONING_DOCID);
             } catch (error) {
                 if (!isErrorOfMissingDoc(error) || (await connection.db.info()).doc_count !== 0) throw error;
-                return;
+                return false;
             }
             const assessment = assessRemoteFeatureDocument(document);
             if (assessment.status !== "supported" && assessment.status !== "older-generation") {
                 throw new Error(describeRemoteFeatureRejection(assessment));
             }
             assertMatchingPathIdentityFeature(document, settings);
+            return (
+                assessment.status === "supported" &&
+                assessment.usedFeatures.includes(COUCHDB_GC_GENERATION_LOCKS_FEATURE)
+            );
         } finally {
             await connection.close();
         }
     }
 
-    $fetchLocal(makeLocalChunkBeforeSync?: boolean, preventMakeLocalFilesBeforeSync?: boolean): Promise<void> {
-        return this.fetchLocal(makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync);
+    $fetchLocal(
+        makeLocalChunkBeforeSync?: boolean,
+        preventMakeLocalFilesBeforeSync?: boolean,
+        onCompleted?: () => Promise<void>
+    ): Promise<void> {
+        return this.fetchLocal(makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync, true, onCompleted);
     }
 
     $fetchLocalDBFast(autoResume: boolean): Promise<void> {
@@ -465,9 +495,11 @@ Please enable them from the settings screen after setup is complete.`,
      * @param ignoreMinIO Whether to resume reflection for a MinIO remote.
      * @returns `true` when the applicable reconciliation checks succeeded.
      */
-    async resumeReflectingDatabase(ignoreMinIO: boolean = false): Promise<boolean> {
+    async resumeReflectingDatabase(ignoreMinIO = false, requireCompleteScan = false): Promise<boolean> {
         const settings = this.setting.currentSettings();
-        if (settings.doNotSuspendOnFetching) return true;
+        if (settings.doNotSuspendOnFetching) {
+            return !requireCompleteScan || (await this.vault.scanVault(true, true)) === VaultScanResults.COMPLETED;
+        }
         if (!ignoreMinIO && settings.remoteType == REMOTE_MINIO) return true;
         this._log(`Database and storage reflection has been resumed!`, LOG_LEVEL_NOTICE);
         await this.setting.applyPartial({
@@ -478,7 +510,12 @@ Please enable them from the settings screen after setup is complete.`,
         // The fetched state therefore stays in the local database until the limit is cleared and
         // an ordinary scan runs; what is applied meanwhile is decided by the host.
         const inRemediationMode = isRemediationModeActive(this.setting.currentSettings());
-        if (!inRemediationMode && !(await this.vault.scanVault(true))) return false;
+        if (inRemediationMode) {
+            if (requireCompleteScan) return false;
+        } else {
+            const scan = await this.vault.scanVault(true);
+            if (!scan || (requireCompleteScan && scan !== VaultScanResults.COMPLETED)) return false;
+        }
         if (!(await this.replication.onBeforeReplicate(false))) return false;
         return true;
     }
@@ -506,9 +543,15 @@ Please enable them from the settings screen after setup is complete.`,
         return true;
     }
 
-    async fetchLocal(makeLocalChunkBeforeSync?: boolean, preventMakeLocalFilesBeforeSync?: boolean, autoResume = true) {
+    async fetchLocal(
+        makeLocalChunkBeforeSync?: boolean,
+        preventMakeLocalFilesBeforeSync?: boolean,
+        autoResume = true,
+        onCompleted?: () => Promise<void>
+    ) {
+        this.pendingGcFetch = undefined;
         await this.checkPathIdentitiesBeforeReconstruction(false);
-        await this.checkRemotePathIdentityBeforeFetch();
+        const managedGc = await this.checkRemotePathIdentityBeforeFetch();
         await this.setting.suspendExtraSync();
         // await this.askUseNewAdapter();
         await this.setting.applyPartial({
@@ -539,27 +582,61 @@ Are you sure you wish to proceed?`;
                 await this.setting.saveSettingData();
             }
             if (ret == CANCEL) {
+                if (!managedGc) await onCompleted?.();
                 return;
             }
         }
         await this.replicator.runBoundedRemoteActivity(
-            () => this.performFetchLocal(makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync, autoResume),
+            () =>
+                this.performFetchLocal({
+                    makeLocalChunkBeforeSync,
+                    preventMakeLocalFilesBeforeSync,
+                    autoResume,
+                    managedGc,
+                    onCompleted,
+                }),
             { label: "rebuild-fetch" }
         );
     }
 
-    private async performFetchLocal(
-        makeLocalChunkBeforeSync?: boolean,
-        preventMakeLocalFilesBeforeSync?: boolean,
-        autoResume = true
-    ) {
+    private async performFetchLocal({
+        makeLocalChunkBeforeSync,
+        preventMakeLocalFilesBeforeSync,
+        autoResume,
+        managedGc,
+        onCompleted,
+    }: {
+        makeLocalChunkBeforeSync?: boolean;
+        preventMakeLocalFilesBeforeSync?: boolean;
+        autoResume: boolean;
+        managedGc: boolean;
+        onCompleted?: () => Promise<void>;
+    }) {
         this.appLifecycle.resetIsReady();
         // If autoResume is disabled, do not suspend reflection even for Minio.
         await this.suspendReflectingDatabase(!autoResume);
         await this.control.applySettings();
-        await this.resetLocalDatabase();
-        await this.clearFastFetchCheckpoint();
-        await delay(1000);
+        const settings = this.setting.currentSettings();
+        const initial = managedGc ? await this.readGcFetchState(settings) : undefined;
+        const checkpoint = initial ? await this.getFastFetchCheckpoint(couchDBFetchURL(settings)) : undefined;
+        if (!(await this.resumeCompletedGcFetch(initial, checkpoint))) {
+            const scope = await this.resetForFetch(settings, initial);
+            await this.clearFastFetchCheckpoint();
+            await delay(1000);
+            await this.pullStandardFetch(settings, scope, makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync);
+            if (scope) await this.saveCompletedGcFetch(settings, scope);
+        }
+        if (autoResume && !(await this.finishRebuild(true, { onCompleted }))) {
+            throw new Error("Standard Fetch could not be finalised.");
+        }
+    }
+
+    private async pullStandardFetch(
+        settings: Settings,
+        scope: CouchDBGcFreshFetchScope | undefined,
+        makeLocalChunkBeforeSync?: boolean,
+        preventMakeLocalFilesBeforeSync?: boolean
+    ) {
         if (isRemediationModeActive(this.setting.currentSettings())) {
             // Remediation mode restores an earlier state, so the files in storage are not staged
             // into the database first; staging them would publish the state being replaced, and
@@ -575,25 +652,33 @@ Are you sure you wish to proceed?`;
         } else {
             // Do not create local file entries before sync (Means use remote information)
         }
-        await this.replication.markResolved();
-        await delay(500);
-        if (!(await this.replication.replicateAllFromRemoteForRebuild(true))) {
+        const pull = scope
+            ? () =>
+                  this.replicator.runFiniteReplicationActivity(
+                      () =>
+                          withGcFreshFetchProvider(this.replicator, settings, (provider) =>
+                              provider.pullCouchDBGcFreshFetch(settings, scope)
+                          ),
+                      { label: "couchdb-gc-fetch" }
+                  )
+            : () => this.replication.replicateAllFromRemoteForRebuild(true);
+        if (!scope) {
+            await this.replication.markResolved();
+            await delay(500);
+        }
+        if (!(await pull())) {
             throw new Error("The first Standard Fetch pass did not complete.");
         }
-        if (this.setting.currentSettings().remoteType !== REMOTE_P2P) {
+        if (settings.remoteType !== REMOTE_P2P) {
             await delay(1000);
-            if (!(await this.replication.replicateAllFromRemoteForRebuild(true))) {
+            if (!(await pull())) {
                 throw new Error("The final Standard Fetch pass did not complete.");
-            }
-        }
-        if (autoResume) {
-            if (!(await this.finishRebuild())) {
-                throw new Error("Standard Fetch could not be finalised.");
             }
         }
     }
 
     async fetchLocalDBFast(autoResume: boolean) {
+        this.pendingGcFetch = undefined;
         await this.setting.suspendExtraSync();
         await this.setting.applyPartial({
             isConfigured: true,
@@ -622,27 +707,31 @@ Are you sure you wish to proceed?`;
         });
     }
 
-    private async performFetchLocalDBFast(
-        settings: ReturnType<SettingService["currentSettings"]>,
-        autoResume: boolean
-    ) {
-        const remote =
-            settings.couchDB_URI.replace(/\/+$/, "") +
-            (settings.couchDB_DBNAME == "" ? "" : "/" + settings.couchDB_DBNAME);
+    private async performFetchLocalDBFast(settings: Settings, autoResume: boolean) {
+        const remote = couchDBFetchURL(settings);
         const authHeader = await new AuthorizationHeaderGenerator().getAuthorizationHeader(
             generateCredentialObject(settings)
         );
         const customHeaders = parseHeaderValues(settings.couchDB_CustomHeaders);
         await this.checkPathIdentitiesBeforeReconstruction(false);
-        await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
+        const managedGc = await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
 
         this.appLifecycle.resetIsReady();
-        let checkpoint = await this.getFastFetchCheckpoint(remote);
-
         await this.suspendReflectingDatabase();
         await this.control.applySettings();
-        let since = checkpoint?.sequence ?? "0";
+        const initial = managedGc ? await this.readGcFetchState(settings) : undefined;
+        const saved = await this.getFastFetchCheckpoint(remote);
+        if (await this.resumeCompletedGcFetch(initial, saved)) {
+            if (autoResume && !(await this.finishRebuild())) {
+                throw new Error("Fast Fetch could not be finalised.");
+            }
+            return;
+        }
+
+        const checkpoint = this.resumableFastFetchCheckpoint(initial, saved);
+        let since: number | string = checkpoint?.sequence ?? "0";
         let startsFresh = !checkpoint;
+        let scope = checkpoint?.gc;
         if (checkpoint) {
             this._log(
                 `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
@@ -657,13 +746,17 @@ Are you sure you wish to proceed?`;
             ) {
                 throw new Error("The selected local database could not be opened for Fast Fetch.");
             }
+            if (scope) {
+                await this.requireCurrentGcImport(settings, scope);
+            }
         } else {
-            await this.resetLocalDatabase();
+            scope = await this.resetForFetch(settings, initial);
+            if (saved) await this.clearFastFetchCheckpoint();
             await delay(1000);
         }
 
         let localDB = this.database.localDatabase.localDatabase;
-        if (checkpoint && (await localDB.info()).doc_count == 0) {
+        if (checkpoint && !scope && (await localDB.info()).doc_count == 0) {
             this._log(
                 "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
                 LOG_LEVEL_NOTICE,
@@ -696,7 +789,8 @@ Are you sure you wish to proceed?`;
                   ).outgoing
                 : async (doc: EntryDoc) => doc;
 
-            if (startsFresh && !settings.doNotSuspendOnFetching && (await localDB.info()).doc_count === 0) {
+            // Coordinated GC admits ordinary replication only once Fetch and reconciliation both finish.
+            if (!scope && startsFresh && !settings.doNotSuspendOnFetching && (await localDB.info()).doc_count === 0) {
                 fastForwardResource = await this.replicator.createRemoteResource(
                     REMOTE_RESOURCE_KINDS.INITIAL_FETCH_FAST_FORWARD,
                     this.setting.currentSettings()
@@ -720,7 +814,7 @@ Are you sure you wish to proceed?`;
                             );
                         },
                         async (sequence) => {
-                            await this.saveFastFetchCheckpoint(remote, sequence);
+                            await this.saveFastFetchCheckpoint(remote, sequence, scope);
                             fastForward?.recordCheckpoint(sequence);
                         },
                         customHeaders,
@@ -750,8 +844,10 @@ Are you sure you wish to proceed?`;
                     // consuming the retry budget. Each retry resumes from the latest
                     // contiguous checkpoint persisted by the previous attempt.
                     if (!isRetryableStreamingFetchFailure(ex) || attempt >= FAST_FETCH_RETRY_DELAYS.length) throw ex;
-                    checkpoint = await this.getFastFetchCheckpoint(remote);
-                    since = checkpoint?.sequence ?? since;
+                    const savedProgress = await this.getFastFetchCheckpoint(remote);
+                    const state = scope ? await this.requireCurrentGcImport(settings, scope) : undefined;
+                    const resumable = this.resumableFastFetchCheckpoint(state, savedProgress);
+                    since = resumable?.sequence ?? since;
                     this._log(
                         `Fast fetch interrupted. Retrying from sequence: ${since}`,
                         LOG_LEVEL_NOTICE,
@@ -778,13 +874,16 @@ Are you sure you wish to proceed?`;
                 "fetch-init-complete"
             );
 
-            await this.replication.markResolved();
-            if (autoResume) {
-                if (!(await this.finishRebuild())) {
-                    throw new Error("Fast Fetch could not be finalised.");
-                }
+            if (scope) {
+                await this.requireCurrentGcImport(settings, scope);
+                await this.saveCompletedGcFetch(settings, scope);
+            } else {
+                await this.replication.markResolved();
             }
-            await this.clearFastFetchCheckpoint();
+            if (autoResume && !(await this.finishRebuild())) {
+                throw new Error("Fast Fetch could not be finalised.");
+            }
+            if (!scope) await this.clearFastFetchCheckpoint();
         } finally {
             try {
                 await fastForwardResource?.dispose();
@@ -803,11 +902,13 @@ Are you sure you wish to proceed?`;
      * reports an error.
      *
      * @param ignoreMinIO Whether to resume reflection for a MinIO remote.
+     * @param options Host reconciliation result and completion callback for a scheduled Fetch.
      * @returns `true` when finalisation completed; otherwise, `false`.
      */
-    async finishRebuild(ignoreMinIO: boolean = true): Promise<boolean> {
+    async finishRebuild(ignoreMinIO = true, options: FetchCompletionOptions = {}): Promise<boolean> {
         this.appLifecycle.resetIsReady();
         const settings = this.setting.currentSettings();
+        const scope = this.pendingGcFetch;
         const controlsReflection =
             !settings.doNotSuspendOnFetching && (ignoreMinIO || settings.remoteType !== REMOTE_MINIO);
         const previousReflectionState = {
@@ -817,10 +918,21 @@ Are you sure you wish to proceed?`;
         let completed = false;
         try {
             if (!this.database.isDatabaseReady()) return false;
-            if (!(await this.resumeReflectingDatabase(ignoreMinIO))) return false;
+            if (scope && (options.reconciled === false || isRemediationModeActive(settings))) return false;
+            if (!(await this.resumeReflectingDatabase(ignoreMinIO, scope !== undefined))) return false;
             if (!(await this.fileProcessing.commitPendingFileEvents())) return false;
             if (controlsReflection) {
                 await this.setting.saveSettingData();
+            }
+            if (scope) {
+                await withGcFreshFetchProvider(this.replicator, settings, (provider) =>
+                    provider.completeCouchDBGcFreshFetch(settings, scope)
+                );
+            }
+            await options.onCompleted?.();
+            if (scope) {
+                await this.clearFastFetchCheckpoint();
+                this.pendingGcFetch = undefined;
             }
             // Remediation mode stays restricted after the rebuild: it refuses reconciliation
             // scanning, so readiness cannot be reported without claiming a scan which never ran.
@@ -865,21 +977,88 @@ Are you sure you wish to proceed?`;
         this.events.emitEvent(EVENT_DATABASE_REBUILT);
     }
 
-    private async getFastFetchCheckpoint(remote: string): Promise<FastFetchCheckpoint | undefined> {
+    private async readGcFetchState(settings: Settings): Promise<CouchDBGcFreshFetchState> {
+        if (isRemediationModeActive(this.setting.currentSettings())) {
+            throw new Error("A Vault reconciliation is required before this device can join Coordinated GC.");
+        }
+        const state = await withGcFreshFetchProvider(this.replicator, settings, (provider) =>
+            provider.getCouchDBGcFreshFetchState(settings)
+        );
+        if (!state) {
+            throw new Error("Coordinated GC is declared on this CouchDB remote, but enrolment is unavailable.");
+        }
+        return state;
+    }
+
+    private async requireCurrentGcImport(settings: Settings, scope: CouchDBGcFreshFetchScope) {
+        const state = await this.readGcFetchState(settings);
+        if (state.membership !== "new" || !canResumeGcFetch(state, scope)) {
+            throw new Error("The local database or Coordinated GC generation changed during Fast Fetch.");
+        }
+        return state;
+    }
+
+    private async resetForFetch(settings: Settings, initial?: CouchDBGcFreshFetchState) {
+        const previousSuffix = this.setting.currentSettings().additionalSuffixOfDatabaseName;
+        await this.resetLocalDatabase();
+        if (!initial) return;
+
+        const scope = requireFreshGcFetchScope(initial, await this.readGcFetchState(settings));
+        // Persist the new database selection before writing a checkpoint under its suffix.
+        if (this.setting.currentSettings().additionalSuffixOfDatabaseName !== previousSuffix) {
+            await this.setting.saveSettingData();
+        }
+        return scope;
+    }
+
+    private async resumeCompletedGcFetch(
+        initial: CouchDBGcFreshFetchState | undefined,
+        saved: FetchCheckpoint | undefined
+    ) {
+        if (!initial || !saved?.complete || !sameGcFetchBinding(initial, saved.gc)) return false;
+        if (!canResumeGcFetch(initial, saved.gc)) {
+            // Leave the local database available for checking edits before another Fetch resets it.
+            await this.clearFastFetchCheckpoint();
+            throw new Error(
+                "The saved Fetch no longer matches this device's Coordinated GC participation. Please verify your edits and start Fetch again."
+            );
+        }
+        this.pendingGcFetch = saved.gc;
+        return true;
+    }
+
+    private resumableFastFetchCheckpoint(
+        initial: CouchDBGcFreshFetchState | undefined,
+        saved: FetchCheckpoint | undefined
+    ) {
+        if (!saved || saved.complete) return;
+        if (!initial) return saved.gc ? undefined : saved;
+        if (initial.membership === "new" && saved.gc && canResumeGcFetch(initial, saved.gc)) return saved;
+    }
+
+    private async getFastFetchCheckpoint(remote: string): Promise<FetchCheckpoint | undefined> {
         const rawCheckpoint = await this.setting.config.getValue(FAST_FETCH_CHECKPOINT_KEY);
         if (!rawCheckpoint) return undefined;
 
         try {
-            const checkpoint = JSON.parse(rawCheckpoint) as Partial<FastFetchCheckpoint>;
+            const checkpoint = JSON.parse(rawCheckpoint) as Partial<FetchCheckpoint> & {
+                pathNormalizationVersion?: number;
+            };
             if (
                 checkpoint.remote === remote &&
-                checkpoint.sequence !== undefined &&
                 getPathNormalizationVersion(checkpoint) === getPathNormalizationVersion(this.setting.currentSettings())
             ) {
-                return {
-                    remote,
-                    sequence: checkpoint.sequence,
-                };
+                const { gc, sequence } = checkpoint;
+                if (checkpoint.complete === true && isGcFetchScope(gc)) {
+                    return { remote, complete: true, gc };
+                }
+                if (
+                    checkpoint.complete === undefined &&
+                    (typeof sequence === "string" || typeof sequence === "number") &&
+                    (gc === undefined || isGcFetchScope(gc))
+                ) {
+                    return { remote, sequence, ...(gc === undefined ? {} : { gc }) };
+                }
             }
         } catch {
             // Ignore invalid checkpoints and start cleanly.
@@ -888,12 +1067,20 @@ Are you sure you wish to proceed?`;
         return undefined;
     }
 
-    private async saveFastFetchCheckpoint(remote: string, sequence: number | string): Promise<void> {
+    private saveFastFetchCheckpoint(remote: string, sequence: number | string, gc?: CouchDBGcFreshFetchScope) {
+        return this.saveFetchCheckpoint({ remote, sequence, ...(gc === undefined ? {} : { gc }) });
+    }
+
+    private async saveCompletedGcFetch(settings: Settings, scope: CouchDBGcFreshFetchScope) {
+        await this.saveFetchCheckpoint({ remote: couchDBFetchURL(settings), complete: true, gc: scope });
+        this.pendingGcFetch = scope;
+    }
+
+    private async saveFetchCheckpoint(checkpoint: FetchCheckpoint): Promise<void> {
         await this.setting.config.setValue(
             FAST_FETCH_CHECKPOINT_KEY,
             JSON.stringify({
-                remote,
-                sequence,
+                ...checkpoint,
                 pathNormalizationVersion: getPathNormalizationVersion(this.setting.currentSettings()),
             })
         );

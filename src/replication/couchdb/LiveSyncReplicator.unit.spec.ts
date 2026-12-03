@@ -168,6 +168,190 @@ function gcMetadata(path: string, children: string[], size = 1): PlainEntry {
     };
 }
 
+describe("LiveSyncCouchDBReplicator fresh Fetch", () => {
+    it.each([false, true])(
+        "pulls incoming data only when Fetch is open (locked during pull: %s)",
+        async (lockDuringPull) => {
+            const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+            const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+            const remoteWire: PouchDB.Database = remote;
+            const settings = { ...DEFAULT_SETTINGS, encrypt: false, pathNormalizationVersion: 0 };
+            const nodeId = "fresh";
+            const holder = { deviceId: "collector", databaseId: "existing-db" };
+            const excluded = [{ deviceId: "removed", databaseId: "excluded-db" }];
+            const controlId = DEVICE_AGREEMENT_CONTROL_ID as DocumentID;
+            const incoming = "incoming.md" as DocumentID;
+            const remoteId = createHash("sha256")
+                .update(JSON.stringify([await remote.id(), 1]))
+                .digest("hex");
+            const applied = vi.fn();
+            const replicator = createOneShotReplicator(remote);
+            vi.mocked(operations(replicator).openReplicationConnection).mockRestore();
+            Object.assign(replicator.env.services, {
+                database: {
+                    localDatabase: {
+                        ...localDatabaseOwner(local),
+                        managers: {
+                            hashManager: new HashManager({
+                                settingService: { currentSettings: () => settings } as ISettingService,
+                            }),
+                        },
+                    },
+                },
+                replication: { parseSynchroniseResult: vi.fn(async () => undefined), onCouchDBGcApplied: applied },
+            });
+            connectContinuousTestReplicator(replicator, remote);
+            replicator.nodeid = nodeId;
+            Object.assign(remote, { type: () => "http" });
+            const versionCheck = vi.spyOn(negotiation, "checkRemoteVersion").mockResolvedValue(true);
+
+            try {
+                await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: nodeId });
+                await remote.put(gcMilestone(holder.deviceId, 1));
+                if (!lockDuringPull) {
+                    await expect(replicator.replicateAllToServer(settings)).resolves.toBe(true);
+                    const registered = await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+                    expect(registered.node_info[nodeId]).toBeDefined();
+                    await remote.put({ ...gcMilestone(holder.deviceId, 1), _rev: registered._rev });
+                }
+                const control = await remoteWire.put({
+                    _id: controlId,
+                    remoteId,
+                    version: 2,
+                    members: [holder],
+                    excluded,
+                    gc: { state: "open", completedGeneration: 9 },
+                });
+                await remote.put(gcMetadata(incoming, []));
+                const bulkGet = vi.spyOn(remote, "bulkGet");
+                const incomingOnly = vi.spyOn(remote, "bulkDocs");
+                const milestoneBefore = await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+                await expect(replicator.replicateAllToServer(settings)).resolves.toBe(false);
+                await expect(remote.get(MILESTONE_DOCID)).resolves.toEqual(milestoneBefore);
+
+                const scope = await replicator.getCouchDBGcFreshFetchState(settings);
+                expect(scope).toMatchObject({ membership: "new", completedGeneration: 9 });
+                expect(scope?.binding).toEqual({ remoteId, deviceId: nodeId, databaseId: await local.id() });
+
+                await expect(
+                    replicator.pullCouchDBGcFreshFetch(settings, { ...scope!, completedGeneration: 8 })
+                ).rejects.toThrow("Fetch admission");
+                if (lockDuringPull) {
+                    const allDocs = remote.allDocs.bind(remote);
+                    const from = local.replicate.from.bind(local.replicate);
+                    let pulling = false;
+                    let locked = false;
+                    const replicate = local.replicate;
+                    vi.spyOn(replicate, "from").mockImplementation((target, options) => {
+                        pulling = true;
+                        return from(target, options);
+                    });
+                    Object.assign(remote, {
+                        allDocs: async (options: PouchDB.Core.AllDocsWithKeysOptions) => {
+                            if (pulling && !locked && options.keys?.includes(controlId)) {
+                                locked = true;
+                                const current = await remoteWire.get(controlId);
+                                await remoteWire.put({
+                                    ...current,
+                                    gc: {
+                                        state: "preparing",
+                                        completedGeneration: 9,
+                                        owner: holder.deviceId,
+                                        started: 1,
+                                        runId: "lock",
+                                    },
+                                });
+                            }
+                            return await allDocs(options);
+                        },
+                    });
+                    await expect(replicator.pullCouchDBGcFreshFetch(settings, scope!)).resolves.toBe(false);
+                    expect(locked).toBe(true);
+                    expect(bulkGet).not.toHaveBeenCalled();
+                    expect(incomingOnly).toHaveBeenCalledOnce();
+                    expect(incomingOnly.mock.calls[0]?.[0]).toMatchObject({
+                        docs: [{ _id: controlId, gc: { state: "preparing" } }],
+                    });
+                    await expect(local.get(incoming)).rejects.toMatchObject({ status: 404 });
+                    await expect(readGcLocalState(local, scope!.binding)).resolves.toBeUndefined();
+                    return;
+                }
+
+                await expect(replicator.pullCouchDBGcFreshFetch(settings, scope!)).resolves.toBe(true);
+                expect(bulkGet).toHaveBeenCalled();
+                expect(incomingOnly).not.toHaveBeenCalled();
+                await expect(local.get(incoming)).resolves.toMatchObject({ _id: incoming });
+                await expect(remoteWire.get(controlId)).resolves.toMatchObject({
+                    _rev: control.rev,
+                    members: [holder],
+                });
+                await expect(remote.get(MILESTONE_DOCID)).resolves.toEqual(milestoneBefore);
+                await expect(readGcLocalState(local, scope!.binding)).resolves.toBeUndefined();
+
+                await replicator.completeCouchDBGcFreshFetch(settings, scope!);
+                await expect(readGcLocalState(local, scope!.binding)).resolves.toMatchObject({ lastAppliedGC: 9 });
+                await expect(remoteWire.get(controlId)).resolves.toMatchObject({
+                    members: [holder, { deviceId: nodeId, databaseId: scope!.binding.databaseId }],
+                    excluded,
+                });
+                expect((await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID)).node_info[nodeId]).toBeDefined();
+                expect(applied).toHaveBeenCalledWith({ ...scope!.binding, lastAppliedGC: 9 });
+                await expect(replicator.getCouchDBGcFreshFetchState(settings)).resolves.toMatchObject({
+                    membership: "active",
+                });
+
+                await expect(replicator.forgetJoinedDevice(settings, holder.deviceId)).resolves.toBe("forgotten");
+                const afterForget = "after-forgetting.md" as DocumentID;
+                await local.put(gcMetadata(afterForget, []));
+                await expect(replicator.replicateAllToServer(settings)).resolves.toBe(true);
+                await expect(remote.get(afterForget)).resolves.toMatchObject({ _id: afterForget });
+                const membership = await replicator.getCouchDBGcMembership(settings);
+                expect(membership.authority).toMatchObject({
+                    deviceIds: [nodeId],
+                    members: [holder, { deviceId: nodeId, databaseId: scope!.binding.databaseId }],
+                });
+                await expect(
+                    replicator.withDeviceSyncSummaryStore(settings, (session) => session.readAgreementAuthority!())
+                ).rejects.toThrow("membership is unavailable");
+                await expect(replicator.releaseCouchDBGcRecovery(settings)).rejects.toThrow("control could not be verified");
+                await expect(
+                    replicator.collectCouchDBGcBatch(settings, {
+                        runId: "would-not-collect",
+                        started: 1,
+                        candidates: [],
+                        recheckCandidates: async () => new Set(),
+                    })
+                ).rejects.toThrow("control could not be verified");
+
+                await replicator.removeCouchDBGcDevice(settings, {
+                    ...holder,
+                    remoteId,
+                    completedGeneration: 9,
+                    expectedRevision: membership.authority.revision!,
+                });
+                await expect(remoteWire.get(controlId)).resolves.toMatchObject({
+                    members: [{ deviceId: nodeId, databaseId: scope!.binding.databaseId }],
+                    excluded: expect.arrayContaining([holder]),
+                });
+
+                const milestone = await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+                await remote.put({
+                    ...milestone,
+                    node_info: { ...milestone.node_info, ...gcMilestone("unknown-node", 1).node_info },
+                });
+                const held = "must-not-send.md" as DocumentID;
+                await local.put(gcMetadata(held, []));
+                await expect(replicator.replicateAllToServer(settings)).resolves.toBe(false);
+                await expect(remote.get(held)).rejects.toMatchObject({ status: 404 });
+                await expect(replicator.getCouchDBGcMembership(settings)).rejects.toThrow("control could not be verified");
+            } finally {
+                versionCheck.mockRestore();
+                await Promise.all([local.destroy(), remote.destroy()]);
+            }
+        }
+    );
+});
+
 describe("LiveSyncCouchDBReplicator initialisation", () => {
     it("opens ordinary HTTP replication without a local merge settings service", async () => {
         const remote = { close: vi.fn().mockResolvedValue(undefined), type: () => "http" };

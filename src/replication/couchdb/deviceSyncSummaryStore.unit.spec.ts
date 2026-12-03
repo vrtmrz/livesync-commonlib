@@ -337,7 +337,7 @@ describe("CouchDB Device Sync Summary transport", () => {
                 publishDeviceSyncSummaryForReadmission(session, READMISSION)
             )
         ).resolves.toBeUndefined();
-        expect(requests.every(({ method }) => method === "GET")).toBe(true);
+        expect(requests.every(({ method, path }) => method === "GET" || path === "/vault/_all_docs")).toBe(true);
     });
 
     it("checks retirement after binding reads and before issuing a management PUT", async () => {
@@ -358,7 +358,7 @@ describe("CouchDB Device Sync Summary transport", () => {
             )
         ).resolves.toBeUndefined();
         expect(localDatabase.id).toHaveBeenCalledTimes(2);
-        expect(requests.every(({ method }) => method === "GET")).toBe(true);
+        expect(requests.every(({ method, path }) => method === "GET" || path === "/vault/_all_docs")).toBe(true);
     });
 
     it("reports missing databases as failures and checks membership again before PUT", async () => {
@@ -443,12 +443,40 @@ describe("CouchDB agreement membership authority", () => {
             await expect(read()).resolves.toMatchObject({ revision: "5-control-updated" });
         });
         expect(agreementReads).toEqual(
-            Array(4).fill({ keys: [DEVICE_AGREEMENT_CONTROL_ID], includeDocs: "true", conflicts: "true" })
+            Array(5).fill({ keys: [DEVICE_AGREEMENT_CONTROL_ID], includeDocs: "true", conflicts: "true" })
         );
-        expect(requests.filter(({ path }) => path === `/vault/${MILESTONE_DOCID}`)).toHaveLength(5);
+        expect(requests.filter(({ path }) => path === `/vault/${MILESTONE_DOCID}`)).toHaveLength(6);
         expect(requests.filter(({ method }) => method !== "GET").map(({ path }) => path)).toEqual(
-            Array(4).fill("/vault/_all_docs")
+            Array(5).fill("/vault/_all_docs")
         );
+    });
+
+    it("uses effective membership for summary exchange with an excluded Milestone device", async () => {
+        const { close, db, documents, replicator, setting } = createRemote();
+        close.mockResolvedValue(undefined);
+        const remoteId = await replicator.withDeviceSyncSummaryStore(setting, async (session) => session.remoteId);
+        const [own, excluded] = agreementMembers;
+        const control = {
+            _id: DEVICE_AGREEMENT_CONTROL_ID,
+            _rev: "4-control",
+            version: 2,
+            remoteId,
+            members: [own],
+            excluded: [excluded],
+            gc: { state: "open", completedGeneration: 3 },
+        };
+        documents.set(DEVICE_AGREEMENT_CONTROL_ID, control);
+        await replicator.withDeviceSyncSummaryStore(setting, async (session) => {
+            expect(session.deviceIds).toEqual([DEVICE]);
+            await expect(session.readAgreementAuthority!()).resolves.toMatchObject({ excluded: [excluded] });
+        });
+
+        documents.set(DEVICE_AGREEMENT_CONTROL_ID, { ...control, members: [excluded], excluded: [own] });
+        await replicator.withDeviceSyncSummaryStore(setting, async (session) => {
+            expect(session.deviceIds).toEqual([excluded.deviceId]);
+            await expect(session.store.prepare(HEAD, PAYLOAD)).rejects.toThrow("not admitted");
+        });
+        await db.close();
     });
 
     it("distinguishes an unreadable remote from an absent control document", async () => {

@@ -2,7 +2,11 @@ import { _fetch } from "@lib/common/coreEnvFunctions";
 import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import type { EntryDoc } from "@lib/common/models/db.definition";
 import { VERSIONING_DOCID } from "@lib/common/types";
-import { assessRemoteFeatureDocument, describeRemoteFeatureRejection } from "./remoteFeatureCompatibility";
+import {
+    assessRemoteFeatureDocument,
+    COUCHDB_GC_GENERATION_LOCKS_FEATURE,
+    describeRemoteFeatureRejection,
+} from "./remoteFeatureCompatibility";
 import { assertMatchingPathIdentityFeature } from "./pathIdentityCompatibility";
 import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "./revisionIdentity.ts";
 
@@ -250,7 +254,7 @@ export async function checkRemoteFeaturesForInitialSync(
     authHeader: string,
     customHeaders?: Record<string, string>,
     settings: { pathNormalizationVersion?: number } = {}
-): Promise<void> {
+): Promise<boolean> {
     const headers = new Headers(customHeaders);
     headers.set("Accept", "application/json");
     headers.set("Authorization", authHeader);
@@ -272,11 +276,14 @@ export async function checkRemoteFeaturesForInitialSync(
     const row = result.rows[0];
     // An empty remote is initialised by the existing completion path. A missing
     // version document in a populated remote must not erase the local database.
-    if (result.total_rows === 0 && row.error === "not_found") return;
+    if (result.total_rows === 0 && row.error === "not_found") return false;
     const assessment = assessRemoteFeatureDocument(row.doc);
     assertMatchingPathIdentityFeature(row.doc, settings);
     // Keep legacy migration in the existing Replicator completion path.
-    if (assessment.status === "supported" || assessment.status === "older-generation") return;
+    if (assessment.status === "older-generation") return false;
+    if (assessment.status === "supported") {
+        return assessment.usedFeatures.includes(COUCHDB_GC_GENERATION_LOCKS_FEATURE);
+    }
     throw new StreamingFetchFailure("protocol", describeRemoteFeatureRejection(assessment), false);
 }
 
