@@ -1,4 +1,5 @@
 import type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState, CouchDBGcManagement } from "@lib/replication";
+import { sameGcLocalBinding } from "@lib/replication/couchdb/gcLocalBinding.ts";
 import { isActiveReplicatorContextBoundToSetting } from "@lib/replication/ReplicatorProvider";
 import type { ReplicatorService } from "@lib/services/base/ReplicatorService";
 import type { SettingService } from "@lib/services/base/SettingService";
@@ -34,19 +35,11 @@ export async function withGcFreshFetchProvider<T>(
     return result.value;
 }
 
-export function sameGcFetchBinding(left: CouchDBGcFreshFetchScope, right: CouchDBGcFreshFetchScope): boolean {
-    return (
-        left.binding.remoteId === right.binding.remoteId &&
-        left.binding.deviceId === right.binding.deviceId &&
-        left.binding.databaseId === right.binding.databaseId
-    );
-}
-
 export function canResumeGcFetch(state: CouchDBGcFreshFetchState, checkpoint: CouchDBGcFreshFetchScope): boolean {
     return (
         (state.membership === "new" || state.membership === "active") &&
         state.completedGeneration === checkpoint.completedGeneration &&
-        sameGcFetchBinding(state, checkpoint)
+        sameGcLocalBinding(state.binding, checkpoint.binding)
     );
 }
 

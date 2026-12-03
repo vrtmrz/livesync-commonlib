@@ -10,10 +10,11 @@ import {
     isNonNegativeSafeInteger,
     isRecord,
 } from "./deviceSummaryValidation.ts";
+import type { GcLocalBinding } from "./gcLocalBinding.ts";
 
 const APPLIED_PROTOCOL = "livesync-gc-applied-v1";
 
-export type GcLocalBinding = { remoteId: string; deviceId: string; databaseId: string };
+export type { GcLocalBinding } from "./gcLocalBinding.ts";
 
 type GcLocalPosition = {
     readonly lastAppliedGC: number;

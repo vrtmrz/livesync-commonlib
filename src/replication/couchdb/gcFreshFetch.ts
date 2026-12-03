@@ -1,6 +1,6 @@
 import type { DeviceAgreementAuthority, DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
 import type { GcOpenGenerationControl } from "./gcGeneration.ts";
-import type { GcLocalBinding } from "./gcGenerationState.ts";
+import { sameGcLocalBinding, type GcLocalBinding } from "./gcLocalBinding.ts";
 
 export type CouchDBGcFreshFetchScope = {
     binding: GcLocalBinding;
@@ -52,9 +52,7 @@ export function checkGcFreshFetchScope(
         !state ||
         state.membership === "excluded" ||
         state.membership === "unverified" ||
-        state.binding.remoteId !== scope.binding.remoteId ||
-        state.binding.deviceId !== scope.binding.deviceId ||
-        state.binding.databaseId !== scope.binding.databaseId ||
+        !sameGcLocalBinding(state.binding, scope.binding) ||
         state.completedGeneration !== scope.completedGeneration
     ) {
         throw new Error("The CouchDB garbage collection Fetch binding or generation has changed.");

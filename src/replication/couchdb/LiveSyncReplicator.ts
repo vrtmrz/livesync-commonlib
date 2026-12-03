@@ -158,8 +158,8 @@ import {
     planGcGeneration,
     readGcLocalState,
     writeGcLocalState,
-    type GcLocalBinding,
 } from "./gcGenerationState.ts";
+import { sameGcLocalBinding, type GcLocalBinding } from "./gcLocalBinding.ts";
 import {
     checkGcFreshFetchScope,
     completeGcFreshFetch,
@@ -1128,9 +1128,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 );
                 const confirmed = await this.readGcAdmission(localOwner, localDB, gcRemote, "knownEnrolments");
                 if (
-                    confirmed.binding.remoteId !== admission.binding.remoteId ||
-                    confirmed.binding.deviceId !== admission.binding.deviceId ||
-                    confirmed.binding.databaseId !== admission.binding.databaseId ||
+                    !sameGcLocalBinding(confirmed.binding, admission.binding) ||
                     confirmed.authority.revision !== admission.authority.revision ||
                     confirmed.authority.gc?.state !== "open" ||
                     confirmed.authority.gc.completedGeneration !== 0 ||
@@ -1157,9 +1155,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             }
             const current = await this.readGcAdmission(localOwner, localDB, gcRemote, "knownEnrolments");
             if (
-                current.binding.remoteId !== gcChunkSendAdmission.binding.remoteId ||
-                current.binding.deviceId !== gcChunkSendAdmission.binding.deviceId ||
-                current.binding.databaseId !== gcChunkSendAdmission.binding.databaseId ||
+                !sameGcLocalBinding(current.binding, gcChunkSendAdmission.binding) ||
                 current.authority.revision !== gcChunkSendAdmission.controlRevision ||
                 JSON.stringify([...current.authority.deviceIds].sort()) !==
                     JSON.stringify(gcChunkSendAdmission.deviceIds) ||
@@ -2953,11 +2949,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             const withSameManagementBinding = <T>(binding: GcLocalBinding, use: (context: CouchDBGcContext) => Promise<T>) =>
                 this.withCouchDBGcManagement(setting, signal, (context) => {
                     checkActive();
-                    if (
-                        context.binding.remoteId !== binding.remoteId ||
-                        context.binding.databaseId !== binding.databaseId ||
-                        context.binding.deviceId !== binding.deviceId
-                    ) {
+                    if (!sameGcLocalBinding(context.binding, binding)) {
                         throw new GcAdmissionChangedError("The CouchDB garbage collection binding has changed.");
                     }
                     return use({
@@ -3050,11 +3042,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             const readAuthority = async () => {
                 checkActive();
                 const current = await this.readGcAdmission(localOwner, local, remote, mode);
-                if (
-                    current.binding.remoteId !== binding.remoteId ||
-                    current.binding.deviceId !== binding.deviceId ||
-                    current.binding.databaseId !== binding.databaseId
-                ) {
+                if (!sameGcLocalBinding(current.binding, binding)) {
                     throw new Error("The collector's database enrolment changed during CouchDB garbage collection.");
                 }
                 checkActive();

@@ -46,6 +46,7 @@ import {
 import { isRemediationModeActive, parseHeaderValues } from "@lib/common/utils";
 import { sizeToHumanReadable } from "octagonal-wheels/number";
 import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
+import { sameGcLocalBinding } from "@lib/replication/couchdb/gcLocalBinding.ts";
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance.ts";
 import type {
     CouchDBGcFreshFetchScope,
@@ -58,7 +59,6 @@ import {
     canResumeGcFetch,
     isGcFetchScope,
     requireFreshGcFetchScope,
-    sameGcFetchBinding,
     withGcFreshFetchProvider,
 } from "./rebuilderGcFetch.ts";
 
@@ -1015,7 +1015,7 @@ Are you sure you wish to proceed?`;
         initial: CouchDBGcFreshFetchState | undefined,
         saved: FetchCheckpoint | undefined
     ) {
-        if (!initial || !saved?.complete || !sameGcFetchBinding(initial, saved.gc)) return false;
+        if (!initial || !saved?.complete || !sameGcLocalBinding(initial.binding, saved.gc.binding)) return false;
         if (!canResumeGcFetch(initial, saved.gc)) {
             // Leave the local database available for checking edits before another Fetch resets it.
             await this.clearFastFetchCheckpoint();

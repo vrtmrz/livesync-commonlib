@@ -27,7 +27,8 @@ import {
 } from "./deviceAgreementAuthority.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./gcChunkRepair.ts";
 import { readGcGenerationResult, type GcDeletion } from "./gcGeneration.ts";
-import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalBinding } from "./gcGenerationState.ts";
+import { planGcGeneration, readGcLocalState, writeGcLocalState } from "./gcGenerationState.ts";
+import { sameGcLocalBinding, type GcLocalBinding } from "./gcLocalBinding.ts";
 import type { createVaultRemoteLocalDocuments } from "./remoteLocalDocument.ts";
 
 type Db = PouchDB.Database<EntryDoc>;
@@ -457,12 +458,7 @@ export async function prepareGcTransfer(
         checkActive();
         const current = await readAdmission();
         checkActive();
-        if (
-            current.binding.remoteId !== binding.remoteId ||
-            current.binding.databaseId !== binding.databaseId ||
-            current.binding.deviceId !== binding.deviceId ||
-            current.authority.revision !== authority.revision
-        ) {
+        if (!sameGcLocalBinding(current.binding, binding) || current.authority.revision !== authority.revision) {
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
         }
     };
