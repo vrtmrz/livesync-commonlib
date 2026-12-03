@@ -13,7 +13,7 @@ Publication note: this contract, including connection recovery, is available in
 [Commonlib 0.6.0](https://github.com/vrtmrz/livesync-commonlib/releases/tag/0.6.0).
 The reviewed-version fields above retain their historical baseline. Downstream adoption and runtime evidence are tracked separately in
 [maintained-host evidence](proven-in-use.md).
-The consumer readiness gate described below is unreleased.
+Commonlib 0.9.0 introduces the consumer readiness gate described below.
 
 ## Identities
 
