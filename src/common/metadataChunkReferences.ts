@@ -1,13 +1,10 @@
-import { EntryTypes, IDPrefixes, type EntryDoc } from "./types.ts";
-import { isChunk } from "./typeUtils.ts";
+import type { EntryDoc } from "./types.ts";
+import { EntryTypes } from "./models/db.const.ts";
+import { isMetadataChunkId } from "./typeUtils.chunk.ts";
 
 export interface MetadataChunkReferences {
     chunkIds: string[];
     complete: boolean;
-}
-
-export function isMetadataChunkId(value: unknown): value is string {
-    return typeof value === "string" && value.length > IDPrefixes.Chunk.length && isChunk(value);
 }
 
 const NON_CHUNK_RECORD_TYPES = new Set<unknown>([

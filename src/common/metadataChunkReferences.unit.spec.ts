@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { EntryTypes, type EntryDoc } from "./types.ts";
-import { isMetadataChunkId, readMetadataChunkReferences } from "./metadataChunkReferences.ts";
+import { readMetadataChunkReferences } from "./metadataChunkReferences.ts";
+import { isMetadataChunkId } from "./typeUtils.chunk.ts";
 
 function document(fields: Record<string, unknown>): EntryDoc {
     return fields as unknown as EntryDoc;

@@ -1,4 +1,4 @@
-import { isChunk } from "../../common/typeUtils.ts";
+import { isChunk } from "../../common/typeUtils.chunk.ts";
 
 const MAX_PARTICIPANTS = 128;
 const HEX_DIGEST = /^[0-9a-f]{64}$/;

@@ -1,6 +1,7 @@
 import type { EntryDoc } from "../common/types.ts";
 import type { CHeader } from "../common/models/fileaccess.const.ts";
-import { isMetadataChunkId, readMetadataChunkReferences } from "../common/metadataChunkReferences.ts";
+import { readMetadataChunkReferences } from "../common/metadataChunkReferences.ts";
+import { isMetadataChunkId } from "../common/typeUtils.chunk.ts";
 import { isTombstoneRevision } from "../common/utils.doc.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "../pouchdb/revisionIdentity.ts";
 import { isDeviceAgreementControlDocument } from "../replication/couchdb/deviceAgreementAuthority.ts";

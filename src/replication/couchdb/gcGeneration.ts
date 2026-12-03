@@ -1,4 +1,4 @@
-import { isMetadataChunkId } from "../../common/metadataChunkReferences.ts";
+import { isMetadataChunkId } from "../../common/typeUtils.chunk.ts";
 import { parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
 import { digestEntries } from "./deviceSummaryTransport.ts";
 import {
