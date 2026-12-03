@@ -51,7 +51,7 @@
     "fflate": "^0.8.2",
     "idb": "^8.0.3",
     "markdown-it": "^14.3.3",
-    "minimatch": "^11.0.3",
+    "minimatch": "^11.0.8",
     "octagonal-wheels": "0.1.57",
     "pouchdb-adapter-http": "^9.0.0",
     "pouchdb-adapter-idb": "^9.0.0",

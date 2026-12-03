@@ -4,6 +4,10 @@
 
 3rd December, 2026
 
+### Security
+
+- The package now requires `minimatch` 11.0.8 or later within 11.x. The update fixes excessive CPU and memory use for some glob patterns. [CVE-2026-140008](https://github.com/advisories/GHSA-cf2h-pxjq-68xw), [CVE-2026-140007](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)
+
 ### Fixed
 
 - Offline scans can continue after a host verifies or reopens the same local database. The scanner waits before starting another file and refreshes the file lists if recovery replaced the connection. Individual failures appear in the scan summary, with paths in the log. [Commonlib #245](https://github.com/vrtmrz/livesync-commonlib/pull/245), [Self-hosted LiveSync #1393](https://github.com/vrtmrz/obsidian-livesync/issues/1393)
