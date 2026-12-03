@@ -132,6 +132,12 @@ export type EnumerateConditions = {
     metaOnly: boolean;
 };
 
+/**
+ * Reads and writes files directly in a LiveSync database.
+ * @remarks If this class and `LiveSyncCouchDBReplicator` share a database in one process and its
+ * PBKDF2 salt is unset, let one client finish initialising the salt before the other starts
+ * encrypted access.
+ */
 export class DirectFileManipulator implements LiveSyncLocalDBEnv {
     liveSyncLocalDB: LiveSyncLocalDB;
     options: DirectFileManipulatorOptions;
