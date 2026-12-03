@@ -3,7 +3,13 @@ import type { DeviceAgreementAuthority, DeviceAgreementMember } from "./deviceAg
 import type { DeviceSyncSummaryParticipant } from "./deviceSyncSummary.ts";
 import type { GcOpenGenerationControl } from "./gcGeneration.ts";
 import type { GcLocalBinding } from "./gcGenerationState.ts";
-import { isDigest, isNonEmptyString, isNonNegativeSafeInteger, isPublication } from "./deviceSummaryValidation.ts";
+import {
+    compareStrings,
+    isDigest,
+    isNonEmptyString,
+    isNonNegativeSafeInteger,
+    isPublication,
+} from "./deviceSummaryValidation.ts";
 
 export type GcInitialEnrolmentResult =
     | { kind: "enrolled"; revision: string }
@@ -34,15 +40,11 @@ function requireEnrolment(condition: unknown): asserts condition {
     }
 }
 
-function compareIds(left: string, right: string): number {
-    return left < right ? -1 : left > right ? 1 : 0;
-}
-
 function sameAuthority(left: DeviceAgreementAuthority, right: DeviceAgreementAuthority): boolean {
     return (
         left.revision === right.revision &&
-        JSON.stringify([...left.deviceIds].sort(compareIds)) ===
-            JSON.stringify([...right.deviceIds].sort(compareIds)) &&
+        JSON.stringify([...left.deviceIds].sort(compareStrings)) ===
+            JSON.stringify([...right.deviceIds].sort(compareStrings)) &&
         JSON.stringify(left.members ?? null) === JSON.stringify(right.members ?? null) &&
         JSON.stringify(left.gc ?? null) === JSON.stringify(right.gc ?? null)
     );
@@ -53,7 +55,7 @@ function sameHeads(
     right: readonly DeviceSyncSummaryParticipant[]
 ): boolean {
     const canonical = (heads: readonly DeviceSyncSummaryParticipant[]) =>
-        heads.map((head) => JSON.stringify(head)).sort(compareIds);
+        heads.map((head) => JSON.stringify(head)).sort(compareStrings);
     return JSON.stringify(canonical(left)) === JSON.stringify(canonical(right));
 }
 
@@ -133,7 +135,7 @@ function verifyMembers(
 
     const identities = [...headsByDevice]
         .map(([deviceId, head]) => ({ deviceId, databaseId: head.databaseId }))
-        .sort((left, right) => compareIds(left.deviceId, right.deviceId));
+        .sort((left, right) => compareStrings(left.deviceId, right.deviceId));
     if (authority.revision === null) {
         requireEnrolment([...headsByDevice.values()].every((head) => head.evidence.lastAppliedGC === null));
         return identities;

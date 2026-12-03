@@ -11,6 +11,7 @@ import {
 import {
     digestGcResult,
     gcResultPageId,
+    isGcChunkId,
     readGcGenerationResult,
     type GcDeletion,
     type GcOpenGenerationControl,
@@ -88,6 +89,12 @@ afterEach(async () => {
 });
 
 describe("CouchDB GC generation control and results", () => {
+    it("retains the existing non-empty GC Chunk ID guard", () => {
+        expect(isGcChunkId("h:")).toBe(false);
+        expect(isGcChunkId("h:known")).toBe(true);
+        expect(isGcChunkId("file.md")).toBe(false);
+    });
+
     it("projects an open generation and still recognises the membership-only control", () => {
         expect(project()).toEqual({ revision: "2-control", deviceIds, members });
         expect(project(open())).toEqual({ revision: "2-control", deviceIds, members, gc: open() });

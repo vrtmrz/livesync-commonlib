@@ -74,7 +74,7 @@ function smallEvidence(databaseId = "db-1"): DeviceSyncSummaryEvidence {
         through: "opaque-seq-2",
         lastAppliedGC: null,
         anchors: [
-            { id: "file-private-z", rev: "1-z", chunkIds: ["h:z", "h:a", "h:z"] },
+            { id: "file-private-z", rev: "1-z", chunkIds: ["h:z", "h:", "h:a", "h:z"] },
             { id: "file-private-a", rev: "1-a" },
             { id: "file-private-b", rev: "1-b", chunkIds: [] },
         ],
@@ -104,7 +104,11 @@ describe("Device Sync Summary", () => {
         ]);
         const canonical = {
             ...evidence,
-            anchors: [evidence.anchors[1], evidence.anchors[2], { ...evidence.anchors[0], chunkIds: ["h:a", "h:z"] }],
+            anchors: [
+                evidence.anchors[1],
+                evidence.anchors[2],
+                { ...evidence.anchors[0], chunkIds: ["h:", "h:a", "h:z"] },
+            ],
         };
         await expect(publishDeviceSyncSummary(own, canonical, first)).resolves.toEqual(first);
         expect(remote.writes).toHaveLength(1);
@@ -142,7 +146,7 @@ describe("Device Sync Summary", () => {
                     anchors: [
                         { id: "file-private-a", rev: "1-a" },
                         { id: "file-private-b", rev: "1-b", chunkIds: [] },
-                        { id: "file-private-z", rev: "1-z", chunkIds: ["h:a", "h:z"] },
+                        { id: "file-private-z", rev: "1-z", chunkIds: ["h:", "h:a", "h:z"] },
                     ],
                 },
             },

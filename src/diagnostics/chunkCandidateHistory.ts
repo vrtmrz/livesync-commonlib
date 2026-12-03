@@ -1,6 +1,6 @@
-import { EntryTypes, IDPrefixes, type EntryDoc } from "../common/types.ts";
+import type { EntryDoc } from "../common/types.ts";
 import type { CHeader } from "../common/models/fileaccess.const.ts";
-import { isChunk } from "../common/typeUtils.ts";
+import { isMetadataChunkId, readMetadataChunkReferences } from "../common/metadataChunkReferences.ts";
 import { isTombstoneRevision } from "../common/utils.doc.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "../pouchdb/revisionIdentity.ts";
 import { isDeviceAgreementControlDocument } from "../replication/couchdb/deviceAgreementAuthority.ts";
@@ -35,27 +35,8 @@ type History = { rev: string; status: HistoryStatus }[];
 
 type ExactRevisionRead = { kind: "body"; body: EntryDoc } | { kind: "missing" } | { kind: "unavailable" };
 
-const NON_CHUNK_RECORD_TYPES = new Set<unknown>([
-    EntryTypes.CHUNK,
-    EntryTypes.CHUNK_PACK,
-    EntryTypes.VERSION_INFO,
-    EntryTypes.SYNC_INFO,
-    EntryTypes.SYNC_PARAMETERS,
-    EntryTypes.MILESTONE_INFO,
-    EntryTypes.NODE_INFO,
-]);
-const TOMBSTONE_FIELDS = new Set([
-    "_id",
-    "_rev",
-    "_deleted",
-    "_revisions",
-    "_revs_info",
-    "_conflicts",
-    "_deleted_conflicts",
-]);
-
 export function isChunkId(value: unknown): value is `${typeof CHeader}${string}` {
-    return typeof value === "string" && value.length > IDPrefixes.Chunk.length && isChunk(value);
+    return isMetadataChunkId(value);
 }
 
 function readHistory(document: EntryDoc): History | undefined {
@@ -88,25 +69,30 @@ function readHistory(document: EntryDoc): History | undefined {
     return _revs_info as History;
 }
 
-function readReferences(document: EntryDoc): { chunkIds: string[]; complete: boolean } {
-    const fields = document as unknown as Record<string, unknown>;
-    if ("children" in fields) {
-        const chunkIds = Array.isArray(fields.children) ? fields.children.filter(isChunkId) : [];
-        return { chunkIds, complete: Array.isArray(fields.children) && fields.children.length === chunkIds.length };
+function readReferences(document: EntryDoc) {
+    return readMetadataChunkReferences(document, isDeviceAgreementControlDocument);
+}
+
+export function classifyProtectedRevisionReferences(
+    id: string,
+    revision: string,
+    body: EntryDoc | undefined,
+    exact: ReadonlySet<string> | undefined
+): { chunkIds: string[]; issue?: FileRetentionIssue } {
+    const references = body && readReferences(body);
+    const chunkIds = references?.chunkIds ?? [];
+    if (exact) {
+        const read = new Set(chunkIds);
+        if (
+            [...read].some((chunkId) => !exact.has(chunkId)) ||
+            (references?.complete && [...exact].some((chunkId) => !read.has(chunkId)))
+        ) {
+            return { chunkIds, issue: { reason: "inconsistent-evidence", id, revision } };
+        }
+    } else if (!references?.complete) {
+        return { chunkIds, issue: { reason: body ? "unsupported-references" : "revision-unavailable", id, revision } };
     }
-    const tombstone = document._deleted === true && Object.keys(document).every((key) => TOMBSTONE_FIELDS.has(key));
-    const inlineLegacy =
-        (fields.type === undefined || fields.type === EntryTypes.NOTE_LEGACY) &&
-        (typeof fields.data === "string" ||
-            (Array.isArray(fields.data) && fields.data.every((part) => typeof part === "string")));
-    return {
-        chunkIds: [],
-        complete:
-            tombstone ||
-            inlineLegacy ||
-            NON_CHUNK_RECORD_TYPES.has(fields.type) ||
-            isDeviceAgreementControlDocument(fields),
-    };
+    return { chunkIds };
 }
 
 function latestCommonPoint(
@@ -144,6 +130,31 @@ function planBranchReads(revisions: Set<string>, branch: History, through?: stri
             break;
         }
     }
+}
+
+function selectAnchoredBranches(anchors: ReadonlySet<string>, heads: History[], allBranches: History[]) {
+    const relevantBranches = [...heads];
+    let anchorHistoryUnknown = false;
+    for (const anchor of anchors) {
+        const currentBranch = heads.find((branch) => branch.some(({ rev }) => rev === anchor));
+        const anchoredBranches = currentBranch
+            ? [currentBranch]
+            : allBranches.filter((branch) => branch.some(({ rev }) => rev === anchor));
+        if (anchoredBranches.length === 0) {
+            anchorHistoryUnknown = true;
+            continue;
+        }
+        if (!currentBranch) {
+            relevantBranches.push(...anchoredBranches);
+        }
+        const branch = anchoredBranches[0];
+        relevantBranches.push(branch.slice(branch.findIndex(({ rev }) => rev === anchor)));
+    }
+    return {
+        anchorHistoryUnknown,
+        relevantBranches,
+        retainedBranches: anchorHistoryUnknown ? allBranches : relevantBranches,
+    };
 }
 
 function classifyExactBody(document: EntryDoc, id: string, rev: string): ExactRevisionRead {
@@ -288,6 +299,203 @@ async function readVerifiedReferences(read: MissingRevisionReferenceReader, id: 
     }
 }
 
+type LeafRevisionObservation = {
+    body: EntryDoc | undefined;
+    history: History | undefined;
+    isLive: boolean;
+    required: boolean;
+    issue: FileRetentionIssue | undefined;
+};
+
+type LeafHistoryObservation = {
+    allBranches: History[];
+    liveBranches: History[];
+    required: Set<string>;
+    issues: FileRetentionIssue[];
+};
+
+type BranchReadPlan = {
+    commonPoint: string | undefined;
+    liveBranches: History[];
+    retainedBranches: History[];
+    planned: Set<string>;
+    required: Set<string>;
+};
+
+export function classifyLeafRevision(
+    id: string,
+    revision: string,
+    result: ExactRevisionRead | undefined,
+    deletedLeaves: boolean
+): LeafRevisionObservation {
+    const body = result?.kind === "body" ? result.body : undefined;
+    const tombstone = body ? isTombstoneRevision(body) : false;
+    const history = body && readHistory(body);
+    return {
+        body,
+        history,
+        isLive: !!body && !tombstone,
+        required: !body || !tombstone || deletedLeaves,
+        issue: history ? undefined : { reason: "revision-history-unavailable", id, revision },
+    };
+}
+
+function requiredRevisions(evidence: FileRetentionEvidence): Set<string> {
+    const required = new Set([...evidence.anchors, ...evidence.protectedRevisions]);
+    for (const { latest, previous } of evidence.agreements.values()) {
+        required.add(latest);
+        if (previous !== undefined) {
+            required.add(previous);
+        }
+    }
+    return required;
+}
+
+async function observeLeafHistory(
+    id: string,
+    leaves: DiagnosticDocumentLeaves | undefined,
+    required: Set<string>,
+    reader: ReturnType<typeof createExactRevisionReader>,
+    signal?: AbortSignal
+): Promise<LeafHistoryObservation> {
+    const leafRevisions = new Set(leaves?.revisions);
+    await reader.read(leafRevisions, true);
+
+    const observed: LeafHistoryObservation = {
+        allBranches: [],
+        liveBranches: [],
+        required,
+        issues: [],
+    };
+    let observedLeaves = 0;
+    let observedLiveLeaves = 0;
+    for (const revision of leafRevisions) {
+        if (signal?.aborted) {
+            break;
+        }
+        const leaf = classifyLeafRevision(id, revision, reader.reads.get(revision), leaves?.deleted ?? false);
+        if (leaf.body) {
+            observedLeaves++;
+        }
+        if (leaf.isLive) {
+            observedLiveLeaves++;
+        }
+        if (leaf.history) {
+            observed.allBranches.push(leaf.history);
+            if (leaf.isLive) {
+                observed.liveBranches.push(leaf.history);
+            }
+        } else if (leaf.issue) {
+            observed.issues.push(leaf.issue);
+        }
+        if (leaf.required) {
+            observed.required.add(revision);
+        }
+    }
+
+    if (leaves && observedLeaves > 0 && observedLeaves === leafRevisions.size) {
+        if (leaves.deleted !== (observedLiveLeaves === 0)) {
+            observed.issues.push({ reason: "revision-history-unavailable", id, revision: leaves.revisions[0] });
+        }
+    }
+    return observed;
+}
+
+function planEvidenceBranchReads(
+    evidence: FileRetentionEvidence,
+    participantCount: number,
+    deletedLeaves: boolean,
+    observation: LeafHistoryObservation
+): BranchReadPlan {
+    const heads = deletedLeaves ? observation.allBranches : observation.liveBranches;
+    const branchSelection = selectAnchoredBranches(evidence.anchors, heads, observation.allBranches);
+    const commonPoint =
+        branchSelection.anchorHistoryUnknown || observation.issues.length > 0
+            ? undefined
+            : latestCommonPoint(branchSelection.relevantBranches, evidence.agreements, participantCount);
+    const retainedBranches = branchSelection.retainedBranches;
+    const planned = new Set(observation.required);
+    for (const branch of retainedBranches) {
+        planBranchReads(planned, branch, commonPoint);
+    }
+    return {
+        commonPoint,
+        liveBranches: observation.liveBranches,
+        retainedBranches,
+        planned,
+        required: observation.required,
+    };
+}
+
+async function collectRequiredExactReferences({
+    id,
+    evidence,
+    plan,
+    reader,
+    hasLeaves,
+    readMissingRevisionReferences,
+    signal,
+}: {
+    id: string;
+    evidence: FileRetentionEvidence;
+    plan: BranchReadPlan;
+    reader: ReturnType<typeof createExactRevisionReader>;
+    hasLeaves: boolean;
+    readMissingRevisionReferences?: MissingRevisionReferenceReader;
+    signal?: AbortSignal;
+}): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[] }> {
+    const chunkIds = new Set<string>();
+    const issues: FileRetentionIssue[] = [];
+    await reader.read(plan.planned);
+    if (hasLeaves) {
+        await retainConflictHistory(
+            plan.liveBranches,
+            plan.planned,
+            plan.required,
+            evidence.exactReferences,
+            reader,
+            signal
+        );
+        await reader.read(readMissingRevisionReferences ? new Set([...plan.planned, ...plan.required]) : plan.planned);
+    }
+
+    for (const revision of new Set([...plan.planned, ...plan.required])) {
+        if (signal?.aborted) break;
+        const result = reader.reads.get(revision);
+        if (result?.kind === "missing") {
+            if (!plan.required.has(revision)) {
+                continue;
+            }
+            if (
+                readMissingRevisionReferences &&
+                !evidence.exactReferences.has(revision) &&
+                parseRevisionIdentifier(revision)
+            ) {
+                const references = await readVerifiedReferences(readMissingRevisionReferences, id, revision);
+                if (references !== undefined) {
+                    for (const chunkId of references) {
+                        chunkIds.add(chunkId);
+                    }
+                    continue;
+                }
+            }
+        }
+        const protectedRevision = classifyProtectedRevisionReferences(
+            id,
+            revision,
+            result?.kind === "body" ? result.body : undefined,
+            evidence.exactReferences.get(revision)
+        );
+        for (const chunkId of protectedRevision.chunkIds) {
+            chunkIds.add(chunkId);
+        }
+        if (protectedRevision.issue) {
+            issues.push(protectedRevision.issue);
+        }
+    }
+    return { chunkIds, issues };
+}
+
 export async function inspectFileChunkReferences({
     source,
     id,
@@ -305,125 +513,22 @@ export async function inspectFileChunkReferences({
     readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[]; retainedAllHistory: boolean }> {
-    const issues: FileRetentionIssue[] = [];
-    const chunkIds = new Set<string>();
-    const protect = (revision: string, body: EntryDoc | undefined) => {
-        const exact = evidence.exactReferences.get(revision);
-        const references = body && readReferences(body);
-        for (const chunkId of references?.chunkIds ?? []) {
-            chunkIds.add(chunkId);
-        }
-        if (exact) {
-            const read = new Set(references?.chunkIds);
-            if (
-                [...read].some((chunkId) => !exact.has(chunkId)) ||
-                (references?.complete && [...exact].some((chunkId) => !read.has(chunkId)))
-            ) {
-                issues.push({ reason: "inconsistent-evidence", id, revision });
-            }
-        } else if (!references?.complete) {
-            issues.push({ reason: body ? "unsupported-references" : "revision-unavailable", id, revision });
-        }
-    };
-
-    const needed = new Set([...evidence.anchors, ...evidence.protectedRevisions]);
-    for (const { latest, previous } of evidence.agreements.values()) {
-        needed.add(latest);
-        if (previous !== undefined) {
-            needed.add(previous);
-        }
-    }
-
-    const allBranches: History[] = [];
-    const liveBranches: History[] = [];
+    const required = requiredRevisions(evidence);
     const reader = createExactRevisionReader(source, id, signal);
-    const leafRevisions = new Set(leaves?.revisions);
-    await reader.read(leafRevisions, true);
-    let observedLeaves = 0;
-    let observedLiveLeaves = 0;
-    for (const revision of leafRevisions) {
-        if (signal?.aborted) {
-            break;
-        }
-        const result = reader.reads.get(revision);
-        const body = result?.kind === "body" ? result.body : undefined;
-        if (body) {
-            observedLeaves++;
-            if (!isTombstoneRevision(body)) observedLiveLeaves++;
-        }
-        const history = body && readHistory(body);
-        if (!history) {
-            issues.push({ reason: "revision-history-unavailable", id, revision });
-        } else {
-            allBranches.push(history);
-            if (body && !isTombstoneRevision(body)) {
-                liveBranches.push(history);
-            }
-        }
-        if (!body || !isTombstoneRevision(body) || leaves?.deleted) {
-            needed.add(revision);
-        }
-    }
-
-    if (leaves && observedLeaves > 0 && observedLeaves === leafRevisions.size) {
-        if (leaves.deleted !== (observedLiveLeaves === 0)) {
-            issues.push({ reason: "revision-history-unavailable", id, revision: leaves.revisions[0] });
-        }
-    }
-    const heads = leaves?.deleted ? allBranches : liveBranches;
-    const relevantBranches = [...heads];
-    let anchorHistoryUnknown = false;
-    for (const anchor of evidence.anchors) {
-        const containsAnchor = (branch: History) => branch.some(({ rev }) => rev === anchor);
-        const currentBranch = heads.find(containsAnchor);
-        const anchoredBranches = currentBranch ? [currentBranch] : allBranches.filter(containsAnchor);
-        if (anchoredBranches.length === 0) {
-            anchorHistoryUnknown = true;
-            continue;
-        }
-        if (!currentBranch) {
-            relevantBranches.push(...anchoredBranches);
-        }
-        const branch = anchoredBranches[0];
-        relevantBranches.push(branch.slice(branch.findIndex(({ rev }) => rev === anchor)));
-    }
-    const commonPoint =
-        anchorHistoryUnknown || issues.length > 0
-            ? undefined
-            : latestCommonPoint(relevantBranches, evidence.agreements, participantCount);
-    const retainedBranches = anchorHistoryUnknown ? allBranches : relevantBranches;
-    const planned = new Set(needed);
-    for (const branch of retainedBranches) {
-        planBranchReads(planned, branch, commonPoint);
-    }
-    await reader.read(planned);
-    if (leaves) {
-        await retainConflictHistory(liveBranches, planned, needed, evidence.exactReferences, reader, signal);
-        await reader.read(readMissingRevisionReferences ? new Set([...planned, ...needed]) : planned);
-    }
-
-    for (const revision of new Set([...planned, ...needed])) {
-        if (signal?.aborted) break;
-        const result = reader.reads.get(revision);
-        if (result?.kind === "missing") {
-            if (!needed.has(revision)) {
-                continue;
-            }
-            if (
-                readMissingRevisionReferences &&
-                !evidence.exactReferences.has(revision) &&
-                parseRevisionIdentifier(revision)
-            ) {
-                const references = await readVerifiedReferences(readMissingRevisionReferences, id, revision);
-                if (references !== undefined) {
-                    for (const chunkId of references) {
-                        chunkIds.add(chunkId);
-                    }
-                    continue;
-                }
-            }
-        }
-        protect(revision, result?.kind === "body" ? result.body : undefined);
-    }
-    return { chunkIds, issues, retainedAllHistory: !commonPoint && retainedBranches.length > 0 };
+    const leafHistory = await observeLeafHistory(id, leaves, required, reader, signal);
+    const branchReadPlan = planEvidenceBranchReads(evidence, participantCount, leaves?.deleted ?? false, leafHistory);
+    const references = await collectRequiredExactReferences({
+        id,
+        evidence,
+        plan: branchReadPlan,
+        reader,
+        hasLeaves: leaves !== undefined,
+        readMissingRevisionReferences,
+        signal,
+    });
+    return {
+        chunkIds: references.chunkIds,
+        issues: [...leafHistory.issues, ...references.issues],
+        retainedAllHistory: !branchReadPlan.commonPoint && branchReadPlan.retainedBranches.length > 0,
+    };
 }

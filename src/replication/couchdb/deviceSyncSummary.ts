@@ -1,6 +1,6 @@
-import { isChunk } from "../../common/typeUtils.ts";
 import { parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
 import type { DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
+import { decodeChunkIds } from "./deviceSummaryValidation.ts";
 import {
     compareStrings,
     digestEntries,
@@ -127,10 +127,7 @@ function decodeAnchors(value: unknown): DeviceSyncSummaryAnchor[] {
         if (chunkIds === undefined) {
             anchors.push({ id, rev });
         } else {
-            requireValid(
-                Array.isArray(chunkIds) && chunkIds.every((chunk) => isNonEmptyString(chunk) && isChunk(chunk))
-            );
-            anchors.push({ id, rev, chunkIds: [...new Set<string>(chunkIds)].sort(compareStrings) });
+            anchors.push({ id, rev, chunkIds: decodeChunkIds(chunkIds) });
         }
     }
     return anchors.sort((left, right) => compareStrings(left.id, right.id));

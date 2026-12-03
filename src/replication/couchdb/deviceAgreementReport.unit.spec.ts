@@ -75,7 +75,7 @@ function report(): DeviceAgreementReport {
                 revisions: [
                     { revision: "2-a", chunkIds: [] },
                     { revision: "3-a" },
-                    { revision: "4-a", chunkIds: ["h:a", "h:b"] },
+                    { revision: "4-a", chunkIds: ["h:", "h:a", "h:b"] },
                 ],
             },
             { id: "file-b" },

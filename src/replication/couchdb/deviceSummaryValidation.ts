@@ -1,3 +1,5 @@
+import { isChunk } from "../../common/typeUtils.ts";
+
 const MAX_PARTICIPANTS = 128;
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
 
@@ -36,6 +38,16 @@ export function compareStrings(left: string, right: string): number {
         return -1;
     }
     return left === right ? 0 : 1;
+}
+
+export function decodeChunkIds(value: unknown): string[] {
+    requireValid(Array.isArray(value));
+    const chunkIds = new Set<string>();
+    for (const id of value as unknown[]) {
+        requireValid(isNonEmptyString(id) && isChunk(id));
+        chunkIds.add(id);
+    }
+    return [...chunkIds].sort(compareStrings);
 }
 
 export function validParticipantCount(count: number): boolean {

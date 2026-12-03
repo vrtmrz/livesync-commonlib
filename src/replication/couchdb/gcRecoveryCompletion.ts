@@ -190,9 +190,18 @@ export async function readPublishedGcRecovery(
     requireCompletion(
         completion && result.digest === completion.resultDigest && result.pageCount === completion.pageCount
     );
+    return readCompletedCollection(io.documents.read, remoteId, control, completion);
+}
+
+async function readCompletedCollection(
+    read: RecoveryDocuments["read"],
+    remoteId: string,
+    control: GcOpenGenerationControl,
+    completion: GcRecoveryCompletion
+) {
     const [plan, deletions] = await Promise.all([
-        readGcCollectionPlan(io.documents.read, remoteId, completion.runId),
-        readGcGenerationResult(io.documents.read, remoteId, control),
+        readGcCollectionPlan(read, remoteId, completion.runId),
+        readGcGenerationResult(read, remoteId, control),
     ]);
     requirePublishedPlan(plan, completion);
     return { completion, plan, deletions };
@@ -224,10 +233,5 @@ export async function readRetiredGcRecovery(io: Pick<GcRecoveryIO, "documents">,
             control.result.digest === completion.resultDigest &&
             control.result.pageCount === completion.pageCount
     );
-    const [plan, deletions] = await Promise.all([
-        readGcCollectionPlan(io.documents.read, remoteId, completion.runId),
-        readGcGenerationResult(io.documents.read, remoteId, control),
-    ]);
-    requirePublishedPlan(plan, completion);
-    return { completion, plan, deletions };
+    return readCompletedCollection(io.documents.read, remoteId, control, completion);
 }

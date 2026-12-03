@@ -1,14 +1,10 @@
 import type PouchDB from "pouchdb-core";
-import {
-    EntryTypes,
-    VERSIONING_DOCID,
-    type DocumentID,
-    type EntryDoc,
-} from "@lib/common/types.ts";
+import { VERSIONING_DOCID, type DocumentID, type EntryDoc } from "@lib/common/types.ts";
+import { readMetadataChunkReferences } from "@lib/common/metadataChunkReferences.ts";
 import { isChunk } from "@lib/common/typeUtils.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
-import { isGcChunkId, type GcDeletion } from "./gcGeneration.ts";
+import type { GcDeletion } from "./gcGeneration.ts";
 import { readCurrentGcChunks } from "./gcChunkRepair.ts";
 
 type GcMetadataDatabase = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "bulkGet">;
@@ -17,24 +13,6 @@ type MetadataRange = { startkey: string; endkey: string };
 
 const PAGE_SIZE = 100;
 const MAX_DOCUMENT_ID = "\u{10ffff}";
-const NON_CHUNK_RECORD_TYPES = new Set<unknown>([
-    EntryTypes.CHUNK,
-    EntryTypes.CHUNK_PACK,
-    EntryTypes.VERSION_INFO,
-    EntryTypes.SYNC_INFO,
-    EntryTypes.SYNC_PARAMETERS,
-    EntryTypes.MILESTONE_INFO,
-    EntryTypes.NODE_INFO,
-]);
-const TOMBSTONE_FIELDS = new Set([
-    "_id",
-    "_rev",
-    "_deleted",
-    "_revisions",
-    "_revs_info",
-    "_conflicts",
-    "_deleted_conflicts",
-]);
 const LIVE_METADATA_RANGES: readonly MetadataRange[] = [
     { startkey: "", endkey: "_" },
     { startkey: `_${MAX_DOCUMENT_ID}`, endkey: "h:" },
@@ -55,31 +33,85 @@ function revisionKey({ id, rev }: Revision): string {
     return JSON.stringify([id, rev]);
 }
 
-function readReferences(doc: EntryDoc): { chunkIds: string[]; complete: boolean } {
-    const fields = doc as unknown as Record<string, unknown>;
-    if ("children" in fields) {
-        const chunkIds = Array.isArray(fields.children) ? fields.children.filter(isGcChunkId) : [];
-        return { chunkIds, complete: Array.isArray(fields.children) && fields.children.length === chunkIds.length };
-    }
-    const tombstone = doc._deleted === true && Object.keys(doc).every((key) => TOMBSTONE_FIELDS.has(key));
-    const inlineLegacy =
-        (fields.type === undefined || fields.type === EntryTypes.NOTE_LEGACY) &&
-        (typeof fields.data === "string" ||
-            (Array.isArray(fields.data) && fields.data.every((part) => typeof part === "string")));
-    return {
-        chunkIds: [],
-        complete: tombstone || inlineLegacy || NON_CHUNK_RECORD_TYPES.has(fields.type),
-    };
-}
-
 function addReferences(doc: EntryDoc, candidates: ReadonlySet<string>, found: Set<string>): boolean {
-    const references = readReferences(doc);
+    const references = readMetadataChunkReferences(doc);
     for (const id of references.chunkIds) {
         if (candidates.has(id)) {
             found.add(id);
         }
     }
     return references.complete;
+}
+
+type LiveMetadataRow = {
+    error?: unknown;
+    id?: unknown;
+    key?: unknown;
+    value?: { rev?: unknown };
+    doc?: unknown;
+};
+
+type LiveMetadataRowClassification =
+    | { kind: "invalid" }
+    | { kind: "skipped"; id: string }
+    | { kind: "metadata"; id: string; chunkIds: string[]; conflicts: Revision[] };
+
+function readConflictRevisions(doc: EntryDoc, winnerRev: string): string[] | undefined {
+    const rawConflicts: unknown = doc._conflicts;
+    if (rawConflicts === undefined) {
+        return [];
+    }
+    if (
+        !Array.isArray(rawConflicts) ||
+        !rawConflicts.every((rev: unknown) => typeof rev === "string" && !!parseRevisionIdentifier(rev))
+    ) {
+        return;
+    }
+    const uniqueConflicts = new Set(rawConflicts as string[]);
+    if (uniqueConflicts.size !== rawConflicts.length || uniqueConflicts.has(winnerRev)) {
+        return;
+    }
+    return [...uniqueConflicts];
+}
+
+/** Classifies one ordered allDocs row without performing database reads or mutating scan state. */
+export function classifyLiveMetadataRow(
+    row: LiveMetadataRow,
+    previousId: string | undefined,
+    candidates: ReadonlySet<string>
+): LiveMetadataRowClassification {
+    if (
+        "error" in row ||
+        typeof row.id !== "string" ||
+        row.key !== row.id ||
+        (previousId !== undefined && row.id <= previousId)
+    ) {
+        return { kind: "invalid" };
+    }
+    const id = row.id;
+    if (!mayContainMetadata(id)) {
+        return { kind: "skipped", id };
+    }
+
+    const doc = row.doc as EntryDoc | undefined;
+    const winnerRev = doc?._rev;
+    if (!doc || doc._id !== id || !parseRevisionIdentifier(winnerRev) || row.value?.rev !== winnerRev) {
+        return { kind: "invalid" };
+    }
+    const references = readMetadataChunkReferences(doc);
+    if (!references.complete) {
+        return { kind: "invalid" };
+    }
+    const conflictRevisions = readConflictRevisions(doc, winnerRev);
+    if (!conflictRevisions) {
+        return { kind: "invalid" };
+    }
+    return {
+        kind: "metadata",
+        id,
+        chunkIds: references.chunkIds.filter((chunkId) => candidates.has(chunkId)),
+        conflicts: conflictRevisions.map((rev) => ({ id, rev })),
+    };
 }
 
 async function readConflictLeaves(
@@ -154,48 +186,18 @@ async function readLiveMetadataReferences(
                 }
                 let lastId = cursor;
                 for (const row of page.rows) {
-                    if (
-                        "error" in row ||
-                        typeof row.id !== "string" ||
-                        row.key !== row.id ||
-                        (lastId !== undefined && row.id <= lastId)
-                    ) {
+                    const classified = classifyLiveMetadataRow(row, lastId, candidates);
+                    if (classified.kind === "invalid") {
                         return undefined;
                     }
-                    lastId = row.id;
-                    if (!mayContainMetadata(row.id)) {
+                    lastId = classified.id;
+                    if (classified.kind === "skipped") {
                         continue;
                     }
-                    const doc = row.doc as EntryDoc | undefined;
-                    const winnerRev = doc?._rev;
-                    if (
-                        !doc ||
-                        doc._id !== row.id ||
-                        !parseRevisionIdentifier(winnerRev) ||
-                        row.value?.rev !== winnerRev ||
-                        !addReferences(doc, candidates, found)
-                    ) {
-                        return undefined;
+                    for (const chunkId of classified.chunkIds) {
+                        found.add(chunkId);
                     }
-                    const rawConflicts: unknown = doc._conflicts;
-                    if (rawConflicts !== undefined) {
-                        if (
-                            !Array.isArray(rawConflicts) ||
-                            !rawConflicts.every((rev: unknown) => typeof rev === "string" && !!parseRevisionIdentifier(rev))
-                        ) {
-                            return undefined;
-                        }
-                        const uniqueConflicts = new Set(rawConflicts as string[]);
-                        if (
-                            uniqueConflicts.size !== rawConflicts.length ||
-                            uniqueConflicts.has(winnerRev)
-                        ) {
-                            return undefined;
-                        }
-                        for (const rev of uniqueConflicts) {
-                            conflicts.push({ id: row.id, rev });
-                        }
-                    }
+                    conflicts.push(...classified.conflicts);
                 }
                 if (!(await readConflictLeaves(remote, conflicts, candidates, found, checkActive))) {
                     return undefined;

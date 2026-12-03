@@ -1,4 +1,4 @@
-import { CHeader } from "../../common/models/fileaccess.const.ts";
+import { isMetadataChunkId } from "../../common/metadataChunkReferences.ts";
 import { parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
 import { digestEntries } from "./deviceSummaryTransport.ts";
 import {
@@ -85,7 +85,7 @@ export function decodeGcGenerationControl(value: unknown): GcGenerationControl {
 }
 
 export function isGcChunkId(value: unknown): value is string {
-    return typeof value === "string" && value.length > CHeader.length && value.startsWith(CHeader);
+    return isMetadataChunkId(value);
 }
 
 export function gcResultPageId(remoteId: string, generation: number, index: number): string {

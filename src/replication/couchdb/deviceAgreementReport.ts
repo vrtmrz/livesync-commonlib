@@ -1,6 +1,6 @@
-import { isChunk } from "../../common/typeUtils.ts";
 import { parseRevisionIdentifier } from "../../pouchdb/revisionIdentity.ts";
 import { decodeAgreementMembers, type DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
+import { decodeChunkIds } from "./deviceSummaryValidation.ts";
 import type {
     DeviceSyncSummaryFingerprint,
     DeviceSyncSummarySession,
@@ -100,16 +100,6 @@ function decodeAgreements(value: unknown): NonNullable<DeviceAgreementFile["agre
     }
     requireValid(isRevision(previous) && previous !== latest);
     return { latest, previous };
-}
-
-function decodeChunkIds(value: unknown): string[] {
-    requireValid(Array.isArray(value));
-    const chunkIds = new Set<string>();
-    for (const id of value as unknown[]) {
-        requireValid(typeof id === "string" && isChunk(id));
-        chunkIds.add(id);
-    }
-    return [...chunkIds].sort(compareStrings);
 }
 
 function decodeRevisions(value: unknown): NonNullable<DeviceAgreementFile["revisions"]> {
