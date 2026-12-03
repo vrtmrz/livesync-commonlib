@@ -169,6 +169,25 @@ function gcMetadata(path: string, children: string[], size = 1): PlainEntry {
 }
 
 describe("LiveSyncCouchDBReplicator initialisation", () => {
+    it("opens ordinary HTTP replication without a local merge settings service", async () => {
+        const remote = { close: vi.fn().mockResolvedValue(undefined), type: () => "http" };
+        const replicator = createOneShotReplicator(remote);
+        const binding = { remoteId: "a".repeat(64), databaseId: "local-db", deviceId: "device-a" };
+        const readAdmission = vi.fn(async () => ({
+            binding,
+            authority: { revision: null, deviceIds: [binding.deviceId] },
+            deviceIds: [binding.deviceId],
+        }));
+        Object.assign(replicator, { readGcAdmission: readAdmission });
+        const transfer = vi.spyOn(operations(replicator), "runSyncTransfer").mockResolvedValue({ action: "DONE" });
+
+        await expect(replicator.openOneShotReplication(DEFAULT_SETTINGS, false, false, "sync")).resolves.toBe(true);
+
+        expect(readAdmission).toHaveBeenCalledOnce();
+        expect(transfer).toHaveBeenCalledOnce();
+        expect(remote.close).toHaveBeenCalledOnce();
+    });
+
     it("leaves ordinary transfer closed when the CouchDB GC control is unreadable", async () => {
         const remote = {
             close: vi.fn().mockResolvedValue(undefined),

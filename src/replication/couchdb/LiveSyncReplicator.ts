@@ -2820,6 +2820,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 },
                 remote,
                 {
+                    readLocalMergeSettings: () => this.env.services.setting?.currentSettings() ?? setting,
                     readAdmission: () => this.readGcAdmission(localOwner, local, remote),
                     resultPages,
                     serviceRepairs: async (binding) => {
