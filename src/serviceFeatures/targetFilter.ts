@@ -91,7 +91,7 @@ export function isAcceptedByIgnoreFilesFactory(
     let ignoreFiles: string[] = [];
     // Invalidate equivalent spellings after a change without sharing rule contents
     // between physically distinct paths on case-sensitive storage.
-    const ignoreFileCache = new Map<string, Map<string, string[] | false>>();
+    const ignoreFileCache = new Map<string, Map<string, readonly string[] | false>>();
     const refreshSettings = () => {
         const settings = host.services.setting.currentSettings();
         ignoreFiles = (settings?.ignoreFiles ?? "")
@@ -101,7 +101,7 @@ export function isAcceptedByIgnoreFilesFactory(
         ignoreFileCache.clear();
         return Promise.resolve(true);
     };
-    const getIgnoreFile = async (path: string): Promise<string[] | false> => {
+    const getIgnoreFile = async (path: string): Promise<readonly string[] | false> => {
         const relativePath = path.replace(/^\//, "");
         const key = relativePath.toLowerCase();
         let files = ignoreFileCache.get(key);
@@ -120,7 +120,7 @@ export function isAcceptedByIgnoreFilesFactory(
                 return false;
             }
             const text = await host.serviceModules.storageAccess.readHiddenFileText(path);
-            const rules = text.split(/\r?\n/);
+            const rules = Object.freeze(text.split(/\r?\n/));
             files.set(relativePath, rules);
             log(`[ignore] Ignore file loaded: ${path}`, LOG_LEVEL_VERBOSE);
             return rules;

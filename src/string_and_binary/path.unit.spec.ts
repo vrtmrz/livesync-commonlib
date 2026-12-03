@@ -90,6 +90,16 @@ describe("isAccepted matcher cache", () => {
         expect(ignoreStats.constructions).toBe(1);
     });
 
+    it("observes a rule changed in the same array", () => {
+        const rules = ["*.tmp"];
+
+        expect(isAccepted("scratch.tmp", rules)).toBe(false);
+        rules[0] = "!scratch.tmp";
+        expect(isAccepted("scratch.tmp", rules)).toBe(true);
+
+        expect(ignoreStats.constructions).toBe(2);
+    });
+
     it("compiles new matchers when the ignore array is replaced", () => {
         const original = ["*.tmp"];
         const replacement = ["*.tmp"];

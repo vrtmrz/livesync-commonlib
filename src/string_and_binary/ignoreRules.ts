@@ -1,6 +1,11 @@
 import ignore, { type Ignore } from "ignore";
 
-const matchersByRuleFile = new WeakMap<string[], Map<string, Ignore>>();
+interface CompiledRuleFile {
+    lines: readonly string[];
+    byDirectory: Map<string, Ignore>;
+}
+
+const compiledRuleFiles = new WeakMap<readonly string[], CompiledRuleFile>();
 const utf8 = new TextEncoder();
 
 function asGitBytes(text: string): string {
@@ -36,25 +41,30 @@ function rebaseRule(line: string, scope: string): string | undefined {
     return negation + prefix + pattern;
 }
 
-function matcherForRuleFile(rules: string[], directory: string): Ignore {
-    let byDirectory = matchersByRuleFile.get(rules);
-    if (!byDirectory) {
-        byDirectory = new Map();
-        matchersByRuleFile.set(rules, byDirectory);
+function matcherForRuleFile(rules: readonly string[], directory: string): Ignore {
+    let compiled = compiledRuleFiles.get(rules);
+    if (
+        !compiled ||
+        (compiled.lines !== rules &&
+            (compiled.lines.length !== rules.length || compiled.lines.some((line, index) => line !== rules[index])))
+    ) {
+        compiled = { lines: Object.isFrozen(rules) ? rules : [...rules], byDirectory: new Map() };
+        compiledRuleFiles.set(rules, compiled);
     }
+    const { byDirectory } = compiled;
     const cached = byDirectory.get(directory);
     if (cached) {
         return cached;
     }
     const scope = directory ? "/" + directory.replace(/[\\*?[\]]/g, "\\$&") + "/" : "";
     const patterns: string[] = [];
-    for (const [index, line] of rules.entries()) {
+    rules.forEach((line, index) => {
         const rule = index === 0 ? line.replace(/^\uFEFF/, "") : line;
         const rebased = rebaseRule(rule.replace(/\r$/, ""), scope);
         if (rebased !== undefined) {
             patterns.push(asGitBytes(rebased));
         }
-    }
+    });
     const matcher = ignore({ ignorecase: true }).add(patterns);
     byDirectory.set(directory, matcher);
     return matcher;
@@ -69,7 +79,7 @@ function isRelativeIgnorePath(path: string): boolean {
  * Returns true for an explicit inclusion, false for an exclusion, and
  * undefined when the path receives no decision.
  */
-export function isAccepted(path: string, rules: string[]): boolean | undefined {
+export function isAccepted(path: string, rules: readonly string[]): boolean | undefined {
     if (!isRelativeIgnorePath(path)) {
         return false;
     }
@@ -87,7 +97,7 @@ export function isAccepted(path: string, rules: string[]): boolean | undefined {
 export async function isAcceptedAll(
     path: string,
     ignoreFiles: string[],
-    getList: (path: string) => Promise<string[] | false>
+    getList: (path: string) => Promise<readonly string[] | false>
 ): Promise<boolean> {
     if (ignoreFiles.length === 0) {
         return true;

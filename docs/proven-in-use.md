@@ -179,9 +179,9 @@ The downstream `E2E_OBSIDIAN_ONLY_PARENT_CASE_DELETION` scenario additionally ex
 
 Commonlib's target filter evaluates configured ignore files using Git's documented
 pattern syntax. Its tests cover rule order across filenames and folders, excluded
-parents, and updates to cached files. Self-hosted LiveSync composes this predicate
-with its Vault storage and settings. Build compatibility and behaviour in a
-physical iOS instance are downstream checks.
+parents, and updates to cached files. Self-hosted LiveSync uses the shared
+predicate for ordinary files and as an additional check during Hidden File Sync.
+Build compatibility and behaviour in a physical iOS instance are downstream checks.
 
 ## CLI
 
