@@ -174,6 +174,15 @@ Commonlib's storage-event tests verify that a current file with the same canonic
 
 The downstream `E2E_OBSIDIAN_ONLY_PARENT_CASE_DELETION` scenario additionally exercises an external parent-directory case change in real Linux Obsidian 1.12.7. With released Commonlib 0.1.21, native `create` events for the new paths followed by `delete` events for the old paths produce logically deleted Metadata. The `delete` notification carries no `renameTarget`; the guard preserves current same-ID storage without inferring a causal link from the earlier `create`. With the implementation included in Commonlib 0.1.23 installed from its checked package artefact, the same sequence preserves Metadata, Chunks, and unchanged content locally, in CouchDB, on a second Vault, and after restart. This establishes the tested build's deletion protection, not full directory rename support or confirmation in the reporter's Obsidian 1.13.7 environment.
 
+
+### Vault ignore files
+
+Commonlib's target filter evaluates configured ignore files using Git's documented
+pattern syntax. Its tests cover rule order across filenames and folders, excluded
+parents, and updates to cached files. Self-hosted LiveSync uses the shared
+predicate for ordinary files and as an additional check during Hidden File Sync.
+Build compatibility and behaviour in a physical iOS instance are downstream checks.
+
 ## CLI
 
 The CLI extends the same neutral context with its database path and injected `StandardIo` in `src/apps/cli/services/NodeServiceContext.ts`. Its entry point creates the Node standard-I/O adapter once and passes it to command composition, while unit tests provide stream-independent fakes for parsing, prompts, standard output, and standard error.

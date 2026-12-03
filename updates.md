@@ -1,5 +1,15 @@
 # Updates
 
+## 0.9.1
+
+### Fixed
+
+- The shared target filter uses an ignore-file matcher compatible with the Obsidian plug-in's iOS 15 syntax target. [Self-hosted LiveSync #1400](https://github.com/vrtmrz/obsidian-livesync/pull/1400)
+
+### Compatibility
+
+- The shared ignore-file filter uses [Git's ignore pattern syntax](https://git-scm.com/docs/gitignore). It applies the same syntax to all configured filenames and respects excluded parent folders. Hosts that previously relied on brace expansion can use Git character classes or list the paths individually. Hosts supplying Vault-relative ignore files through the existing target filter can continue to use the same settings.
+
 ## 0.9.0
 
 3rd December, 2026

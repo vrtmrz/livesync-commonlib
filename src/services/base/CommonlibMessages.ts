@@ -52,6 +52,8 @@ export const commonlibEnglishMessages = {
     "Chunk revisions are always derived from their content. This stored key is retained only for compatibility.":
         "Chunk revisions are always derived from their content. This stored key is retained only for compatibility.",
     "Comma separated `.gitignore, .dockerignore`": "Comma separated `.gitignore, .dockerignore`",
+    "Comma-separated filenames using `.gitignore` rules, such as `.gitignore, .obsidianignore`.":
+        "Comma-separated filenames using `.gitignore` rules, such as `.gitignore, .obsidianignore`.",
     "Content-derived chunk revisions (obsolete setting)": "Content-derived chunk revisions (obsolete setting)",
     "Custom Headers": "Custom Headers",
     "Custom headers for requesting the CouchDB. e.g. `x-custom-header1: value1\n x-custom-header2: value2`":
