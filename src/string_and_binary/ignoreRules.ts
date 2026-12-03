@@ -75,9 +75,12 @@ function isRelativeIgnorePath(path: string): boolean {
 }
 
 /**
- * Evaluates one rule file against a path relative to that file's directory.
- * Returns true for an explicit inclusion, false for an exclusion, and
- * undefined when the path receives no decision.
+ * Evaluates one ignore file against a path relative to its directory.
+ *
+ * @param path - A relative path with `/` separators. End a directory path with `/`.
+ * @param rules - Raw lines from the ignore file, in file order.
+ * @returns `true` for an explicit inclusion, `false` for an exclusion or an
+ * invalid path, and `undefined` when the path receives no decision.
  */
 export function isAccepted(path: string, rules: readonly string[]): boolean | undefined {
     if (!isRelativeIgnorePath(path)) {
@@ -91,8 +94,22 @@ export function isAccepted(path: string, rules: readonly string[]): boolean | un
 }
 
 /**
- * Applies the configured ignore files to a Vault path using Git's rule syntax.
- * The first configured name has priority when rules at the same depth conflict.
+ * Applies the configured ignore files to a Vault path using Git's ignore syntax.
+ *
+ * @remarks
+ * Rules in deeper directories override matching ancestor rules. The first
+ * configured filename takes priority at the same depth. The search skips
+ * rule files in excluded directories.
+ *
+ * @param path - A Vault-relative path with `/` separators and an optional leading `/`.
+ * End a directory path with `/`.
+ * @param ignoreFiles - The ignore filenames in priority order.
+ * @param getList - Loads raw lines in file order. Rule file paths take the form
+ * `/.gitignore` at the Vault root or `notes/.gitignore` in a subdirectory.
+ * Return `false` to skip the requested file.
+ * @returns `true` when no filenames are configured or when the path is accepted.
+ * With configured filenames, an ignored or invalid path returns `false`.
+ * @throws The returned promise rejects if `getList` throws or rejects.
  */
 export async function isAcceptedAll(
     path: string,
