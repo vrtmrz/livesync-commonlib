@@ -157,6 +157,10 @@ export function useTargetFilters(
     >
 ) {
     const logger = createInstanceLogFunction("SFTargetFilter", host.services.API);
+    host.services.vault.isTargetFile.addHandler(async (file) => {
+        const path = typeof file === "string" ? file : file.path;
+        return !/^file:/i.test(path);
+    }, 0);
     const services = host.services;
     const serviceModules = host.serviceModules;
     // Bind Middleware Functions
