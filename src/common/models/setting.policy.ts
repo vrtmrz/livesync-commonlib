@@ -170,6 +170,8 @@ export const SETTINGS_PROPERTY_POLICY = {
     tweakModified: SettingPolicies.Default,
     checkIntegrityOnSave: SettingPolicies.Default,
     useHistory: SettingPolicies.Default,
+    gcHistoryPinIntervalMinutes: SettingPolicies.Default,
+    gcHistoryPinMaxCount: SettingPolicies.Default,
     disableRequestURI: SettingPolicies.Default,
     sendChunksBulk: SettingPolicies.Default,
     sendChunksBulkMaxSize: SettingPolicies.Default,

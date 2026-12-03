@@ -94,6 +94,8 @@ export const SETTINGS_SCHEMA_DEFAULTS: ObsidianLiveSyncSettings = {
     batch_size: 25,
     batches_limit: 25,
     useHistory: false,
+    gcHistoryPinIntervalMinutes: 10,
+    gcHistoryPinMaxCount: 32,
     disableRequestURI: false,
     skipOlderFilesOnSync: true,
     checkConflictOnlyOnOpen: false,

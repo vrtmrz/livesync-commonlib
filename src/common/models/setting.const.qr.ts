@@ -186,4 +186,6 @@ export const KeyIndexOfSettings: Record<keyof ObsidianLiveSyncSettings, number> 
     useCouchDBCacheControlHeadersOnly: 170,
     encryptedIdDerivationKey: -1,
     acceptUnencryptedContent: 171,
+    gcHistoryPinIntervalMinutes: 172,
+    gcHistoryPinMaxCount: 173,
 } as const;
