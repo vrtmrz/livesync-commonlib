@@ -1,3 +1,4 @@
+import type { DatabaseUse } from "@lib/services/base/IService";
 import { describe, it, expect, beforeAll, vi } from "vitest";
 
 import {
@@ -912,7 +913,12 @@ describe("updateToStorage", () => {
             FilePairProcessResults.COMPLETED
         );
 
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(expect.objectContaining({ path: "test.md" }), null, true, undefined);
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+            expect.objectContaining({ path: "test.md" }),
+            null,
+            true,
+            undefined
+        );
     });
 
     it("should skip if document is deleted", async () => {
@@ -1650,6 +1656,18 @@ describe("normaliseFullScanOptions", () => {
     });
 });
 
+function readyScanDatabase<T>(localDatabase: T) {
+    const use: DatabaseUse = {
+        isCurrent: () => true,
+        runWhenReady: async (operation) => ({ ready: true, value: await operation() }),
+    };
+    return {
+        localDatabase,
+        localDatabaseDirect: localDatabase,
+        readiness: { capture: () => use },
+    };
+}
+
 describe("synchroniseAllFilesBetweenDBandStorage", () => {
     let logger: LogFunction;
 
@@ -1690,11 +1708,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     compareFileFreshness: vi.fn().mockReturnValue(EVEN),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({}),
@@ -1714,7 +1730,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
             });
 
             expect(result).toBe(false);
-            expect(tryRecordUntrackedFileRevision).toHaveBeenCalledExactlyOnceWith(file, "2-current");
+            expect(tryRecordUntrackedFileRevision).toHaveBeenCalledExactlyOnceWith(file, "2-current", true);
             expect(storeFileToDB).toHaveBeenCalledExactlyOnceWith(file, false, false, {
                 revalidateStorage: true,
             });
@@ -1764,11 +1780,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({}),
@@ -1857,11 +1871,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {},
             },
             serviceModules: {
@@ -1885,8 +1897,18 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         expect(deleteMock).toHaveBeenCalledWith("local-only.md", true);
         expect(deleteMock).toHaveBeenCalledWith("both-deleted.md", true);
         expect(reflectDatabaseEntryMock).toHaveBeenCalledTimes(2);
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(expect.objectContaining({ path: "both.md" }), null, true, undefined);
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(expect.objectContaining({ path: "db-only.md" }), null, true, undefined);
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+            expect.objectContaining({ path: "both.md" }),
+            null,
+            true,
+            undefined
+        );
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+            expect.objectContaining({ path: "db-only.md" }),
+            null,
+            true,
+            undefined
+        );
     });
 
     it("should continue even if one pair processing fails", async () => {
@@ -1930,11 +1952,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {},
             },
             serviceModules: {
@@ -1956,8 +1976,13 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
             })
         ).resolves.not.toThrow();
 
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(expect.objectContaining({ path: "db-only.md" }), null, true, undefined);
-        expect(xLogger).toHaveBeenCalledWith(expect.stringContaining("Error processing"), LOG_LEVEL_NOTICE);
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+            expect.objectContaining({ path: "db-only.md" }),
+            null,
+            true,
+            undefined
+        );
+        expect(xLogger).toHaveBeenCalledWith(expect.stringContaining("Error processing"), LOG_LEVEL_VERBOSE);
     });
 
     it("should skip conflicted entries before delete-local action", async () => {
@@ -1996,11 +2021,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {},
             },
             serviceModules: {
@@ -2074,11 +2097,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     ),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {},
             },
             serviceModules: {
@@ -2102,7 +2123,12 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         expect(storeFileToDBMock).toHaveBeenCalledTimes(1);
         expect(storeFileToDBMock).toHaveBeenCalledWith(expect.objectContaining({ path: "both-normal.md" }));
         expect(storeFileToDBMock).not.toHaveBeenCalledWith(expect.objectContaining({ path: "storage-too-large.md" }));
-        expect(reflectDatabaseEntryMock).not.toHaveBeenCalledWith(expect.objectContaining({ path: "db-too-large.md" }), null, true, undefined);
+        expect(reflectDatabaseEntryMock).not.toHaveBeenCalledWith(
+            expect.objectContaining({ path: "db-too-large.md" }),
+            null,
+            true,
+            undefined
+        );
     });
 
     it("should not record an oversized database-only entry as a reflected local file", async () => {
@@ -2141,11 +2167,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockImplementation(async () => ({ ...persistedFileStatus })),
@@ -2227,11 +2251,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     compareFileFreshness: vi.fn().mockReturnValue(TARGET_IS_NEW),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockImplementation(async () => ({ ...persistedFileStatus })),
@@ -2301,11 +2323,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({ "gone.md": 20000 }),
@@ -2367,11 +2387,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn().mockResolvedValue("renamed.md"),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({ "renamed.md": 20000 }),
@@ -2444,11 +2462,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     compareFileFreshness: vi.fn().mockReturnValue(EVEN),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({}),
@@ -2522,11 +2538,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockImplementation(async () => ({ ...persistedFileStatus })),
@@ -2613,11 +2627,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({ "gone.md": 20000 }),
@@ -2645,7 +2657,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         expect(result).toBe(false);
         expect(deleteFileFromDBMock).toHaveBeenCalledWith("gone.md");
         // The no-op delete must be reported rather than silently dropping the record.
-        expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("keeping last-seen record"), LOG_LEVEL_NOTICE);
+        expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("keeping last-seen record"), LOG_LEVEL_VERBOSE);
         // The last-seen record for the still-present document must survive, so any
         // persisted file-status map continues to include it.
         for (const call of kvDBSetMock.mock.calls) {
@@ -2690,11 +2702,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     path2id: vi.fn(async (path: string) => path),
                 },
                 fileProcessing: {},
-                database: {
-                    localDatabase: {
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                }),
                 keyValueDB: {
                     kvDB: {
                         get: vi.fn().mockResolvedValue({ "remote-new.md": 10000 }),
@@ -2719,7 +2729,12 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
             mode: FullScanModes.NEWER_WINS,
         });
 
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(expect.objectContaining({ path: "remote-new.md" }), null, true, undefined);
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+            expect.objectContaining({ path: "remote-new.md" }),
+            null,
+            true,
+            undefined
+        );
         expect(deleteFileFromDBMock).not.toHaveBeenCalled();
     });
 
@@ -2750,11 +2765,9 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                         path2id: vi.fn(async (path: string) => path),
                     },
                     fileProcessing: {},
-                    database: {
-                        localDatabase: {
-                            findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                        },
-                    },
+                    database: readyScanDatabase({
+                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                    }),
                     keyValueDB: {
                         kvDB: {
                             get: vi.fn().mockResolvedValue({}),
@@ -2866,13 +2879,11 @@ describe("performFullScan", () => {
                     isValidPath: vi.fn().mockReturnValue(true),
                     isFileSizeTooLarge: vi.fn().mockReturnValue(false),
                 },
-                database: {
-                    localDatabase: {
-                        findAllDocs: vi.fn().mockReturnValue(mockFindAllDocs()),
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                        isReady: true,
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllDocs: vi.fn().mockReturnValue(mockFindAllDocs()),
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                    isReady: true,
+                }),
                 path: {
                     getPath: vi.fn((doc: any) => doc.path),
                     path2id: vi.fn(async (path: string) => path),
@@ -2940,13 +2951,11 @@ describe("performFullScan", () => {
                     isValidPath: vi.fn().mockReturnValue(true),
                     isFileSizeTooLarge: vi.fn().mockReturnValue(false),
                 },
-                database: {
-                    localDatabase: {
-                        findAllDocs: vi.fn().mockReturnValue(mockFindAllDocs()),
-                        findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
-                        isReady: true,
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllDocs: vi.fn().mockReturnValue(mockFindAllDocs()),
+                    findAllNormalDocs: vi.fn().mockReturnValue(mockFindAllNormalDocs()),
+                    isReady: true,
+                }),
                 path: {
                     getPath: vi.fn((doc: any) => doc.path),
                     path2id: vi.fn(async (path: string) => path),
@@ -3021,13 +3030,11 @@ describe("performFullScan", () => {
                     isValidPath: vi.fn().mockReturnValue(true),
                     isFileSizeTooLarge: vi.fn().mockReturnValue(false),
                 },
-                database: {
-                    localDatabase: {
-                        findAllDocs: vi.fn().mockImplementation(() => mockFindAllDocs()),
-                        findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
-                        isReady: true,
-                    },
-                },
+                database: readyScanDatabase({
+                    findAllDocs: vi.fn().mockImplementation(() => mockFindAllDocs()),
+                    findAllNormalDocs: vi.fn().mockImplementation(() => mockFindAllNormalDocs()),
+                    isReady: true,
+                }),
                 path: {
                     getPath: vi.fn((doc: any) => doc.path),
                     path2id: vi.fn(async (path: string) => path),
@@ -3250,15 +3257,13 @@ describe("offline scanner content-read outcome", () => {
                     isValidPath: () => true,
                     isFileSizeTooLarge: () => false,
                 },
-                database: {
-                    localDatabase: {
-                        isReady: true,
-                        findAllDocs: async function* () {},
-                        findAllNormalDocs: async function* () {
-                            yield entry;
-                        },
+                database: readyScanDatabase({
+                    isReady: true,
+                    findAllDocs: async function* () {},
+                    findAllNormalDocs: async function* () {
+                        yield entry;
                     },
-                },
+                }),
                 path: { getPath: (doc: { path: string }) => doc.path, path2id: async (path: string) => path },
             },
             serviceModules: {
@@ -3275,7 +3280,10 @@ describe("offline scanner content-read outcome", () => {
             throw new Error("scanVault handler was not registered");
         }
         await expect(scan(false, false, true, { onReflectionFailed })).resolves.toBe("completed-with-file-failures");
-        expect(onReflectionFailed).toHaveBeenCalledExactlyOnceWith({ documentId: failure.documentId, revision: failure.revision }, failure);
+        expect(onReflectionFailed).toHaveBeenCalledExactlyOnceWith(
+            { documentId: failure.documentId, revision: failure.revision },
+            failure
+        );
     });
 
     it("awaits reporting a failed database-to-storage read without reporting success", async () => {
@@ -3310,7 +3318,10 @@ describe("offline scanner content-read outcome", () => {
         ]);
 
         expect(result).toBe(FilePairProcessResults.FAILED);
-        expect(onReflectionFailed).toHaveBeenCalledExactlyOnceWith({ documentId: failure.documentId, revision: failure.revision }, failure);
+        expect(onReflectionFailed).toHaveBeenCalledExactlyOnceWith(
+            { documentId: failure.documentId, revision: failure.revision },
+            failure
+        );
         expect(reported).toBe(true);
         expect(events.emitEvent).not.toHaveBeenCalled();
     });

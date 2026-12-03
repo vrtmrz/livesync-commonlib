@@ -503,9 +503,16 @@ export async function getConflictEntryMetaByPath(
     return { metadata: result.metadata, path: (recordedPath || undefined) as FilePathWithPrefix | undefined };
 }
 
+/**
+ * Read Metadata from the requested revision or the current winner.
+ * @param includeDeleted - Allow a deleted result. If the normal read hides a hard-deleted winner,
+ * verify the indexed revision before returning it, retrying only when the winner changes.
+ * @returns The loaded Metadata and original document, or false when no eligible stable result can be established.
+ * @throws A content read error for database failures other than a missing document.
+ */
 async function readDBEntryMeta(
     host: NecessaryServicesInterfaces<"path" | "setting", never>,
-    { localDatabase, readScope }: NecessaryManagers<"localDatabase">,
+    { localDatabase, readScope, log = Logger }: NecessaryManagers<"localDatabase">,
     path: FilePathWithPrefix | FilePath,
     opt?: PouchDB.Core.GetOptions,
     includeDeleted = false
@@ -527,7 +534,9 @@ async function readDBEntryMeta(
             // A normal get hides a deleted winner. The keyed index still exposes
             // its current revision, which can be read explicitly. Do not use the
             // incoming deletion revision: a live winner may have replaced it.
-            for (let attempt = 0; attempt < 3; attempt++) {
+            const maximumAttempts = 3;
+            for (let attempt = 1; attempt <= maximumAttempts; attempt++) {
+                log(`Checking the deleted Metadata winner (attempt ${attempt}/${maximumAttempts}).`, LOG_LEVEL_VERBOSE);
                 const result = await readFromDatabase(readScope, () => localDatabase.allDocs({ keys: [id] }));
                 const row = result.rows[0];
                 if (!row || !("value" in row) || !row.value.rev) return false;

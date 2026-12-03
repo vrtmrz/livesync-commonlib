@@ -134,13 +134,31 @@ export interface IFileHandler {
 
     /**
      * Record an untracked, unchanged file during an equal-time scan.
-     * Return true only when the exact current revision was recorded. This
-     * operation never stores a Metadata revision or writes to storage.
+     * @param info - The current storage observation.
+     * @param expectedRevision - The exact live revision to verify against storage.
+     * @param propagateLocalReadError - Rethrow local database read failures for connection recovery when true.
+     * @returns True if the exact current revision was recorded as provenance.
+     * @remarks The operation writes only device-local provenance. Other failures to establish evidence return false.
      */
-    tryRecordUntrackedFileRevision(info: UXFileInfoStub | UXFileInfo, expectedRevision: string): Promise<boolean>;
+    tryRecordUntrackedFileRevision(
+        info: UXFileInfoStub | UXFileInfo,
+        expectedRevision: string,
+        propagateLocalReadError?: boolean
+    ): Promise<boolean>;
 
-    /** Metadata-only scan hint; never certifies content equality or changes provenance. */
-    canSkipUnchangedFile?(info: UXFileInfoStub, expected: MetaEntry): Promise<boolean>;
+    /**
+     * Test whether unchanged file and revision Metadata justify skipping this pair.
+     * @param info - The current storage observation.
+     * @param expected - The database Metadata selected by the scan.
+     * @param propagateLocalReadError - Rethrow local database read failures for connection recovery when true.
+     * @returns Whether Metadata provides enough evidence to skip the pair.
+     * @remarks A true result neither certifies equal bytes nor changes provenance.
+     */
+    canSkipUnchangedFile?(
+        info: UXFileInfoStub,
+        expected: MetaEntry,
+        propagateLocalReadError?: boolean
+    ): Promise<boolean>;
     /** Confirm current bytes and recorded revision without a remote content read. */
     inspectCurrentFileProvenance?(path: FilePathWithPrefix, revision: string): Promise<boolean>;
 

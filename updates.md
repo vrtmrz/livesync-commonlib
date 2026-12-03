@@ -1,5 +1,33 @@
 # Updates
 
+## 0.9.1
+
+### Fixed
+
+- The shared target filter uses an ignore-file matcher compatible with the Obsidian plug-in's iOS 15 syntax target. [Self-hosted LiveSync #1400](https://github.com/vrtmrz/obsidian-livesync/pull/1400)
+
+### Compatibility
+
+- The shared ignore-file filter uses [Git's ignore pattern syntax](https://git-scm.com/docs/gitignore). It applies the same syntax to all configured filenames and respects excluded parent folders. Hosts that previously relied on brace expansion can use Git character classes or list the paths individually. Hosts supplying Vault-relative ignore files through the existing target filter can continue to use the same settings.
+
+## 0.9.0
+
+3rd December, 2026
+
+### Security
+
+- The package now requires `minimatch` 11.0.8 or later within 11.x. The update fixes excessive CPU and memory use for some glob patterns. [CVE-2026-140008](https://github.com/advisories/GHSA-cf2h-pxjq-68xw), [CVE-2026-140007](https://github.com/advisories/GHSA-hqmv-qgp3-jx75)
+
+### Fixed
+
+- Offline scans can continue after a host verifies or reopens the same local database. The scanner waits before starting another file and refreshes the file lists if recovery replaced the connection. Individual failures appear in the scan summary, with paths in the log. [Commonlib #245](https://github.com/vrtmrz/livesync-commonlib/pull/245), [Self-hosted LiveSync #1393](https://github.com/vrtmrz/obsidian-livesync/issues/1393)
+- The shared target filter excludes paths beginning with `file:`, regardless of case. This includes external files Obsidian opens on Windows as `file:C:/…`. Previously stored entries may still be replicated from the database. [Commonlib #244](https://github.com/vrtmrz/livesync-commonlib/pull/244), [Self-hosted LiveSync #1390](https://github.com/vrtmrz/obsidian-livesync/issues/1390)
+- Each `DirectFileManipulator` uses its own connection to fetch synchronisation parameters. Reopening a connection loads the selected database's salt, and direct clients in the same process coordinate the first fetch for the same CouchDB database. When a direct client and the standard CouchDB replicator share an uninitialised database in one process, let one initialise its salt before the other starts encrypted access. [Commonlib #239](https://github.com/vrtmrz/livesync-commonlib/pull/239), [LiveSync Bridge #94](https://github.com/vrtmrz/livesync-bridge/issues/94)
+
+### Compatibility
+
+- Hosts that implement `IDatabaseService` directly must provide [`readiness`](https://github.com/vrtmrz/livesync-commonlib/blob/0.9.0/docs/database-lifecycle.md#consumer-readiness) and return the same reference from `readiness.capture()` while the database selection remains current. Hosts using the standard `DatabaseService` inherit the implementation.
+
 ## 0.8.1
 
 29th November, 2026

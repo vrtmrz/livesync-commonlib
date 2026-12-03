@@ -959,6 +959,11 @@ describe("ordinary scanner with the real deletion handler and revision tree", ()
             const set = vi.fn(async (key: string, value: unknown) => {
                 persisted.set(key, value);
             });
+            const databaseUse = {
+                isCurrent: () => true,
+                runWhenReady: async <T>(operation: () => T | Promise<T>) =>
+                    ({ ready: true, value: await operation() }) as const,
+            };
             const createHost = (handler: ServiceFileHandlerBase) =>
                 ({
                     services: {
@@ -967,6 +972,10 @@ describe("ordinary scanner with the real deletion handler and revision tree", ()
                         keyValueDB: { kvDB: { get: async (key: string) => persisted.get(key), set } },
                         vault: { ...peer.vault, isValidPath: () => true },
                         database: {
+                            readiness: { capture: () => databaseUse },
+                            get localDatabaseDirect() {
+                                return this.localDatabase;
+                            },
                             localDatabase: {
                                 findAllNormalDocs: async function* () {
                                     const docs = await peer.database.allDocs({ include_docs: true, conflicts: true });
