@@ -35,7 +35,11 @@ describe("useTargetFilters", () => {
                 appLifecycle: { onLoaded: { addHandler: vi.fn() } },
                 database: { localDatabase: { isTargetFile: isLocalDBTarget } },
                 databaseEvents: {
-                    onDatabaseHasReady: { addHandler: (handler: () => Promise<boolean>) => void handler() },
+                    onDatabaseHasReady: {
+                        addHandler: (handler: () => Promise<boolean>): void => {
+                            void handler();
+                        },
+                    },
                     onUnloadDatabase: { addHandler: vi.fn() },
                 },
             },
@@ -44,15 +48,18 @@ describe("useTargetFilters", () => {
         return { isTargetFile, findPathIdentityCandidates, isLocalDBTarget };
     }
 
-    it("rejects external file paths before consulting storage or the local database", async () => {
+    it.each([
+        ["file:/outside/vault/external.md", "FiLe:/outside/vault/external.md"],
+        ["file:C:/outside/vault/external.md", "FiLe:C:/outside/vault/external.md"],
+    ])("rejects %s before consulting storage or the local database", async (path, fileInfoPath) => {
         const { isTargetFile, findPathIdentityCandidates, isLocalDBTarget } = setup();
         const file: UXFileInfoStub = {
             name: "external.md",
-            path: "FiLe:/outside/vault/external.md" as FilePath,
+            path: fileInfoPath as FilePath,
             stat: { size: 10, mtime: 0, ctime: 0, type: "file" },
         };
 
-        await expect(isTargetFile("file:/outside/vault/external.md")).resolves.toBe(false);
+        await expect(isTargetFile(path)).resolves.toBe(false);
         await expect(isTargetFile(file)).resolves.toBe(false);
         expect(findPathIdentityCandidates).not.toHaveBeenCalled();
         expect(isLocalDBTarget).not.toHaveBeenCalled();
