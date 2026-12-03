@@ -1,22 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const minimatchStats = vi.hoisted(() => ({ constructions: 0 }));
+import type createIgnore from "ignore";
+
+const ignoreStats = vi.hoisted(() => ({ constructions: 0 }));
 const webCryptoStats = vi.hoisted(() => ({ digests: 0 }));
 
-vi.mock("minimatch", async (importOriginal) => {
-    const actual = await importOriginal<typeof import("minimatch")>();
-
-    class CountingMinimatch extends actual.Minimatch {
-        constructor(pattern: string, options?: import("minimatch").MinimatchOptions) {
-            super(pattern, options);
-            minimatchStats.constructions++;
-        }
-    }
-
-    return {
-        ...actual,
-        Minimatch: CountingMinimatch,
-    };
+vi.mock("ignore", async (importOriginal) => {
+    const { default: original } = await importOriginal<{ default: typeof createIgnore }>();
+    const countingIgnore = Object.assign(
+        (options?: Parameters<typeof createIgnore>[0]) => {
+            ignoreStats.constructions++;
+            return original(options);
+        },
+        { isPathValid: original.isPathValid }
+    );
+    return { default: countingIgnore };
 });
 
 vi.mock("@lib/mods.ts", async (importOriginal) => {
@@ -80,7 +78,7 @@ describe("path2id_base path obfuscation", () => {
 
 describe("isAccepted matcher cache", () => {
     beforeEach(() => {
-        minimatchStats.constructions = 0;
+        ignoreStats.constructions = 0;
     });
 
     it("reuses compiled matchers for the same ignore array", () => {
@@ -89,7 +87,7 @@ describe("isAccepted matcher cache", () => {
         expect(isAccepted("scratch.tmp", ignore)).toBe(false);
         expect(isAccepted("other.tmp", ignore)).toBe(false);
 
-        expect(minimatchStats.constructions).toBe(1);
+        expect(ignoreStats.constructions).toBe(1);
     });
 
     it("compiles new matchers when the ignore array is replaced", () => {
@@ -99,6 +97,6 @@ describe("isAccepted matcher cache", () => {
         expect(isAccepted("scratch.tmp", original)).toBe(false);
         expect(isAccepted("scratch.tmp", replacement)).toBe(false);
 
-        expect(minimatchStats.constructions).toBe(2);
+        expect(ignoreStats.constructions).toBe(2);
     });
 });

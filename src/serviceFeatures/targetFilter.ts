@@ -89,40 +89,44 @@ export function isAcceptedByIgnoreFilesFactory(
     log: LogFunction
 ) {
     let ignoreFiles: string[] = [];
-    const ignoreFileCacheMap = new Map<string, string[] | undefined | false>();
+    // Invalidate equivalent spellings after a change without sharing rule contents
+    // between physically distinct paths on case-sensitive storage.
+    const ignoreFileCache = new Map<string, Map<string, string[] | false>>();
     const refreshSettings = () => {
         const settings = host.services.setting.currentSettings();
-        ignoreFiles = settings?.ignoreFiles.split(",").map((e) => e.trim()) || [];
+        ignoreFiles = (settings?.ignoreFiles ?? "")
+            .split(",")
+            .map((name) => name.trim())
+            .filter((name) => name.length > 0);
+        ignoreFileCache.clear();
         return Promise.resolve(true);
     };
-    const invalidateIgnoreFileCache = (path: string) => {
-        const key = path.toLowerCase();
-        ignoreFileCacheMap.delete(key);
-    };
     const getIgnoreFile = async (path: string): Promise<string[] | false> => {
-        const key = path.toLowerCase();
-        const cached = ignoreFileCacheMap.get(key);
+        const relativePath = path.replace(/^\//, "");
+        const key = relativePath.toLowerCase();
+        let files = ignoreFileCache.get(key);
+        if (!files) {
+            files = new Map();
+            ignoreFileCache.set(key, files);
+        }
+        const cached = files.get(relativePath);
         if (cached !== undefined) {
             return cached;
         }
         try {
             if (!(await host.serviceModules.storageAccess.isExistsIncludeHidden(path))) {
                 log(`[ignore] Ignore file does not exist: ${path}`, LOG_LEVEL_DEBUG);
-                ignoreFileCacheMap.set(key, false);
+                files.set(relativePath, false);
                 return false;
             }
-            const file = await host.serviceModules.storageAccess.readHiddenFileText(path);
-            const gitignore = file
-                .split(/\r?\n/g)
-                .map((e) => e.replace(/\r$/, ""))
-                .map((e) => e.trim());
-            ignoreFileCacheMap.set(key, gitignore);
+            const text = await host.serviceModules.storageAccess.readHiddenFileText(path);
+            const rules = text.split(/\r?\n/);
+            files.set(relativePath, rules);
             log(`[ignore] Ignore file loaded: ${path}`, LOG_LEVEL_VERBOSE);
-            return gitignore;
+            return rules;
         } catch (ex) {
             log(`[ignore] Failed to read ignore file ${path}`);
             log(ex, LOG_LEVEL_VERBOSE);
-            ignoreFileCacheMap.set(key, undefined);
             return false;
         }
     };
@@ -135,11 +139,8 @@ export function isAcceptedByIgnoreFilesFactory(
             return true;
         }
         const filepath = getStoragePathFromUXFileInfo(file);
-        // Accessing file invalidate cache,
-        // This is a simple way to ensure the cache is updated when the ignore file is changed,
-        // that because all file changes should trigger this check even if not rejected by other checks.
-        // Hence, this check should be in early stage in the handler list.
-        invalidateIgnoreFileCache(filepath);
+        // Re-read an ignore file when its path is evaluated after a change.
+        ignoreFileCache.delete(filepath.replace(/^\//, "").toLowerCase());
         log("Checking ignore files for: " + filepath, LOG_LEVEL_DEBUG);
         if (!(await isAcceptedAll(filepath, ignoreFiles, (filename) => getIgnoreFile(filename)))) {
             log("File is ignored by ignore files: " + filepath);

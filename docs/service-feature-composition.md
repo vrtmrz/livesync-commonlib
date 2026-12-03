@@ -175,13 +175,15 @@ type IgnoreFileHost = NecessaryServices<"setting" | "appLifecycle", "storageAcce
 
 export function isAcceptedByIgnoreFilesFactory(host: IgnoreFileHost, log: LogFunction) {
     let ignoreFiles: string[] = [];
-    const ignoreFileCacheMap = new Map<string, string[] | undefined | false>();
+    const ignoreFileCache = new Map<string, Map<string, string[] | false>>();
 
     const refreshSettings = () => {
         ignoreFiles = host.services.setting
             .currentSettings()
             .ignoreFiles.split(",")
-            .map((value) => value.trim());
+            .map((value) => value.trim())
+            .filter((value) => value.length > 0);
+        ignoreFileCache.clear();
         return Promise.resolve(true);
     };
 

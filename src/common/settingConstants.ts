@@ -214,7 +214,7 @@ export const SettingInformation: Partial<Record<keyof AllSettings, Configuration
     },
     ignoreFiles: {
         name: "Ignore files",
-        desc: "Comma separated `.gitignore, .dockerignore`",
+        desc: "Comma-separated filenames using `.gitignore` rules, such as `.gitignore, .obsidianignore`.",
     },
     batch_size: {
         name: "Batch size",

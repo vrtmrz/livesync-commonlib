@@ -294,7 +294,7 @@ describe("isAcceptedByIgnoreFiles", () => {
     const vaultFileMap = {
         "a.md": "", // ignored
         "b.md": "", // accepted
-        ".gitignore": `a.md\nc.md\nf/*.bin\n!f/.gitkeep.md\n**/c.*`, // ignorefile itself
+        ".gitignore": `/a.md\nc.md\nf/*.bin\nf/.gitkeep.md\n!f/.gitkeep.md\n**/c.*`, // ignorefile itself
         "f/a.md": "", // accepted
         "f/a.bin": "", // ignored
         "f/.gitkeep.md": "", // accepted due to negation
@@ -399,13 +399,13 @@ describe("isAcceptedByIgnoreFiles", () => {
         );
         it.afterAll(async () => {
             // "should cache ignore file content and avoid redundant reads"
-            expect(readCountMap.get(".gitignore")).toBe(1); // .gitignore should be read once
+            expect(readCountMap.get(".gitignore")).toBe(2); // Initial read and explicit check of .gitignore
             expect(readCountMap.get("f2/.obsidianignore")).toBe(1); // .obsidianignore should be read once
             expect(readCountMap.get(".notexistignore")).toBe(undefined);
             expect(readCountMap.get(".errorfile")).toBe(undefined);
             // Check ignore file directly invalidate cache and reload when file is changed
-            await handler("/.gitignore"); // Access to cache the .gitignore
-            expect(readCountMap.get(".gitignore")).toBe(2);
+            await handler("/.gitignore");
+            expect(readCountMap.get(".gitignore")).toBe(3);
         });
     });
     describe("Changing ignore file settings", () => {
@@ -429,5 +429,70 @@ describe("isAcceptedByIgnoreFiles", () => {
                 expect(await handler(file)).toBe(true);
             }
         });
+    });
+});
+
+describe("Git ignore file settings", () => {
+    function setup(files: Map<string, string>, names = ".gitignore, .dockerignore") {
+        const readHiddenFileText = vi.fn(async (path: string) => files.get(path.replace(/^\//, ""))!);
+        const host = {
+            services: {
+                setting: {
+                    currentSettings: () => ({ useIgnoreFiles: true, ignoreFiles: names }),
+                    onSettingRealised: { addHandler: vi.fn() },
+                },
+                appLifecycle: { onLoaded: { addHandler: vi.fn() } },
+            },
+            serviceModules: {
+                storageAccess: {
+                    isExistsIncludeHidden: async (path: string) => files.has(path.replace(/^\//, "")),
+                    readHiddenFileText,
+                },
+            },
+        } as unknown as Parameters<typeof isAcceptedByIgnoreFilesFactory>[0];
+        return { handler: isAcceptedByIgnoreFilesFactory(host, vi.fn()), readHiddenFileText };
+    }
+
+    it("uses Git rules for both configured names and leaves excluded subdirectories unread", async () => {
+        const files = new Map([
+            [".gitignore", "!conflict.md\r\nbuild/\r\n"],
+            [".dockerignore", "conflict.md\r\n*.log\r\n"],
+            ["build/.dockerignore", "!keep.md\r\n"],
+        ]);
+        const { handler, readHiddenFileText } = setup(files);
+
+        await expect(handler("conflict.md")).resolves.toBe(true);
+        await expect(handler("notes/.trace.LOG")).resolves.toBe(false);
+        await expect(handler("build/keep.md")).resolves.toBe(false);
+        expect(readHiddenFileText).not.toHaveBeenCalledWith("build/.dockerignore");
+        await expect(setup(files, ".dockerignore, .gitignore").handler("conflict.md")).resolves.toBe(false);
+    });
+
+    it("preserves spaces in patterns and reloads an edited root rule file", async () => {
+        const files = new Map([[".gitignore", " note.md\r\nname\\ \r\n"]]);
+        const { handler, readHiddenFileText } = setup(files);
+
+        await expect(handler(" note.md")).resolves.toBe(false);
+        await expect(handler("name ")).resolves.toBe(false);
+        await expect(handler("note.md")).resolves.toBe(true);
+        expect(readHiddenFileText).toHaveBeenCalledTimes(1);
+
+        files.set(".gitignore", "note.md\r\n");
+        await handler(".gitignore");
+        await expect(handler("note.md")).resolves.toBe(false);
+        await expect(handler(" note.md")).resolves.toBe(true);
+        expect(readHiddenFileText).toHaveBeenCalledTimes(2);
+    });
+
+    it("caches rule files separately in directories whose names differ only by case", async () => {
+        const files = new Map([
+            ["Notes/.gitignore", "first.md"],
+            ["notes/.gitignore", "second.md"],
+        ]);
+        const { handler } = setup(files);
+
+        await expect(handler("Notes/first.md")).resolves.toBe(false);
+        await expect(handler("notes/first.md")).resolves.toBe(true);
+        await expect(handler("notes/second.md")).resolves.toBe(false);
     });
 });
