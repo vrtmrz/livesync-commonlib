@@ -152,20 +152,25 @@ export abstract class ServiceFileHandlerBase
         return await readStorageFile(this.context, file);
     }
 
-    /**
-     * Offer a metadata-only scan hint without certifying bytes or changing provenance.
-     * @param info - The supplied file observation or path.
-     * @param expected - The database metadata expected by this scan.
-     * @returns Whether the scan may skip this unchanged metadata observation.
-     * @remarks Acquire the document lock while checking a metadata-only hint. No revision or file content is written; inspection failures are logged and return false.
-     */
     /** Confirm current bytes against existing provenance without retrieving Chunks. */
     async inspectCurrentFileProvenance(path: FilePathWithPrefix, revision: string): Promise<boolean> {
         return await inspectCurrentFileProvenance(this.context, path, revision);
     }
 
-    async canSkipUnchangedFile(info: UXFileInfoStub, expected: MetaEntry): Promise<boolean> {
-        return await canSkipUnchangedFile(this.context, info, expected);
+    /**
+     * Check whether the scan may skip a file using Metadata evidence.
+     * @param info - The supplied storage observation.
+     * @param expected - The database Metadata selected by the scan.
+     * @param propagateLocalReadError - Rethrow local database read failures when true.
+     * @returns Whether the unchanged Metadata evidence is sufficient.
+     * @remarks The handler acquires the document lock for inspection. It does not certify bytes or update provenance.
+     */
+    async canSkipUnchangedFile(
+        info: UXFileInfoStub,
+        expected: MetaEntry,
+        propagateLocalReadError = false
+    ): Promise<boolean> {
+        return await canSkipUnchangedFile(this.context, info, expected, propagateLocalReadError);
     }
 
     /**
@@ -203,14 +208,17 @@ export abstract class ServiceFileHandlerBase
      * Record an unchanged current revision after rechecking storage and database evidence.
      * @param info - The supplied file observation or path.
      * @param expectedRevision - The exact revision the scan expects to remain current.
-     * @returns Whether the exact still-current revision was recorded without writing file content.
-     * @remarks Acquire the document lock before attempting an evidence-only provenance update. Missing Chunks follow the settings-controlled retrieval policy. No Metadata revision or file content is written; inspection/store failures are logged and return false.
+     * @param propagateLocalReadError - Rethrow local database read failures when true.
+     * @returns Whether provenance was recorded for the exact still-current revision.
+     * @remarks The handler acquires the document lock. Missing Chunks follow the configured retrieval policy.
+     * The only write is the provenance update. Other inspection or store failures are logged and return false.
      */
     async tryRecordUntrackedFileRevision(
         info: UXFileInfoStub | UXFileInfo,
-        expectedRevision: string
+        expectedRevision: string,
+        propagateLocalReadError = false
     ): Promise<boolean> {
-        return await tryRecordUntrackedFileRevision(this.context, info, expectedRevision);
+        return await tryRecordUntrackedFileRevision(this.context, info, expectedRevision, propagateLocalReadError);
     }
 
     /**

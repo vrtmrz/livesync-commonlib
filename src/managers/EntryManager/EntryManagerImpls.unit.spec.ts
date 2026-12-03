@@ -1386,9 +1386,15 @@ describe("EntryManagerImpls", () => {
                 return doc;
             });
 
-            await expect(getDBEntryMetaByPath(host, { localDatabase: db }, entry.path, undefined, true)).resolves.toBe(
-                false
-            );
+            const log = vi.fn();
+            await expect(
+                getDBEntryMetaByPath(host, { localDatabase: db, log }, entry.path, undefined, true)
+            ).resolves.toBe(false);
+            expect(log.mock.calls).toEqual([
+                ["Checking the deleted Metadata winner (attempt 1/3).", LOG_LEVEL_VERBOSE],
+                ["Checking the deleted Metadata winner (attempt 2/3).", LOG_LEVEL_VERBOSE],
+                ["Checking the deleted Metadata winner (attempt 3/3).", LOG_LEVEL_VERBOSE],
+            ]);
         });
 
         it("propagates database errors other than missing documents", async () => {

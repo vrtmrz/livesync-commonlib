@@ -11,6 +11,7 @@ import {
     type AnyEntry,
 } from "@lib/common/types";
 import { isAnyNote } from "@lib/common/utils";
+import type { RunOnScanDatabase } from "./database";
 import { shouldBeIgnored } from "@lib/string_and_binary/path";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IPathService } from "@lib/services/base/IService";
@@ -429,14 +430,31 @@ export async function repairMetadataDocumentIdentity(
 }
 
 /**
- * Collect deleted files that have expired according to retention policy.
- * @param host Services container
- * @param log Logging function
- * @returns Array of expired deletion history
+ * Expire deletion history older than the configured retention period.
+ * @param host - Owner of the selected database and its retention settings.
+ * @param log - Receive retention diagnostics.
+ * @returns After eligible deleted Metadata has been marked for removal.
+ * @throws Database read or write errors.
  */
 export async function collectDeletedFiles(
     host: NecessaryServices<"setting" | "database" | "path", never>,
     log: LogFunction
+): Promise<void> {
+    return await collectDeletedFilesWithRunner(host, log);
+}
+
+/**
+ * Expire deletion history using the connection on which it was collected.
+ * @param host - Owner of the database and retention settings.
+ * @param log - Receive retention diagnostics.
+ * @param runOnDatabase - When scanning, check readiness and owner identity before each write.
+ * @remarks Unresolved Metadata identities remain eligible for manual inspection. A new connection must
+ * collect the deletion candidates again.
+ */
+export async function collectDeletedFilesWithRunner(
+    host: NecessaryServices<"setting" | "database" | "path", never>,
+    log: LogFunction,
+    runOnDatabase?: RunOnScanDatabase
 ): Promise<void> {
     const limitDays = host.services.setting.currentSettings().automaticallyDeleteMetadataOfDeletedFiles;
     if (limitDays <= 0) return;
@@ -448,7 +466,8 @@ export async function collectDeletedFiles(
         ttl: number;
         doc: PouchDB.Core.ExistingDocument<EntryDoc & PouchDB.Core.AllDocsMeta>;
     }[] = [];
-    for await (const doc of host.services.database.localDatabase.findAllDocs({ conflicts: true })) {
+    const database = host.services.database.localDatabase;
+    for await (const doc of database.findAllDocs({ conflicts: true })) {
         if (isAnyNote(doc)) {
             if (doc.deleted && doc.mtime - limit < 0) {
                 if (isMetaEntry(doc)) {
@@ -479,7 +498,8 @@ export async function collectDeletedFiles(
         log(`Deletion history expired: ${v.path}`);
         const delDoc = v.doc;
         delDoc._deleted = true;
-        await host.services.database.localDatabase.putRaw(delDoc);
+        const expire = () => database.putRaw(delDoc);
+        await (runOnDatabase ? runOnDatabase(expire) : expire());
     }
     log(`Checking expired file history done`);
 }

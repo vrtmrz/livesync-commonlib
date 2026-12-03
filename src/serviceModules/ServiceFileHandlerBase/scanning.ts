@@ -1,3 +1,4 @@
+import { isLocalDatabaseReadError } from "@lib/common/LSError";
 import { withFileEventPaths } from "./locking";
 import {
     getProvenancePath,
@@ -26,13 +27,16 @@ import type { FileHandlerContext } from "./context";
  * @param ctx - The captured services, per-instance state, and dynamic host seams.
  * @param info - The supplied file observation or path.
  * @param expected - The database metadata expected by this scan.
+ * @param propagateLocalReadError - Let the scan distinguish local database read failures from an unproven hint.
  * @returns Whether the scan may skip this unchanged metadata observation.
- * @remarks The scan acquires the document lock before certifying evidence. It writes no document revision or storage content; inspection failures return false.
+ * @remarks Acquires the document lock for the inspection. Leaves document revisions, storage content, and provenance intact.
+ * @throws A local database read failure when the caller opts in. Other inspection failures return false.
  */
 export async function canSkipUnchangedFile(
     ctx: FileHandlerContext,
     info: UXFileInfoStub,
-    expected: MetaEntry
+    expected: MetaEntry,
+    propagateLocalReadError = false
 ): Promise<boolean> {
     const path = getStoragePathFromUXFileInfo(info);
     const provenance = ctx.provenance;
@@ -59,6 +63,9 @@ export async function canSkipUnchangedFile(
             );
         });
     } catch (error) {
+        if (propagateLocalReadError && isLocalDatabaseReadError(error)) {
+            throw error;
+        }
         ctx.host.log(`Could not inspect unchanged file metadata for ${path}`, LOG_LEVEL_VERBOSE);
         ctx.host.log(error, LOG_LEVEL_VERBOSE);
         return false;
@@ -71,13 +78,17 @@ export async function canSkipUnchangedFile(
  * @param ctx - The captured services, per-instance state, and dynamic host seams.
  * @param info - The supplied file observation or path.
  * @param expectedRevision - The exact revision the scan expects to remain current.
+ * @param propagateLocalReadError - Let the scan distinguish local database read failures from an unproven revision.
  * @returns Whether the exact still-current revision was recorded without writing file content.
- * @remarks The scan acquires the document lock before certifying evidence and may retrieve missing Chunks through the settings-controlled path. It writes no Metadata revision or storage content; inspection failures return false.
+ * @remarks Acquires the document lock. Missing Chunks follow the configured retrieval policy.
+ * Records only provenance, after verifying that the local observation and live revision remain current.
+ * @throws A local database read failure when the caller opts in. Other inspection or store failures return false.
  */
 export async function tryRecordUntrackedFileRevision(
     ctx: FileHandlerContext,
     info: UXFileInfoStub | UXFileInfo,
-    expectedRevision: string
+    expectedRevision: string,
+    propagateLocalReadError = false
 ): Promise<boolean> {
     if (!ctx.provenance || !expectedRevision) return false;
     const path = getStoragePathFromUXFileInfo(info);
@@ -114,9 +125,12 @@ export async function tryRecordUntrackedFileRevision(
             });
             return true;
         });
-    } catch (ex) {
+    } catch (error) {
+        if (propagateLocalReadError && isLocalDatabaseReadError(error)) {
+            throw error;
+        }
         ctx.host.log(`Could not record unchanged file provenance for ${path}`, LOG_LEVEL_VERBOSE);
-        ctx.host.log(ex, LOG_LEVEL_VERBOSE);
+        ctx.host.log(error, LOG_LEVEL_VERBOSE);
         return false;
     }
 }

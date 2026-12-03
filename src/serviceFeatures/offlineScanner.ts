@@ -3,12 +3,13 @@ import { isRemediationModeActive } from "@lib/common/utils";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils";
 import { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
-import type { VaultScanOptions, VaultScanResult } from "@lib/services/base/VaultScanResult";
-import { collectDeletedFiles } from "./offlineScanner/metadata";
-import { synchroniseAllFilesBetweenDBandStorage } from "./offlineScanner/scan";
+import { isVaultScanCompleted, type VaultScanOptions, type VaultScanResult } from "@lib/services/base/VaultScanResult";
+import { collectDeletedFilesWithRunner } from "./offlineScanner/metadata";
+import { runOfflineScan, type ScanAttemptContext } from "./offlineScanner/database";
+import { synchroniseFilePairs } from "./offlineScanner/scan";
 import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
 
-export { VaultScanResults } from "@lib/services/base/VaultScanResult";
+export { isVaultScanCompleted, VaultScanResults } from "@lib/services/base/VaultScanResult";
 export type { VaultScanResult } from "@lib/services/base/VaultScanResult";
 export {
     FilePairProcessResults,
@@ -48,12 +49,8 @@ export {
     updateToStorage,
     syncStorageAndDatabase,
 } from "./offlineScanner/files";
-export {
-    getFilePairState,
-    resolveFilePairAction,
-    processFilePair,
-    synchroniseAllFilesBetweenDBandStorage,
-} from "./offlineScanner/scan";
+export { getFilePairState, resolveFilePairAction, processFilePair } from "./offlineScanner/scan.filePair";
+export { synchroniseAllFilesBetweenDBandStorage } from "./offlineScanner/scan";
 
 /**
  * Check configuration, suspension, and remediation policy before a full scan.
@@ -131,9 +128,10 @@ export function normaliseFullScanOptions(
  * @param host Services container
  * @param log Logging function
  * @param errorManager Error manager
- * @param showingNoticeOrOptions Full-scan options, or the legacy notice flag
- * @param ignoreSuspending Legacy suspension flag used with the notice flag
- * @returns The scan outcome, including accepted individual file failures
+ * @param options - Scan policy, including suspension, freshness, and partial failure handling.
+ * @returns The aggregate scan outcome, including accepted individual file failures.
+ * @remarks Policy blockers remain visible through the unresolved error manager. After admission, the scan
+ * waits for database readiness and can repeat collection once after recovery of the same selection.
  */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -141,6 +139,7 @@ export async function performFullScan(
     errorManager: UnresolvedErrorManager,
     options?: Partial<FullScanOptions>
 ): Promise<VaultScanResult>;
+/** Run the same full scan using the legacy notice and suspension flags. */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
@@ -162,30 +161,50 @@ export async function performFullScan(
     if (!canProceedScan(host, errorManager, log, showingNotice, shouldIgnoreSuspending)) {
         return false;
     }
+    return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, options, attempt));
+}
+
+/**
+ * Restore persisted events, expire old deletion history, and reconcile one attempt's files.
+ * @remarks The caller holds the scan lock. Recheck readiness before each database stage and before writing
+ * the initialisation marker or reporting completion. An interrupted attempt never reaches later stages.
+ */
+async function scanFullVault(
+    host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
+    log: LogFunction,
+    options: FullScanOptions,
+    attempt: ScanAttemptContext
+): Promise<VaultScanResult> {
+    const { runOnDatabase } = attempt;
+    const showingNotice = options.showingNotice ?? false;
     log("Opening the key-value database", LOG_LEVEL_VERBOSE);
-    const isInitialized = (await host.services.keyValueDB.kvDB.get("initialized")) || false;
+    const { kvDB } = attempt.fileStatus;
+    const isInitialized = (await kvDB.get("initialized")) || false;
 
     if (showingNotice) {
-        log("Initializing", LOG_LEVEL_NOTICE, "syncAll");
+        log("Initialising", LOG_LEVEL_NOTICE, "syncAll");
     }
     if (isInitialized) {
         log("Restoring storage state", LOG_LEVEL_VERBOSE);
-        await host.serviceModules.storageAccess.restoreState();
+        await runOnDatabase(() => host.serviceModules.storageAccess.restoreState());
     }
 
-    log("Initialize and checking database files");
+    log("Initialising and checking database files");
     log("Checking deleted files");
-    await collectDeletedFiles(host, log);
-    const scanResult = await synchroniseAllFilesBetweenDBandStorage(host, log, errorManager, options);
+    await runOnDatabase(() => collectDeletedFilesWithRunner(host, log, runOnDatabase));
+    const outcome = await synchroniseFilePairs(host, log, options, attempt);
 
-    log("Initialized, NOW TRACKING!");
     if (!isInitialized) {
-        await host.services.keyValueDB.kvDB.set("initialized", true);
+        await runOnDatabase(() => kvDB.set("initialized", true));
     }
-    if (showingNotice) {
-        log("Initialize done!", LOG_LEVEL_NOTICE, "syncAll");
-    }
-    return scanResult;
+    return await runOnDatabase(() => {
+        outcome.report();
+        log("Initialised, now tracking files.", LOG_LEVEL_VERBOSE);
+        if (showingNotice && isVaultScanCompleted(outcome.result)) {
+            log("Initialisation complete.", LOG_LEVEL_NOTICE, "syncAll");
+        }
+        return outcome.result;
+    });
 }
 
 /**

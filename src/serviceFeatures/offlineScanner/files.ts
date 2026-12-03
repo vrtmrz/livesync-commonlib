@@ -22,6 +22,7 @@ import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IServiceHub } from "@lib/services/base/IService";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { VaultScanOptions } from "@lib/services/base/VaultScanResult";
+import { ScanInterruptedError, type ReportScanReadFailure, type ScanFileOperations } from "./database";
 import { inspectMetadataDocumentIdentity } from "./metadata";
 import { getPathFromEntry, convertCase } from "./paths";
 import { FilePairProcessResults, MetadataDocumentIdentityStatuses, type FilePairProcessResult } from "./types";
@@ -43,13 +44,27 @@ function shouldCheckFilenameCaseBeforeFreshness(
     );
 }
 
-/** Finalise one selected scan reflection, including failures which reject. */
+/**
+ * Reconciliation policy and the operations supplied for an admitted scan file.
+ */
+type FileReconciliationContext = {
+    options: VaultScanOptions | undefined;
+    scan?: Omit<ScanFileOperations, "isOwnerCurrent">;
+};
+
+/**
+ * Run one reflection and route any rejection to the applicable failure handlers.
+ * @remarks Offer the read failure to the database owner before awaiting the caller's reflection-failure hook.
+ * @throws A rejection from the caller's reflection-failure hook propagates as a separate failure.
+ */
 async function reflectScannedEntry(
     host: NecessaryServices<never, "fileHandler">,
+    log: LogFunction,
     entry: MetaEntry,
     file: UXFileInfoStub | FilePath | null,
     force: boolean,
-    options?: VaultScanOptions
+    options?: VaultScanOptions,
+    reportReadFailure?: ReportScanReadFailure
 ): Promise<FilePairProcessResult> {
     const target = entry._rev ? { documentId: entry._id, revision: entry._rev } : undefined;
     try {
@@ -61,6 +76,10 @@ async function reflectScannedEntry(
         );
         return isReflectionCompleted(result) ? FilePairProcessResults.COMPLETED : FilePairProcessResults.SKIPPED;
     } catch (error) {
+        if (reportReadFailure) {
+            reportReadFailure(error);
+            log(error, LOG_LEVEL_VERBOSE);
+        }
         // The owner notification is awaited after the reflection operation fails.
         // Its rejection must remain a persistence failure, not another read failure.
         if (target && options?.onReflectionFailed) {
@@ -84,6 +103,21 @@ export async function syncFileBetweenDBandStorage(
     doc: MetaEntry,
     scanOptions?: VaultScanOptions
 ): Promise<FilePairProcessResult> {
+    return await syncFileWithContext(host, log, file, doc, { options: scanOptions });
+}
+
+/**
+ * Choose the reconciliation direction for an admitted file using freshness and filename spelling.
+ * @remarks Equal-time files can require multiple document operations. Their follow-up operations recheck readiness.
+ */
+async function syncFileWithContext(
+    host: NecessaryServices<"setting" | "vault" | "path", "storageAccess" | "fileHandler">,
+    log: LogFunction,
+    file: UXFileInfoStub,
+    doc: MetaEntry,
+    context: FileReconciliationContext
+): Promise<FilePairProcessResult> {
+    const { options, scan } = context;
     const docPath = getPathFromEntry(host, doc);
     if (!doc) {
         throw new Error(`Missing doc:${docPath}`);
@@ -113,14 +147,22 @@ export async function syncFileBetweenDBandStorage(
             ) {
                 log("STORAGE <- DB :" + docPath);
                 const observed = compareFilename ? file : stripAllPrefixes(docPath);
-                const reflection = await reflectScannedEntry(host, doc, observed, false, scanOptions);
+                const reflection = await reflectScannedEntry(
+                    host,
+                    log,
+                    doc,
+                    observed,
+                    false,
+                    options,
+                    scan?.reportReadFailure
+                );
                 if (reflection === FilePairProcessResults.COMPLETED) {
                     host.services.context.events.emitEvent("event-file-changed", {
                         file: file.path,
                         automated: true,
                     });
                 } else if (reflection === FilePairProcessResults.FAILED) {
-                    log(`STORAGE <- DB : Cloud not read ${file.path}, possibly deleted`, LOG_LEVEL_NOTICE);
+                    log(`STORAGE <- DB : Could not read ${file.path}`, scan?.failureLogLevel ?? LOG_LEVEL_NOTICE);
                 }
                 return reflection;
             } else {
@@ -141,35 +183,59 @@ export async function syncFileBetweenDBandStorage(
                 );
                 return FilePairProcessResults.SKIPPED;
             }
-            if (
-                scanOptions?.strictContentCheck === false &&
-                (await host.serviceModules.fileHandler.canSkipUnchangedFile?.(file, doc))
-            ) {
-                log(
-                    `STORAGE ? DB : ${file.path} skipped using unchanged storage and revision metadata`,
-                    LOG_LEVEL_DEBUG
-                );
-                return FilePairProcessResults.SKIPPED;
-            }
-            if (doc._rev && (await host.serviceModules.fileHandler.tryRecordUntrackedFileRevision(file, doc._rev))) {
-                log("STORAGE == DB :" + file.path, LOG_LEVEL_DEBUG);
-                return FilePairProcessResults.COMPLETED;
-            }
-            log("STORAGE ? DB :" + file.path + " Checking content", LOG_LEVEL_DEBUG);
-            try {
-                return (await host.serviceModules.fileHandler.storeFileToDB(file, false, false, {
-                    revalidateStorage: true,
-                }))
-                    ? FilePairProcessResults.COMPLETED
-                    : FilePairProcessResults.FAILED;
-            } catch (error) {
-                log(`STORAGE ? DB : Could not reconcile ${file.path}`, LOG_LEVEL_NOTICE);
-                log(error, LOG_LEVEL_VERBOSE);
-                return FilePairProcessResults.FAILED;
-            }
+            return await reconcileEqualTimeFiles(host, log, file, doc, context);
         default:
             log("STORAGE ?? DB :" + file.path + " Something got weird");
             return FilePairProcessResults.FAILED;
+    }
+}
+
+/**
+ * Check unchanged Metadata, then try recording provenance or comparing and saving content.
+ * @remarks Each document operation releases its own lock. During a scan, verify readiness before the next operation.
+ * A verified Metadata read can also qualify the scanner to report another local read failure.
+ * @throws A scan interruption or a local database read failure from the earlier inspection steps.
+ */
+async function reconcileEqualTimeFiles(
+    host: NecessaryServices<never, "fileHandler">,
+    log: LogFunction,
+    file: UXFileInfoStub,
+    doc: MetaEntry,
+    { options, scan }: FileReconciliationContext
+): Promise<FilePairProcessResult> {
+    const handler = host.serviceModules.fileHandler;
+    const reportLocalReadError: [] | [true] = scan ? [true] : [];
+    if (
+        options?.strictContentCheck === false &&
+        (await handler.canSkipUnchangedFile?.(file, doc, ...reportLocalReadError))
+    ) {
+        scan?.recordVerifiedMetadata?.();
+        log(`STORAGE ? DB : ${file.path} skipped using unchanged storage and revision metadata`, LOG_LEVEL_DEBUG);
+        return FilePairProcessResults.SKIPPED;
+    }
+
+    // Check the connection again after the previous operation has released its file lock.
+    if (doc._rev) {
+        const record = () => handler.tryRecordUntrackedFileRevision(file, doc._rev!, ...reportLocalReadError);
+        if (await (scan ? scan.runOnDatabase(record) : record())) {
+            log("STORAGE == DB :" + file.path, LOG_LEVEL_DEBUG);
+            return FilePairProcessResults.COMPLETED;
+        }
+    }
+    log("STORAGE ? DB :" + file.path + " Checking content", LOG_LEVEL_DEBUG);
+    try {
+        const store = () => handler.storeFileToDB(file, false, false, { revalidateStorage: true });
+        return (await (scan ? scan.runOnDatabase(store) : store()))
+            ? FilePairProcessResults.COMPLETED
+            : FilePairProcessResults.FAILED;
+    } catch (error) {
+        if (error instanceof ScanInterruptedError) {
+            throw error;
+        }
+        scan?.reportReadFailure(error);
+        log(`STORAGE ? DB : Could not reconcile ${file.path}`, scan?.failureLogLevel ?? LOG_LEVEL_NOTICE);
+        log(error, LOG_LEVEL_VERBOSE);
+        return FilePairProcessResults.FAILED;
     }
 }
 
@@ -321,6 +387,20 @@ export async function updateToStorage(
     w: MetaEntry,
     scanOptions?: VaultScanOptions
 ): Promise<FilePairProcessResult> {
+    return await updateToStorageWithContext(host, log, logLevel, w, { options: scanOptions });
+}
+
+/**
+ * Reflect an admitted database-only entry into storage using the scan's failure handling.
+ * @returns The reflection outcome. A failed reflection leaves the path eligible for a later scan.
+ */
+export async function updateToStorageWithContext(
+    host: NecessaryServices<"vault" | "path", "fileHandler">,
+    log: LogFunction,
+    logLevel: LOG_LEVEL,
+    w: MetaEntry,
+    { options, scan }: FileReconciliationContext
+): Promise<FilePairProcessResult> {
     // Exists in database but not in storage.
     const path = getPathFromEntry(host, w);
     if (w && !(w.deleted || w._deleted)) {
@@ -330,7 +410,7 @@ export async function updateToStorage(
                 log(`UPDATE STORAGE: ${path} has conflicts. skipped (x)`, LOG_LEVEL_INFO);
                 return FilePairProcessResults.SKIPPED;
             }
-            const reflected = await reflectScannedEntry(host, w, null, true, scanOptions);
+            const reflected = await reflectScannedEntry(host, log, w, null, true, options, scan?.reportReadFailure);
             // Keep a failed reflection retryable. Treating it as success would let
             // the caller persist the database mtime as a locally observed file and
             // a later newer-wins scan could misclassify the missing file as deleted.
@@ -364,13 +444,28 @@ export async function syncStorageAndDatabase(
     doc: MetaEntry,
     scanOptions?: VaultScanOptions
 ): Promise<FilePairProcessResult> {
+    return await syncStorageAndDatabaseWithContext(host, log, file, logLevel, doc, { options: scanOptions });
+}
+
+/**
+ * Check eligibility and reconcile an admitted storage file and its database entry.
+ * @remarks The context supplies the scan's readiness and per-file failure handling when called from a full scan.
+ */
+export async function syncStorageAndDatabaseWithContext(
+    host: NecessaryServices<"setting" | "vault" | "path", "storageAccess" | "fileHandler">,
+    log: LogFunction,
+    file: UXFileInfoStub,
+    logLevel: LOG_LEVEL,
+    doc: MetaEntry,
+    context: FileReconciliationContext
+): Promise<FilePairProcessResult> {
     // Prevent applying the conflicted state to the storage.
     if ((doc._conflicts?.length ?? 0) > 0) {
         log(`SYNC DATABASE AND STORAGE: ${file.path} has conflicts. skipped`, LOG_LEVEL_INFO);
         return FilePairProcessResults.SKIPPED;
     }
     if (!host.services.vault.isFileSizeTooLarge(file.stat.size) && !host.services.vault.isFileSizeTooLarge(doc.size)) {
-        return await syncFileBetweenDBandStorage(host, log, file, doc, scanOptions);
+        return await syncFileWithContext(host, log, file, doc, context);
     } else {
         log(
             `SYNC DATABASE AND STORAGE: ${getPathFromEntry(host, doc)} has been skipped due to file size exceeding the limit`,

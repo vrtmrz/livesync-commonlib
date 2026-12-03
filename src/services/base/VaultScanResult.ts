@@ -24,3 +24,12 @@ export interface VaultScanOptions {
 }
 
 export type VaultScanResult = (typeof VaultScanResults)[keyof typeof VaultScanResults];
+
+/**
+ * Test whether the Vault scan fully completed.
+ * @param result - The aggregate outcome returned by the scanner.
+ * @returns True only for `COMPLETED`, when all required scan work succeeded.
+ */
+export function isVaultScanCompleted(result: VaultScanResult): result is typeof VaultScanResults.COMPLETED {
+    return result === VaultScanResults.COMPLETED;
+}

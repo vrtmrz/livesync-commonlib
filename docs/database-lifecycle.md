@@ -13,6 +13,7 @@ Publication note: this contract, including connection recovery, is available in
 [Commonlib 0.6.0](https://github.com/vrtmrz/livesync-commonlib/releases/tag/0.6.0).
 The reviewed-version fields above retain their historical baseline. Downstream adoption and runtime evidence are tracked separately in
 [maintained-host evidence](proven-in-use.md).
+The consumer readiness gate described below is unreleased.
 
 ## Identities
 
@@ -51,6 +52,16 @@ Readiness is not one state. The current implementation exposes the following dis
 | `AppLifecycleService.onReady()`                | A host dispatches its plug-in or application lifecycle notification                                                                                                              | A change to `AppLifecycleService.isReady()`; the event and the boolean readiness flag are separate compatibility surfaces                     |
 
 `LiveSyncLocalDB.isReady` is cleared before an explicit close or reset, and by the PouchDB `closed` event. `AppLifecycleService.isReady()` is cleared when ordinary initialisation or a local fetch or rebuild begins. It remains clear when opening the settings-selected database or any later required completion phase fails.
+
+### Consumer readiness
+
+Consumers which start local work in batches can capture the selected database with `database.readiness.capture()`. Use that reference's `runWhenReady(operation)` at each point where the consumer starts local database work. It starts the operation once the selected physical database has completed initialisation and any host hold has cleared. The result carries the operation's value on admission, or `{ ready: false }` when the operation was not started. The operation can still fail and its errors propagate.
+
+Repeated captures return the same reference until an explicit open, reset, close, or shutdown invalidates the selection. Use `isCurrent()` to check whether an operation that already started can still publish its results. A recovery can replace the physical connection while the reference stays current. Consumers that depend on reads from one physical connection also check `localDatabaseDirect`.
+
+A host can call `database.readiness.hold()` when it becomes unavailable and `database.readiness.resume(check)` when it can inspect the connection. Concurrent resumes share the current check or the result of an explicit open or reset already in progress. If the host holds again during a check, consumers wait for the next check. The check receives a function to verify that it is still current before proceeding. Shutdown can call `database.readiness.stop()` before its final flush and physical close. Database lifecycle handlers use the physical database they are preparing directly.
+
+A host performing an explicit manual deletion can call `resetDatabase({ cancelPendingUse: true })`. Consumers already waiting for a foreground check, open, or reset receive an unavailable result as soon as the deletion is requested. The physical reset waits for the lifecycle lock and applies only to the selected database. Subsequent initialisation can establish readiness again.
 
 `EVENT_APPLICATION_READY` is emitted only when `markIsReady()` changes the flag, after the flag is set, so every initialisation, fetch, or rebuild which establishes readiness emits it once. Clearing readiness emits nothing, and a fetch finalised in remediation mode emits nothing because it does not establish readiness. A host which holds work until the application is ready, such as applying received documents, can continue that work from this event; nothing else signals the transition, and `AppLifecycleService.onReady()` is a separate host notification.
 

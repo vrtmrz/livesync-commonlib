@@ -1,5 +1,14 @@
 import { withLock } from "octagonal-wheels/concurrency/lock";
-import type { IDatabaseService, IPathService, IVaultService, openDatabaseParameters } from "./IService";
+import type {
+    DatabaseRecoveryOptions,
+    DatabaseResetOptions,
+    DatabaseReadinessGate,
+    IDatabaseService,
+    IPathService,
+    IVaultService,
+    openDatabaseParameters,
+} from "./IService";
+import { DatabaseUseNotifier } from "./DatabaseUseNotifier";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
 import { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
 import { handlers } from "@lib/services/lib/HandlerUtils";
@@ -45,6 +54,16 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     private readonly databaseLock = Symbol("local-database-lifecycle");
     private closingRequested = false;
     private databaseSelection: DatabaseSelection | undefined;
+    private readonly readinessNotifier = new DatabaseUseNotifier({
+        isClosing: () => this.closingRequested,
+        isReady: () => this.isDatabaseReady(),
+        isSelectionCurrent: () => !this.databaseSelection || this.isSelectedDatabase(this.databaseSelection),
+        reportCheckError: (error) => this._log(error, LOG_LEVEL_VERBOSE),
+    });
+    /**
+     * Expose consumer readiness while keeping physical lifecycle operations in this service.
+     */
+    readonly readiness: DatabaseReadinessGate = this.readinessNotifier;
 
     /** Observes a failed local operation; handlers must not retry that operation. */
     readonly onLocalDatabaseError = handlers<IDatabaseService>().allSettled("onLocalDatabaseError");
@@ -115,17 +134,47 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         return current.name === selection.name && current.options.adapter === selection.options.adapter;
     }
 
+    /**
+     * Open and initialise the settings-selected local database under the lifecycle lock.
+     * @remarks An explicit open replacing a selection retires the previous consumer reference.
+     */
     async openDatabase(params: openDatabaseParameters): Promise<boolean> {
-        return await withLock(this.databaseLock, async () => {
-            this.closingRequested = false;
-            return await this.openDatabaseUnlocked(params);
-        });
+        if (this.databaseSelection || this.readinessNotifier.hasTransition || this.closingRequested) {
+            this.readinessNotifier.invalidate();
+        }
+        const use = this.readiness.capture();
+        return await this.readinessNotifier.trackTransition("explicit", () =>
+            withLock(this.databaseLock, async () => {
+                if (use.isCurrent()) {
+                    this.closingRequested = false;
+                }
+                return await this.openDatabaseUnlocked(params);
+            })
+        );
     }
 
-    /** Replace only the failed lifetime; a queued duplicate cannot close its replacement. */
-    async reopenDatabase(database: LiveSyncLocalDB, params: openDatabaseParameters): Promise<boolean> {
+    /**
+     * Replace the failed physical owner while preserving the current logical selection.
+     * @param database - The failed owner to replace if it is still current.
+     * @param params - Services used to initialise the replacement owner.
+     * @param options - Host recovery hooks and the active foreground check.
+     * @returns True once recovery has reopened and initialised the database. A stale request returns false.
+     * @remarks Recheck ownership after the host's prepare hook, since a queued lifecycle request may have retired it.
+     */
+    async reopenDatabase(
+        database: LiveSyncLocalDB,
+        params: openDatabaseParameters,
+        options: DatabaseRecoveryOptions = {}
+    ): Promise<boolean> {
+        const use = this.readiness.capture();
+        const isCurrent = () =>
+            !this.closingRequested &&
+            !this.readinessNotifier.isStopped &&
+            use.isCurrent() &&
+            this._localDatabase === database &&
+            options.isCurrent?.() !== false;
         return await withLock(this.databaseLock, async () => {
-            if (this.closingRequested || this._localDatabase !== database) {
+            if (!isCurrent()) {
                 return false;
             }
             const selection = this.databaseSelection;
@@ -135,15 +184,18 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             database.isReady = false;
             database.stopReads();
             if (
+                options.prepareForRecovery !== false &&
                 params.databaseEvents?.onBeforeDatabaseRecovery &&
                 !(await params.databaseEvents.onBeforeDatabaseRecovery())
             ) {
                 return false;
             }
-            if (this.closingRequested || this._localDatabase !== database || !this.isSelectedDatabase(selection)) {
+            if (!isCurrent() || !this.isSelectedDatabase(selection)) {
                 return false;
             }
-            return await this.openDatabaseUnlocked(params, selection);
+            return await this.readinessNotifier.trackTransition("recovery", () =>
+                this.openDatabaseUnlocked(params, selection)
+            );
         });
     }
 
@@ -160,6 +212,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /** Closing participates in the same owner lock as opening and recovery. */
     async closeDatabase(): Promise<void> {
         this.closingRequested = true;
+        this.readinessNotifier.invalidate();
         await withLock(this.databaseLock, async () => {
             const database = this._localDatabase;
             if (database) {
@@ -228,14 +281,36 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         }
     }
 
-    async resetDatabase(): Promise<boolean> {
+    /**
+     * Reset only the physical owner selected when reset was requested.
+     * @param options - Whether to release current waiters while another operation still holds the lifecycle lock.
+     * @returns False if another operation replaced the selected owner before reset could start.
+     */
+    async resetDatabase(options?: DatabaseResetOptions): Promise<boolean> {
         const selected = this._localDatabase;
-        return await withLock(this.databaseLock, () => {
-            if (this._localDatabase !== selected) {
-                return false;
+        const resetSelected = () =>
+            this._localDatabase === selected ? this.resetDatabaseUnlocked() : Promise.resolve(false);
+        if (this.readinessNotifier.hasExplicitTransition) {
+            if (options?.cancelPendingUse) {
+                // Release waiters while the lock holder retains its owner and physical result.
+                this.readinessNotifier.cancelPendingUse();
             }
-            return this.resetDatabaseUnlocked();
-        });
+            const use = this.readiness.capture();
+            return await withLock(this.databaseLock, () => {
+                if (this._localDatabase !== selected) {
+                    return false;
+                }
+                if (!use.isCurrent()) {
+                    return this.resetDatabaseUnlocked();
+                }
+                this.readinessNotifier.invalidate();
+                return this.readinessNotifier.trackTransition("explicit", resetSelected);
+            });
+        }
+        this.readinessNotifier.invalidate();
+        return await this.readinessNotifier.trackTransition("explicit", () =>
+            withLock(this.databaseLock, resetSelected)
+        );
     }
 
     private async resetDatabaseUnlocked(): Promise<boolean> {

@@ -1,3 +1,4 @@
+import type { DatabaseUse } from "@lib/services/base/IService";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS } from "@lib/common/types";
 import { TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
@@ -31,6 +32,10 @@ function fixture(present = true) {
         persisted = { ...value };
     });
     const settings = { ...DEFAULT_SETTINGS, handleFilenameCaseSensitive: true };
+    const use: DatabaseUse = {
+        isCurrent: () => true,
+        runWhenReady: async (operation) => ({ ready: true, value: await operation() }),
+    };
     const host = {
         services: {
             context: createServiceContext(),
@@ -42,6 +47,10 @@ function fixture(present = true) {
                 compareFileFreshness: () => TARGET_IS_NEW,
             },
             database: {
+                readiness: { capture: () => use },
+                get localDatabaseDirect() {
+                    return this.localDatabase;
+                },
                 localDatabase: {
                     findAllNormalDocs: async function* () {
                         yield* docs;
