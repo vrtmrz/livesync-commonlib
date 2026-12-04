@@ -1,3 +1,4 @@
+import { assertGCTransferUnlocked } from "../../GC/generationAdmission.ts";
 import type { GcLocalBinding } from "../../GC/localBinding.ts";
 import type PouchDB from "pouchdb-core";
 import {
@@ -21,11 +22,16 @@ import { haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict.t
 import { matchesRevisionIdentity } from "@lib/pouchdb/revisionIdentity.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
-import { canServiceGCRepairs, GcAdmissionChangedError, isSameGCAdmission, type GCTransferAdmission } from "./transferAdmission.ts";
+import {
+    canServiceGCRepairs,
+    GcAdmissionChangedError,
+    isSameGCAdmission,
+    type GCTransferAdmission,
+} from "./transferAdmission.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./chunkRepair.ts";
 import { settleGcChunkRevisions } from "./outgoingReplication.chunkTransition.ts";
 import { readGcGenerationResult, type GcDeletion } from "./generation.ts";
-import { planGcGeneration, readGcLocalState, writeGcLocalState } from "./generationState.ts";
+import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalState } from "./generationState.ts";
 import type { createVaultRemoteLocalDocuments } from "../remoteLocalDocument.ts";
 
 type Db = PouchDB.Database<EntryDoc>;
@@ -307,29 +313,22 @@ type GcTransferOptions = {
     withLocalGCTransition<T>(operation: () => Promise<T>): Promise<T>;
 };
 
-/** Verify and apply the local position before starting ordinary PouchDB replication. */
-export async function prepareGcTransfer(
+async function applyGCPositionTransition(
     setting: RemoteDBSettings,
     local: GcTransferLocal,
     remote: Db,
+    admission: GCTransferAdmission,
     {
         readLocalMergeSettings,
         readAdmission,
         resultPages,
-        serviceRepairs,
         requestRepair,
         checkActive,
         withLocalGCTransition,
-    }: GcTransferOptions
-): Promise<{ target: Db; controlRevision: string | null; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
-    const { read: readLocal } = local;
-    checkActive();
-    let admission = await readAdmission();
-    if (canServiceGCRepairs(admission) && (await serviceRepairs(admission.binding))) {
-        checkActive();
-        admission = await readAdmission();
-    }
+    }: Omit<GcTransferOptions, "serviceRepairs">
+): Promise<GcLocalState> {
     const { binding, authority } = admission;
+    const { read: readLocal } = local;
     const assertCurrent = async () => {
         checkActive();
         const current = await readAdmission();
@@ -338,8 +337,97 @@ export async function prepareGcTransfer(
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
         }
     };
-    const readPosition = () => readLocal((pouch) => readGcLocalState(pouch, binding));
-    let state = await readPosition();
+    return await withLocalGCTransition(async () => {
+        await assertCurrent();
+        const previous = await readLocal((pouch) => readGcLocalState(pouch, binding));
+        checkActive();
+        const transition = planGcGeneration(authority, binding, previous);
+        if (transition.kind === "current" && previous?.rechecks.size === 0) {
+            return previous;
+        }
+        if (transition.kind === "unconfigured") {
+            throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
+        }
+
+        let lastAppliedGC = previous?.lastAppliedGC ?? 0;
+        const deletionRevs = new Map(previous?.rechecks);
+        if (transition.kind === "catch-up") {
+            const deletions = await readGcGenerationResult(
+                (id) => {
+                    checkActive();
+                    return resultPages.read(id);
+                },
+                binding.remoteId,
+                transition.control
+            );
+            for (const { id, rev } of deletions) {
+                deletionRevs.set(id, rev);
+            }
+            lastAppliedGC = transition.control.completedGeneration;
+        }
+        if (deletionRevs.size > 0) {
+            const references = await scanLocalGcReferences(
+                readLocal,
+                deletionRevs,
+                readLocalMergeSettings,
+                checkActive
+            );
+            await assertCurrent();
+            const verifyChunk = createGcChunkVerifier(setting, local.managers.hashManager);
+            await reconcileGcChunks(remote, deletionRevs, references, {
+                readLocalChunk: async (id) =>
+                    (await readLocalGcChunk(readLocal, id, deletionRevs.get(id))) ||
+                    local.managers.chunkManager.getCachedChunk(id),
+                verifyChunk,
+                requestRepair: (deletion) => {
+                    checkActive();
+                    return requestRepair(binding, deletion);
+                },
+                checkActive,
+            });
+            try {
+                await settleGcChunkRevisions(
+                    local.db,
+                    readLocal,
+                    remote,
+                    [...deletionRevs].map(([id, rev]) => ({ id, rev })),
+                    references,
+                    { verifyChunk, checkActive }
+                );
+            } finally {
+                local.managers.chunkManager.clearCaches();
+            }
+        }
+
+        await assertCurrent();
+        const applied = await writeGcLocalState(local.db, binding, previous, { lastAppliedGC, rechecks: new Map() });
+        await assertCurrent();
+        return applied;
+    });
+}
+
+/** Verify and apply the local position before starting ordinary PouchDB replication. */
+export async function prepareGcTransfer(
+    setting: RemoteDBSettings,
+    local: GcTransferLocal,
+    remote: Db,
+    options: GcTransferOptions
+): Promise<{ target: Db; controlRevision: string | null; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
+    const { readAdmission, serviceRepairs, checkActive } = options;
+    const readOpenAdmission = async () => {
+        checkActive();
+        const admission = await readAdmission();
+        checkActive();
+        assertGCTransferUnlocked(admission.authority.gc);
+        return admission;
+    };
+    let admission = await readOpenAdmission();
+    if (canServiceGCRepairs(admission) && (await serviceRepairs(admission.binding))) {
+        admission = await readOpenAdmission();
+    }
+    const { binding, authority } = admission;
+    const { read: readLocal } = local;
+    let state = await readLocal((pouch) => readGcLocalState(pouch, binding));
     checkActive();
     const plan = planGcGeneration(authority, binding, state);
     if (plan.kind === "unconfigured") {
@@ -347,68 +435,7 @@ export async function prepareGcTransfer(
     }
 
     if (plan.kind !== "current" || state?.rechecks.size) {
-        state = await withLocalGCTransition(async () => {
-            await assertCurrent();
-            const previous = await readPosition();
-            checkActive();
-            const transition = planGcGeneration(authority, binding, previous);
-            if (transition.kind === "current" && previous?.rechecks.size === 0) {
-                return previous;
-            }
-            if (transition.kind === "unconfigured") {
-                throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
-            }
-
-            let lastAppliedGC = previous?.lastAppliedGC ?? 0;
-            const deletionRevs = new Map(previous?.rechecks);
-            if (transition.kind === "catch-up") {
-                const deletions = await readGcGenerationResult(
-                    (id) => {
-                        checkActive();
-                        return resultPages.read(id);
-                    },
-                    binding.remoteId,
-                    transition.control
-                );
-                for (const { id, rev } of deletions) {
-                    deletionRevs.set(id, rev);
-                }
-                lastAppliedGC = transition.control.completedGeneration;
-            }
-            if (deletionRevs.size > 0) {
-                const references = await scanLocalGcReferences(readLocal, deletionRevs, readLocalMergeSettings, checkActive);
-                await assertCurrent();
-                const verifyChunk = createGcChunkVerifier(setting, local.managers.hashManager);
-                await reconcileGcChunks(remote, deletionRevs, references, {
-                    readLocalChunk: async (id) =>
-                        (await readLocalGcChunk(readLocal, id, deletionRevs.get(id))) ||
-                        local.managers.chunkManager.getCachedChunk(id),
-                    verifyChunk,
-                    requestRepair: (deletion) => {
-                        checkActive();
-                        return requestRepair(binding, deletion);
-                    },
-                    checkActive,
-                });
-                try {
-                    await settleGcChunkRevisions(
-                        local.db,
-                        readLocal,
-                        remote,
-                        [...deletionRevs].map(([id, rev]) => ({ id, rev })),
-                        references,
-                        { verifyChunk, checkActive }
-                    );
-                } finally {
-                    local.managers.chunkManager.clearCaches();
-                }
-            }
-
-            await assertCurrent();
-            const applied = await writeGcLocalState(local.db, binding, previous, { lastAppliedGC, rechecks: new Map() });
-            await assertCurrent();
-            return applied;
-        });
+        state = await applyGCPositionTransition(setting, local, remote, admission, options);
     }
     if (!state) {
         throw new Error("The applied CouchDB garbage collection position is unavailable.");

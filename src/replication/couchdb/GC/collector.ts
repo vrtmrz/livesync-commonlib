@@ -2,8 +2,9 @@ import type { GcCollectorIO } from "./collector.types.ts";
 import { gcMembersWithoutAcknowledgement } from "../../GC/acknowledgement.ts";
 import { digestEntries } from "../../GC/protocolDigest.ts";
 import { parseRevisionIdentifier } from "../../../pouchdb/revisionIdentity.ts";
-import { closeSourceConflicts, selectSources } from "./collector.chunks.ts";
-import { deleteAndVerify, reconcileDeletions, requireDeleteOutcome, verifiedRecoveryCopies } from "./collector.deletions.ts";
+import { GC_MAX_COLLECTION_CANDIDATES, GC_RUN_DOCUMENT_BYTES } from "../../GC/collectionLimits.ts";
+import { requireDeleteOutcome } from "./collector.deletions.ts";
+import { executeGCDeletionPages, prepareGCDeletionPages } from "./collector.pages.ts";
 import {
     decodeAgreementMembers,
     type DeviceAgreementAuthority,
@@ -17,15 +18,7 @@ import {
     type GcGenerationControl,
     type GcOpenGenerationControl,
 } from "./generation.ts";
-import {
-    gcRunEvidenceIds,
-    readGcDeletionIntent,
-    readGcSettledDeletions,
-    stageGcDeletionIntent,
-    stageGcRunDocument,
-    stageGcSettledDeletions,
-    type GcDeletionIntent,
-} from "./collectorRun.ts";
+import { gcRunEvidenceIds, readGcDeletionIntent, readGCDeletionProgress, stageGcRunDocument } from "./collectorRun.ts";
 import {
     hasOnlyKeys,
     isDigest,
@@ -54,10 +47,7 @@ export type {
 } from "../../GC/collection.types.ts";
 
 const PLAN_PROTOCOL = "livesync-gc-plan-v1";
-/** Bound the serialised plan before publishing it as one control document. */
-const MAX_PLAN_BYTES = 1_000_000;
-/** Maximum number of candidate revisions in one recoverable control plan. */
-export const GC_MAX_COLLECTION_CANDIDATES = 100;
+export { GC_MAX_COLLECTION_CANDIDATES } from "../../GC/collectionLimits.ts";
 
 function requirePlan(condition: unknown): asserts condition {
     if (!condition) {
@@ -178,7 +168,7 @@ async function stagePlan(io: GcCollectorIO, plan: GcCollectionPlan): Promise<voi
         plan,
         digest,
     };
-    requirePlan(new TextEncoder().encode(JSON.stringify(doc)).byteLength <= MAX_PLAN_BYTES);
+    requirePlan(new TextEncoder().encode(JSON.stringify(doc)).byteLength <= GC_RUN_DOCUMENT_BYTES);
     io.checkActive?.();
     await io.writeDocument(doc);
     requirePlan(planDigest(await readGcCollectionPlan(io.readDocument, plan.remoteId, plan.runId)) === digest);
@@ -240,25 +230,13 @@ async function verifyOpenResult(
     return completedOutcome(plan, verified);
 }
 
-async function publishResult(
+/** Publish the verified result and release the remote lock in the same control update. */
+async function publishResultAndUnlock(
     io: GcCollectorIO,
     plan: GcCollectionPlan,
-    intent: GcDeletionIntent,
     revision: string,
-    deletions: readonly GcDeletion[]
+    settled: readonly GcDeletion[]
 ): Promise<GcCollectionOutcome> {
-    const byId = new Map(deletions.map((deletion) => [deletion.id, deletion]));
-    const ordered = intent.entries.flatMap(({ id }) => {
-        const deletion = byId.get(id);
-        return deletion ? [deletion] : [];
-    });
-    requireDeleteOutcome(ordered.length === deletions.length);
-    await verifiedRecoveryCopies(
-        io,
-        plan,
-        intent.entries.filter(({ id }) => byId.has(id))
-    );
-    const settled = await stageGcSettledDeletions(io, plan, intent, ordered);
     const generation = plan.precedingGeneration + 1;
     const { control, pages } = buildGcGenerationResult(plan.remoteId, generation, settled);
 
@@ -329,8 +307,7 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
         io.checkActive?.();
         const preparingRevision = await io.compareAndSwapControl(plan.controlRevision, members, preparing);
         checkNewControlRevision(plan.controlRevision, preparingRevision);
-        const sources = await selectSources(io, plan);
-        const intent = await stageGcDeletionIntent(io, plan, preparingRevision, sources);
+        const intent = await prepareGCDeletionPages(io, plan, preparingRevision);
 
         io.checkActive?.();
         const deletingRevision = await io.compareAndSwapControl(preparingRevision, members, {
@@ -338,13 +315,8 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
             state: "deleting",
         });
         checkNewControlRevision(preparingRevision, deletingRevision);
-        const ready = await closeSourceConflicts(io, sources, deletingRevision);
-        const deletions = await deleteAndVerify(
-            io,
-            intent.entries.filter(({ id }) => ready.has(id)),
-            deletingRevision
-        );
-        return await publishResult(io, plan, intent, deletingRevision, deletions);
+        const deletions = await executeGCDeletionPages(io, plan, intent, deletingRevision, false);
+        return await publishResultAndUnlock(io, plan, deletingRevision, deletions);
     } catch (error) {
         return { kind: "interrupted", runId, error };
     }
@@ -368,10 +340,10 @@ export async function resumeGcBatch(request: GcRunRequest, io: GcCollectorIO): P
             return { kind: "blocked", reason: "run-mismatch" };
         }
         const intent = await readGcDeletionIntent(io, plan);
-        const settled = await readGcSettledDeletions(io, plan, intent);
         if (current.state === "open") {
-            requireDeleteOutcome(settled);
-            return await verifyOpenResult(io, plan, authority, settled);
+            const progress = await readGCDeletionProgress(io, plan, intent);
+            requireDeleteOutcome(progress.revision && progress.through === intent.entries.length);
+            return await verifyOpenResult(io, plan, authority, progress.deletions);
         }
 
         requireDeleteOutcome(sameLockedRun(current, plan));
@@ -388,8 +360,8 @@ export async function resumeGcBatch(request: GcRunRequest, io: GcCollectorIO): P
             state: "reconciling",
         });
         checkNewControlRevision(authority.revision, next);
-        const deletions = settled ?? (await reconcileDeletions(io, plan, intent, next));
-        return await publishResult(io, plan, intent, next, deletions);
+        const deletions = await executeGCDeletionPages(io, plan, intent, next, true);
+        return await publishResultAndUnlock(io, plan, next, deletions);
     } catch (error) {
         return { kind: "interrupted", runId, error };
     }

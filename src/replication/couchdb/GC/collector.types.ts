@@ -36,4 +36,9 @@ export interface GcCollectorIO {
     checkActive?(): void;
 }
 
-export type GcDeletionIntentEntry = GcDeletion & { marker: string; bodyDigest: string };
+export type GcDeletionIntentEntry = GcDeletion & {
+    marker: string;
+    bodyDigest: string;
+    /** Exact losing leaves authorised for closure. Legacy intents did not record them. */
+    losing?: readonly string[];
+};

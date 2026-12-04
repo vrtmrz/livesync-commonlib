@@ -1,5 +1,5 @@
 import type { DeviceAgreementAuthority } from "./membership.types.ts";
-import type { GcOpenGenerationControl } from "./generation.types.ts";
+import type { GcGenerationControl, GcOpenGenerationControl } from "./generation.types.ts";
 import type { GcLocalBinding } from "./localBinding.ts";
 
 type GcGenerationPlan =
@@ -9,6 +9,15 @@ type GcGenerationPlan =
     | { kind: "catch-up"; control: GcOpenGenerationControl };
 
 type AppliedPosition = { lastAppliedGC: number; matchesBinding: boolean };
+
+/** Veto transfer using only the observed remote GC control. */
+export function assertGCTransferUnlocked(
+    control: GcGenerationControl | undefined
+): asserts control is GcOpenGenerationControl | undefined {
+    if (control && control.state !== "open") {
+        throw new Error(`CouchDB garbage collection is locked by ${control.owner} (started at ${control.started}).`);
+    }
+}
 
 /** Select the next transfer action from verified membership and the device's applied position. */
 export function planGCAdmission(
@@ -20,9 +29,7 @@ export function planGCAdmission(
         return { kind: "unconfigured" };
     }
     const gc = authority.gc;
-    if (gc && gc.state !== "open") {
-        throw new Error(`CouchDB garbage collection is locked by ${gc.owner} (started at ${gc.started}).`);
-    }
+    assertGCTransferUnlocked(gc);
 
     const member = authority.members?.find(({ deviceId }) => deviceId === binding.deviceId);
     if (authority.revision === null || member?.databaseId !== binding.databaseId) {
@@ -41,7 +48,7 @@ export function planGCAdmission(
     if (local.lastAppliedGC === completedGeneration) {
         return { kind: "current" };
     }
-    requireGCPosition(gc?.state === "open" && gc.result && local.lastAppliedGC + 1 === completedGeneration);
+    requireGCPosition(gc?.result && local.lastAppliedGC + 1 === completedGeneration);
     return { kind: "catch-up", control: gc };
 }
 

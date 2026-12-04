@@ -4,7 +4,7 @@ import { matchesRevisionIdentity } from "../../../pouchdb/revisionIdentity.ts";
 import type { GcCollectionPlan, GcSourceChunk } from "../../GC/collection.types.ts";
 import type { GcDeletion } from "../../GC/generation.types.ts";
 import { readLosingChunkRevisions, type ChunkRevisionIdentity } from "./chunkConflicts.ts";
-import type { GcCollectorIO } from "./collector.types.ts";
+import type { GcCollectorIO, GcDeletionIntentEntry } from "./collector.types.ts";
 
 export type ObservedSourceChunk = GcSourceChunk & { losing: readonly ChunkRevisionIdentity[] };
 
@@ -63,10 +63,11 @@ export function currentChunk(rows: ReadonlyMap<string, unknown>, source: GcDelet
 }
 
 /** Retain and read back eligible source bytes while the collection still owns the preparing lock. */
-export async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): Promise<ObservedSourceChunk[]> {
-    io.checkActive?.();
-    const eligible = await io.recheckCandidates(plan);
-    const candidates = plan.candidates.filter(({ id }) => eligible.has(id));
+export async function selectSources(
+    io: GcCollectorIO,
+    plan: GcCollectionPlan,
+    candidates: readonly GcDeletion[]
+): Promise<ObservedSourceChunk[]> {
     const rows = await chunkRows(io, candidates);
     const sources: GcSourceChunk[] = [];
     for (const source of candidates) {
@@ -91,21 +92,28 @@ export async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): 
 /** Close observed losers after the deleting transition and return the source IDs still eligible to delete. */
 export async function closeSourceConflicts(
     io: GcCollectorIO,
-    sources: readonly ObservedSourceChunk[],
+    sources: readonly { chunk: ObservedSourceChunk; entry: GcDeletionIntentEntry }[],
     controlRevision: string
 ): Promise<ReadonlySet<string>> {
-    const ready = new Set(sources.map(({ id }) => id));
-    const conflicted = sources.filter(({ losing }) => losing.length > 0);
+    const ready = new Set(sources.map(({ entry }) => entry.id));
+    const conflicted = sources.filter(({ chunk }) => chunk.losing.length > 0);
     if (conflicted.length === 0) {
         return ready;
     }
 
-    const before = await chunkRows(io, conflicted);
+    const before = await chunkRows(
+        io,
+        conflicted.map(({ entry }) => entry)
+    );
     const pending: ObservedSourceChunk[] = [];
-    for (const source of conflicted) {
-        const chunk = currentChunk(before, source);
-        if (chunk?.data !== source.data) {
-            ready.delete(source.id);
+    for (const { entry, chunk: source } of conflicted) {
+        const chunk = currentChunk(before, entry);
+        const authorisedLosers = entry.losing;
+        if (
+            chunk?.data !== source.data ||
+            (authorisedLosers !== undefined && chunk.losing.some(({ rev }) => !authorisedLosers.includes(rev)))
+        ) {
+            ready.delete(entry.id);
         } else if (chunk.losing.length > 0) {
             pending.push(chunk);
         }

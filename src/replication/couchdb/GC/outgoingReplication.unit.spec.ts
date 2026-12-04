@@ -19,7 +19,7 @@ async function prepare(
     binding: GcLocalBinding,
     authority: DeviceAgreementAuthority,
     local: PouchDB.Database<EntryDoc>,
-    readAuthority = async () => authority
+    overrides: Partial<Parameters<typeof prepareGcTransfer>[3]> = {}
 ) {
     const remote = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
     onTestFinished(async () => {
@@ -38,15 +38,112 @@ async function prepare(
         remote,
         {
             readLocalMergeSettings: () => DEFAULT_SETTINGS,
-            readAdmission: async () => ({ binding, authority: await readAuthority(), deviceIds: [binding.deviceId] }),
+            readAdmission: async () => ({ binding, authority, deviceIds: authority.deviceIds }),
             resultPages: { read: async () => undefined },
             serviceRepairs: async () => false,
             requestRepair: async () => {},
             checkActive: () => {},
             withLocalGCTransition: async (operation) => await operation(),
+            ...overrides,
         }
     );
 }
+
+describe("CouchDB GC transfer admission", () => {
+    it("reports the remote lock before reading the local applied position", async () => {
+        const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
+        onTestFinished(async () => {
+            await local.destroy();
+        });
+        const binding = { remoteId: "a".repeat(64), deviceId: "device-b", databaseId: await local.id() };
+        const authority: DeviceAgreementAuthority = {
+            revision: "2-control",
+            deviceIds: ["device-a", binding.deviceId],
+            members: [
+                { deviceId: "device-a", databaseId: "database-a" },
+                { deviceId: binding.deviceId, databaseId: binding.databaseId },
+            ],
+            gc: { state: "deleting", completedGeneration: 0, runId: "run", owner: "device-a", started: 100 },
+        };
+        const readLocalPosition = vi.spyOn(local, "get");
+        const serviceRepairs = vi.fn(async () => false);
+        const readResult = vi.fn(async () => undefined);
+
+        await expect(
+            prepare(binding, authority, local, { serviceRepairs, resultPages: { read: readResult } })
+        ).rejects.toThrow("locked by device-a (started at 100)");
+        expect(readLocalPosition).not.toHaveBeenCalled();
+        expect(serviceRepairs).not.toHaveBeenCalled();
+        expect(readResult).not.toHaveBeenCalled();
+    });
+
+    it("checks the refreshed lock before reading the local position after servicing repairs", async () => {
+        const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
+        onTestFinished(async () => {
+            await local.destroy();
+        });
+        const binding = { remoteId: "b".repeat(64), deviceId: "device-b", databaseId: await local.id() };
+        const deviceIds = ["device-a", binding.deviceId];
+        const open: DeviceAgreementAuthority = {
+            revision: "2-control",
+            deviceIds,
+            members: [
+                { deviceId: "device-a", databaseId: "database-a" },
+                { deviceId: binding.deviceId, databaseId: binding.databaseId },
+            ],
+            gc: { state: "open", completedGeneration: 1 },
+        };
+        const locked: DeviceAgreementAuthority = {
+            ...open,
+            revision: "3-control",
+            gc: { state: "preparing", completedGeneration: 1, runId: "run", owner: "device-a", started: 200 },
+        };
+        const readAdmission = vi.fn(async () => ({ binding, authority: locked, deviceIds }));
+        readAdmission.mockResolvedValueOnce({ binding, authority: open, deviceIds });
+        const serviceRepairs = vi.fn(async () => true);
+        const readLocalPosition = vi.spyOn(local, "get");
+
+        await expect(prepare(binding, open, local, { readAdmission, serviceRepairs })).rejects.toThrow(
+            "locked by device-a (started at 200)"
+        );
+        expect(serviceRepairs).toHaveBeenCalledOnce();
+        expect(readAdmission).toHaveBeenCalledTimes(2);
+        expect(readLocalPosition).not.toHaveBeenCalled();
+    });
+
+    it("admits an already applied generation without a second control read or a local transition", async () => {
+        const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
+        onTestFinished(async () => {
+            await local.destroy();
+        });
+        const binding = { remoteId: "c".repeat(64), deviceId: "device-c", databaseId: await local.id() };
+        await initialiseGcFreshFetchPosition(local, binding, 1, true);
+        const deviceIds = [binding.deviceId];
+        const authority: DeviceAgreementAuthority = {
+            revision: "2-control",
+            deviceIds,
+            members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
+            gc: { state: "open", completedGeneration: 1 },
+        };
+        const readAdmission = vi.fn(async () => ({ binding, authority, deviceIds }));
+        const readResult = vi.fn(async () => undefined);
+        const transitionEntered = vi.fn();
+
+        await expect(
+            prepare(binding, authority, local, {
+                readAdmission,
+                resultPages: { read: readResult },
+                withLocalGCTransition: async (operation) => {
+                    transitionEntered();
+                    return await operation();
+                },
+            })
+        ).resolves.toMatchObject({ controlRevision: authority.revision, applied: { ...binding, lastAppliedGC: 1 } });
+        expect(readAdmission).toHaveBeenCalledOnce();
+        expect(readResult).not.toHaveBeenCalled();
+        expect(transitionEntered).not.toHaveBeenCalled();
+    });
+});
 
 describe("initial CouchDB GC Head acknowledgement", () => {
     it("announces a formally enrolled G0 baseline on first sync and retry", async () => {
@@ -99,10 +196,14 @@ describe("initial CouchDB GC Head acknowledgement", () => {
             members: [{ deviceId: binding.deviceId, databaseId: binding.databaseId }],
             gc: { state: "open", completedGeneration: 0 },
         };
-        const readAuthority = vi.fn(async () => ({ ...authority, revision: "2-control" }));
-        readAuthority.mockResolvedValueOnce(authority);
+        const readAdmission = vi.fn(async () => ({
+            binding,
+            authority: { ...authority, revision: "2-control" },
+            deviceIds: authority.deviceIds,
+        }));
+        readAdmission.mockResolvedValueOnce({ binding, authority, deviceIds: authority.deviceIds });
 
-        await expect(prepare(binding, authority, local, readAuthority)).rejects.toThrow("admission has changed");
+        await expect(prepare(binding, authority, local, { readAdmission })).rejects.toThrow("admission has changed");
         await expect(readGcLocalState(local, binding)).resolves.toBeUndefined();
     });
 });
@@ -390,7 +491,7 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         await expect(prepare()).resolves.toMatchObject({ applied: { ...binding, lastAppliedGC: 1 } });
         await expect(local.get(chunk._id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
         const { rows } = await local.allDocs({ keys: [chunk._id] });
-        expect(rows[0].value).toMatchObject({ rev: priorDeletion.rev, deleted: true });
+        expect(rows[0]).toMatchObject({ value: { rev: priorDeletion.rev, deleted: true } });
         const saved = await local.put(chunk);
         await local.replicate.to(remote);
         await expect(remote.get(chunk._id)).resolves.toMatchObject({ _rev: saved.rev, data: chunk.data });

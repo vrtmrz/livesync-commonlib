@@ -15,7 +15,7 @@ import {
     type ObservedSourceChunk,
 } from "./collector.chunks.ts";
 import type { GcCollectorIO } from "./collector.types.ts";
-import { gcSourceBodyDigest, type GcDeletionIntent, type GcDeletionIntentEntry } from "./collectorRun.ts";
+import { gcSourceBodyDigest, type GcDeletionIntentEntry } from "./collectorRun.ts";
 
 /** Keep the run pending when an observation cannot settle its deletion. */
 export function requireDeleteOutcome(condition: unknown): asserts condition {
@@ -121,8 +121,22 @@ async function confirmedMarkedDeletion(
     }
 }
 
+/** Even an older in-flight write from this run cannot delete a live leaf outside its authorised revisions. */
+async function hasUnaffectedLiveChunk(
+    io: GcCollectorIO,
+    rows: ReadonlyMap<string, unknown>,
+    source: GcDeletionIntentEntry
+): Promise<boolean> {
+    const rev = currentRevision(rows, source.id);
+    if (source.losing === undefined || !rev || rev === source.rev || source.losing.includes(rev)) {
+        return false;
+    }
+    const chunk = currentChunk(rows, { id: source.id, rev });
+    return chunk !== undefined && (await io.verifyChunk(source.id, chunk.data));
+}
+
 /** Issue conditional deletions and record only confirmed tombstones for IDs with no live leaf. */
-export async function deleteAndVerify(
+async function deleteAndVerify(
     io: GcCollectorIO,
     sources: readonly GcDeletionIntentEntry[],
     revision: string
@@ -136,6 +150,9 @@ export async function deleteAndVerify(
     const verified: GcDeletion[] = [];
     for (const { deletion, source } of deletions) {
         const winner = deletedWinner(current, deletion.id);
+        if (!winner && (await hasUnaffectedLiveChunk(io, current, source))) {
+            continue;
+        }
         requireDeleteOutcome(winner);
         if (winner !== deletion.rev) {
             requireDeleteOutcome(await readMarkedDeletion(io, source, deletion.rev));
@@ -149,10 +166,7 @@ export async function deleteAndVerify(
             continue;
         }
         // A same-source conflict alone cannot settle an earlier outstanding conditional write.
-        const rev = currentRevision(current, source.id);
-        requireDeleteOutcome(rev && rev !== source.rev);
-        const chunk = currentChunk(current, { id: source.id, rev });
-        requireDeleteOutcome(chunk && (await io.verifyChunk(source.id, chunk.data)));
+        requireDeleteOutcome(await hasUnaffectedLiveChunk(io, current, source));
     }
     return verified;
 }
@@ -177,38 +191,55 @@ export async function verifiedRecoveryCopies(
     return copies;
 }
 
-/** Settle interrupted writes using their markers, recovery copies, and the current revision trees. */
-export async function reconcileDeletions(
+type GCDeletionPageContext = {
+    revision: string;
+    /** An earlier request on this page may still have taken effect. */
+    outstanding: boolean;
+    recheck?: () => Promise<ReadonlySet<string>>;
+};
+
+/** Apply or reconcile one authorised page, keeping an uncertain outstanding write under the lock. */
+export async function settleGCDeletionPage(
     io: GcCollectorIO,
     plan: GcCollectionPlan,
-    intent: GcDeletionIntent,
-    revision: string
+    entries: readonly GcDeletionIntentEntry[],
+    { revision, outstanding, recheck }: GCDeletionPageContext
 ): Promise<GcDeletion[]> {
-    const copies = await verifiedRecoveryCopies(io, plan, intent.entries);
-    const rows = await chunkRows(io, intent.entries);
+    const copies = await verifiedRecoveryCopies(io, plan, entries);
+    const rows = await chunkRows(io, entries);
     const deletions: GcDeletion[] = [];
-    const undecided: GcDeletionIntentEntry[] = [];
-    const sources: ObservedSourceChunk[] = [];
-    for (const source of intent.entries) {
-        const deletion = await confirmedMarkedDeletion(io, rows, source);
+    const sources: { chunk: ObservedSourceChunk; entry: GcDeletionIntentEntry }[] = [];
+    for (const entry of entries) {
+        const chunk = currentChunk(rows, entry);
+        if (chunk && chunk.data === copies.get(entry.id)) {
+            sources.push({ chunk, entry });
+            continue;
+        }
+        if (!outstanding) {
+            // This request has not been sent, so a changed source can be left to a later run.
+            continue;
+        }
+        const deletion = await confirmedMarkedDeletion(io, rows, entry);
         if (deletion) {
             deletions.push(deletion);
-        } else {
-            const chunk = currentChunk(rows, { id: source.id, rev: source.rev });
-            requireDeleteOutcome(chunk && chunk.data === copies.get(source.id));
-            undecided.push(source);
-            sources.push(chunk);
+            continue;
         }
+        requireDeleteOutcome(await hasUnaffectedLiveChunk(io, rows, entry));
     }
-    if (undecided.length === 0) {
+    if (sources.length === 0) {
         return deletions;
     }
 
-    // An earlier request on an unchanged source could still arrive. Keep the lock if it is now protected.
-    io.checkActive?.();
-    const eligible = await io.recheckCandidates(plan);
-    requireDeleteOutcome(undecided.every(({ id }) => eligible.has(id)));
-    const ready = await closeSourceConflicts(io, sources, revision);
-    requireDeleteOutcome(ready.size === undecided.length);
-    return deletions.concat(await deleteAndVerify(io, undecided, revision));
+    const eligible = await recheck?.();
+    const writable = eligible ? sources.filter(({ entry }) => eligible.has(entry.id)) : sources;
+    if (outstanding) {
+        // A previous request could still arrive against an unchanged revision.
+        requireDeleteOutcome(writable.length === sources.length);
+    }
+    const ready = await closeSourceConflicts(io, writable, revision);
+    if (outstanding) {
+        requireDeleteOutcome(ready.size === writable.length);
+    }
+    const pending = writable.flatMap(({ entry }) => (ready.has(entry.id) ? [entry] : []));
+    return deletions.concat(await deleteAndVerify(io, pending, revision));
 }

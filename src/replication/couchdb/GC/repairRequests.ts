@@ -1,9 +1,15 @@
+import { arrayToChunkedArray } from "octagonal-wheels/collection";
 import { digestEntries } from "../../GC/protocolDigest.ts";
 import type { DocumentID } from "@lib/common/types.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
 import type { DeviceAgreementAuthority, DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
 import { hasOnlyKeys, isDigest, isNonEmptyString, isPublication, isRecord } from "./deviceSummaryValidation.ts";
-import { GC_MAX_COLLECTION_CANDIDATES, type GcCollectionPlan } from "./collector.ts";
+import {
+    GC_COLLECTION_BATCH_SIZE,
+    GC_MAX_COLLECTION_CANDIDATES,
+    GC_RUN_DOCUMENT_BYTES,
+} from "../../GC/collectionLimits.ts";
+import type { GcCollectionPlan } from "../../GC/collection.types.ts";
 import { isGcChunkId, type GcDeletion, type GcOpenGenerationControl } from "./generation.ts";
 import {
     matchesGcRecoveryOwner,
@@ -14,7 +20,6 @@ import {
 } from "./recoveryCompletion.ts";
 
 const REQUEST_PROTOCOL = "livesync-gc-repair-v1";
-const MAX_REQUEST_BYTES = 64 * 1024;
 
 type Requester = Pick<DeviceAgreementMember, "deviceId" | "databaseId">;
 type RequestContents = Requester & {
@@ -94,7 +99,7 @@ async function readRequests(
             Array.isArray(value.deletions) &&
             value.deletions.length > 0 &&
             value.deletions.length <= GC_MAX_COLLECTION_CANDIDATES &&
-            new TextEncoder().encode(JSON.stringify(value)).byteLength <= MAX_REQUEST_BYTES
+            new TextEncoder().encode(JSON.stringify(value)).byteLength <= GC_RUN_DOCUMENT_BYTES
     );
     const deletions = (value.deletions as unknown[]).map((deletion) => {
         requireRequest(isDeletion(deletion));
@@ -182,7 +187,7 @@ export async function publishGcRepairRequest(
             digest: requestDigest(contents),
         };
         const prepared = await documents.prepare(doc);
-        requireRequest(prepared.bytes <= MAX_REQUEST_BYTES);
+        requireRequest(prepared.bytes <= GC_RUN_DOCUMENT_BYTES);
         io.checkActive?.();
         const write = await prepared.write();
         requireRequest(write.ok && write.id === id && isNonEmptyString(write.rev));
@@ -283,25 +288,30 @@ export async function settleGcRepairRequests(
             return false;
         }
         const sourceById = new Map(plan.candidates.map((source) => [source.id, source]));
-        const sources = requestedDeletions.flatMap(({ id }) => {
-            const source = sourceById.get(id);
-            return source ? [source] : [];
+        const sources = requestedDeletions.flatMap((deletion) => {
+            const source = sourceById.get(deletion.id);
+            return source ? [{ source, deletion }] : [];
         });
-        let retained: ReadonlyMap<string, unknown>;
-        try {
-            retained = await io.recovery.readRetainedChunks(plan, sources);
-        } catch {
-            return false;
-        }
-        for (const deletion of requestedDeletions) {
-            if (!retained.has(deletion.id)) {
-                continue;
-            }
-            io.checkActive?.();
+        for (const page of arrayToChunkedArray(sources, GC_COLLECTION_BATCH_SIZE)) {
+            let retained: ReadonlyMap<string, string>;
             try {
-                await restoreRequest({ ...deletion, generation: completion.generation, runId: completion.runId });
+                retained = await io.recovery.readRetainedChunks(
+                    plan,
+                    page.map(({ source }) => source)
+                );
             } catch {
-                // Continue with independent items; verify the complete snapshot below.
+                return false;
+            }
+            for (const { deletion } of page) {
+                if (!retained.has(deletion.id)) {
+                    continue;
+                }
+                io.checkActive?.();
+                try {
+                    await restoreRequest({ ...deletion, generation: completion.generation, runId: completion.runId });
+                } catch {
+                    // Continue with independent items and then verify the whole snapshot.
+                }
             }
         }
         try {
@@ -350,5 +360,12 @@ export async function serviceGcRepairRequests(
             retained.runId === completion.runId &&
             retained.resultDigest === completion.resultDigest
     );
-    await settleGcRepairRequests(io, completion, plan, deletions, authority.gc.result ? "published" : "retired", restore);
+    await settleGcRepairRequests(
+        io,
+        completion,
+        plan,
+        deletions,
+        authority.gc.result ? "published" : "retired",
+        restore
+    );
 }

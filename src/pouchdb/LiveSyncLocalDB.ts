@@ -33,6 +33,12 @@ import type { IServiceHub } from "@lib/services/base/IService.ts";
 import type { ServiceContext } from "@lib/services/base/ServiceBase.ts";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils.ts";
 
+type RangeAllDocsOptions =
+    | PouchDB.Core.AllDocsWithKeyOptions
+    | PouchDB.Core.AllDocsWithinRangeOptions
+    | PouchDB.Core.AllDocsOptions;
+type RawAllDocsOptions = RangeAllDocsOptions | PouchDB.Core.AllDocsWithKeysOptions;
+
 export const REMOTE_CHUNK_FETCHED = "remote-chunk-fetched";
 export type REMOTE_CHUNK_FETCHED = typeof REMOTE_CHUNK_FETCHED;
 declare global {
@@ -506,7 +512,7 @@ export class LiveSyncLocalDB {
             if (docs.rows.length === 0) {
                 break;
             }
-            nextKey = `${docs.rows[docs.rows.length - 1].id}`;
+            nextKey = `${docs.rows[docs.rows.length - 1].key}`;
             req = this.allDocsRaw({
                 limit: pageLimit,
                 skip: 1,
@@ -516,9 +522,8 @@ export class LiveSyncLocalDB {
                 ...opt,
             });
             for (const row of docs.rows) {
-                const doc = row.doc;
-                //@ts-ignore: non null by include_docs
-                if (!("type" in doc)) {
+                const doc = "doc" in row && row.doc;
+                if (!doc || !("type" in doc)) {
                     continue;
                 }
                 if (doc.type == "newnote" || doc.type == "plain") {
@@ -565,7 +570,9 @@ export class LiveSyncLocalDB {
             nextKey = `${docs.rows[docs.rows.length - 1].key}`;
             req = this.allDocsRaw({ limit: pageLimit, skip: 1, startkey: nextKey, endkey: endKey, ...opt });
             for (const row of docs.rows) {
-                yield row.id;
+                if ("value" in row) {
+                    yield row.id;
+                }
             }
         } while (nextKey != "");
     }
@@ -656,15 +663,25 @@ export class LiveSyncLocalDB {
         return isChunkOnlyWrite(doc) ? put() : withLocalMetadataWrite(database, put);
     }
 
-    /** Read a raw document listing with caller-wait retirement owned by this database. */
+    /** Read a raw listing. A keyed request can return a missing row with no document or revision. */
     allDocsRaw<T extends EntryDoc | DatabaseEntry>(
-        options?:
-            | PouchDB.Core.AllDocsWithKeyOptions
-            | PouchDB.Core.AllDocsWithKeysOptions
-            | PouchDB.Core.AllDocsWithinRangeOptions
-            | PouchDB.Core.AllDocsOptions
-    ): Promise<PouchDB.Core.AllDocsResponse<T>> {
-        return this.readFromDatabase((database) => database.allDocs<T>(options));
+        options: PouchDB.Core.AllDocsWithKeysOptions
+    ): Promise<PouchDB.Core.AllDocsWithKeysResponse<T>>;
+    allDocsRaw<T extends EntryDoc | DatabaseEntry>(
+        options?: RangeAllDocsOptions & { keys?: never }
+    ): Promise<PouchDB.Core.AllDocsResponse<T>>;
+    allDocsRaw<T extends EntryDoc | DatabaseEntry>(
+        options?: RawAllDocsOptions
+    ): Promise<PouchDB.Core.AllDocsWithKeysResponse<T>>;
+    allDocsRaw<T extends EntryDoc | DatabaseEntry>(
+        options?: RawAllDocsOptions
+    ): Promise<PouchDB.Core.AllDocsWithKeysResponse<T>> {
+        return this.readFromDatabase((database) => {
+            if (options && "keys" in options) {
+                return database.allDocs<T>(options);
+            }
+            return database.allDocs<T>(options);
+        });
     }
 
     bulkDocsRaw<T extends EntryDoc>(

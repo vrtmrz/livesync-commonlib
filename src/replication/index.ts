@@ -240,6 +240,6 @@ export type {
     CouchDBGcRemoveDeviceRequest,
     CouchDBGcResumeRequest,
 } from "./couchdb/GC/management.ts";
-export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/GC/collector.ts";
+export { GC_COLLECTION_BATCH_SIZE, GC_MAX_COLLECTION_CANDIDATES } from "./GC/collectionLimits.ts";
 export type { GcCancellationOutcome, GcCollectionOutcome, GcCollectionPlan } from "./couchdb/GC/collector.ts";
 export type { GcRecoverySettlement } from "./couchdb/GC/recoveryRelease.ts";

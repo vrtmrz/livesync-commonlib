@@ -1,4 +1,5 @@
 import type { GcLocalBinding } from "../../GC/localBinding.ts";
+import { GC_RUN_DOCUMENT_BYTES } from "../../GC/collectionLimits.ts";
 import type PouchDB from "pouchdb-core";
 import { EntryTypes, type DatabaseEntry, type DocumentID, type EntryDoc } from "@lib/common/types.ts";
 import { parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
@@ -226,6 +227,9 @@ function createGcCollectorIO(
         readDocument: documents.read,
         writeDocument: async (doc) => {
             const prepared = await documents.prepare({ ...doc, _id: doc._id as DocumentID });
+            if (prepared.bytes > GC_RUN_DOCUMENT_BYTES) {
+                throw new Error("The CouchDB garbage collection run document is too large.");
+            }
             checkActive();
             const write = await prepared.write();
             if (!write.ok || write.id !== doc._id || !write.rev) {
@@ -450,7 +454,6 @@ async function restoreGcRepairRequest(
         throw new Error("The requested Chunk deletion does not belong to the retained result.");
     }
     const retained = await io.recovery.read();
-    const chunk = retained?.chunks.find((candidate) => candidate.id === id);
     const planned = plan.candidates.find((candidate) => candidate.id === id);
     const chunkId = id as DocumentID;
     if (
@@ -460,10 +463,12 @@ async function restoreGcRepairRequest(
         retained.runId !== runId ||
         retained.generation !== generation ||
         retained.resultDigest !== completion.resultDigest ||
-        !chunk ||
-        planned?.rev !== chunk.rev ||
-        !(await verifyChunk(chunkId, chunk.data))
+        !planned
     ) {
+        throw new Error("The requested Chunk body is unavailable from the collector.");
+    }
+    const retainedBody = (await io.recovery.readRetainedChunks(plan, [planned])).get(id);
+    if (retainedBody === undefined) {
         throw new Error("The requested Chunk body is unavailable from the collector.");
     }
     if ((await readAuthority()).revision !== authority.revision) {
@@ -474,10 +479,10 @@ async function restoreGcRepairRequest(
             Promise.resolve({
                 _id: id as DocumentID,
                 type: EntryTypes.CHUNK,
-                data: chunk.data,
+                data: retainedBody,
             }),
         verifyChunk: (candidate, data) =>
-            candidate === chunkId && data === chunk.data ? verifyChunk(candidate, data) : Promise.resolve(false),
+            candidate === chunkId && data === retainedBody ? verifyChunk(candidate, data) : Promise.resolve(false),
         checkActive,
     });
 }

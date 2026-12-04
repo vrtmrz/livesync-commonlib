@@ -3,7 +3,7 @@ import type { DocumentID, FilePath, FilePathWithPrefix } from "./models/db.type"
 import { ICHeader, ICHeaderLength, ICXHeader, PSCHeader } from "./models/fileaccess.const";
 import type { UXFileInfoStub } from "./types";
 
-export { isChunk, isMetadataChunkId } from "./typeUtils.chunk.ts";
+export { isChunk, isMetadataChunkId, isReadableChunkForId } from "./typeUtils.chunk.ts";
 
 /** Path conversion requires identity only; internal files need no storage statistics. */
 type FilePathInput = string | Pick<UXFileInfoStub, "path" | "isInternal">;
