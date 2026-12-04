@@ -55,7 +55,7 @@ describe("CouchDB GC transfer admission", () => {
         onTestFinished(async () => {
             await local.destroy();
         });
-        const binding = { remoteId: "a".repeat(64), deviceId: "device-b", databaseId: await local.id() };
+        const binding = { remoteId: "a".repeat(64), deviceId: "device-b", databaseId: local.name };
         const authority: DeviceAgreementAuthority = {
             revision: "2-control",
             deviceIds: ["device-a", binding.deviceId],
@@ -82,7 +82,7 @@ describe("CouchDB GC transfer admission", () => {
         onTestFinished(async () => {
             await local.destroy();
         });
-        const binding = { remoteId: "b".repeat(64), deviceId: "device-b", databaseId: await local.id() };
+        const binding = { remoteId: "b".repeat(64), deviceId: "device-b", databaseId: local.name };
         const deviceIds = ["device-a", binding.deviceId];
         const open: DeviceAgreementAuthority = {
             revision: "2-control",
@@ -116,7 +116,7 @@ describe("CouchDB GC transfer admission", () => {
         onTestFinished(async () => {
             await local.destroy();
         });
-        const binding = { remoteId: "c".repeat(64), deviceId: "device-c", databaseId: await local.id() };
+        const binding = { remoteId: "c".repeat(64), deviceId: "device-c", databaseId: local.name };
         await initialiseGcFreshFetchPosition(local, binding, 1, true);
         const deviceIds = [binding.deviceId];
         const authority: DeviceAgreementAuthority = {

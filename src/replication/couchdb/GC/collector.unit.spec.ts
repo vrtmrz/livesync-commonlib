@@ -123,10 +123,11 @@ function fixture(overrides: Partial<DeviceAgreementAuthority> = {}) {
     };
 
     io.readRetainedChunks.mockImplementation(async (_plan, sources) => {
-        const parts = await Promise.all(io.retainChunks.mock.results.map(({ value }) => value));
-        const stored = new Map(parts.flatMap((part) => [...part]));
+        const returns = io.retainChunks.mock.results.flatMap((result) => (result.type === "return" ? [result.value] : []));
+        const parts = await Promise.all(returns);
+        const stored = new Map<string, string>(parts.flatMap((part) => [...part]));
         return new Map(
-            sources.flatMap(({ id }) => {
+            sources.flatMap<[string, string]>(({ id }) => {
                 const data = stored.get(id);
                 return data === undefined ? [] : [[id, data]];
             })
@@ -256,7 +257,7 @@ describe("one CouchDB garbage collection batch", () => {
         expect(evidenceAtSend).toHaveLength(2);
         const [instructions] = io.deleteChunks.mock.calls[0];
         expect(instructions).toEqual(
-            candidates.map((item) => ({
+            candidates.map<GcDeletionIntentEntry>((item) => ({
                 ...item,
                 marker: expect.any(String),
                 bodyDigest: expect.any(String),
