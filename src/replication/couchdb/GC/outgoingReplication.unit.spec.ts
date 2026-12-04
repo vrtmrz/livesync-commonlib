@@ -378,6 +378,24 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         }
     );
 
+    it("applies the exact GC deletion when an earlier local tombstone wins, then reuses the Chunk", async () => {
+        const { local, remote, binding, chunk, deletion, prepare } = await createConflictCatchUp({
+            base: null,
+            retainBaseChunkLocally: false,
+        });
+        const first = await local.put(chunk);
+        const next = await local.put({ ...chunk, _rev: first.rev });
+        const priorDeletion = await local.remove(chunk._id, next.rev);
+
+        await expect(prepare()).resolves.toMatchObject({ applied: { ...binding, lastAppliedGC: 1 } });
+        await expect(local.get(chunk._id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
+        const { rows } = await local.allDocs({ keys: [chunk._id] });
+        expect(rows[0].value).toMatchObject({ rev: priorDeletion.rev, deleted: true });
+        const saved = await local.put(chunk);
+        await local.replicate.to(remote);
+        await expect(remote.get(chunk._id)).resolves.toMatchObject({ _rev: saved.rev, data: chunk.data });
+    });
+
     it("settles a legacy recheck on an already applied generation before ordinary replication", async () => {
         const { local, remote, binding, deletion, prepare, resultPageRead, transitionEntered } = await createConflictCatchUp({
             base: null,
@@ -464,24 +482,24 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         await expect(local.get(deletion.id, { rev: deletion.rev })).rejects.toMatchObject({ status: 404 });
     });
 
-    it("preserves differing live conflict bodies and leaves the generation pending", async () => {
+    it("keeps the generation pending when the winning local Chunk fails its content check", async () => {
         const { local, remote, binding, chunk, prepare } = await createConflictCatchUp({
             base: null,
             retainBaseChunkLocally: false,
         });
         const revisions = [
-            { ...chunk, _rev: "1-zzzz", _revisions: { start: 1, ids: ["zzzz"] } },
-            { ...chunk, data: "different bytes", _rev: "1-aaaa", _revisions: { start: 1, ids: ["aaaa"] } },
+            { ...chunk, data: "different bytes", _rev: "1-zzzz", _revisions: { start: 1, ids: ["zzzz"] } },
+            { ...chunk, _rev: "1-aaaa", _revisions: { start: 1, ids: ["aaaa"] } },
         ];
         await local.bulkDocs(revisions, { new_edits: false });
 
         await expect(prepare()).rejects.toThrow("Could not verify");
         await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
         await expect(local.get(chunk._id, { conflicts: true })).resolves.toMatchObject({
-            data: chunk.data,
+            data: "different bytes",
             _conflicts: ["1-aaaa"],
         });
-        await expect(local.get(chunk._id, { rev: "1-aaaa" })).resolves.toMatchObject({ data: "different bytes" });
+        await expect(local.get(chunk._id, { rev: "1-aaaa" })).resolves.toMatchObject({ data: chunk.data });
         await expect(remote.get(chunk._id)).rejects.toMatchObject({ status: 404 });
     });
 });

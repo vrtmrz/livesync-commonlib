@@ -1,4 +1,4 @@
-import { sameGcLocalBinding, type GcLocalBinding } from "../../GC/localBinding.ts";
+import type { GcLocalBinding } from "../../GC/localBinding.ts";
 import type PouchDB from "pouchdb-core";
 import {
     VERSIONING_DOCID,
@@ -20,12 +20,8 @@ import {
 import { haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict.ts";
 import { matchesRevisionIdentity } from "@lib/pouchdb/revisionIdentity.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
-import {
-    DEVICE_AGREEMENT_CONTROL_ID,
-    projectDeviceAgreementAuthority,
-    type DeviceAgreementAuthority,
-    type DeviceAgreementProjectionMode,
-} from "./deviceAgreementAuthority.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
+import { canServiceGCRepairs, GcAdmissionChangedError, isSameGCAdmission, type GCTransferAdmission } from "./transferAdmission.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./chunkRepair.ts";
 import { settleGcChunkRevisions } from "./outgoingReplication.chunkTransition.ts";
 import { readGcGenerationResult, type GcDeletion } from "./generation.ts";
@@ -41,8 +37,6 @@ type ExactRevision = { id: string; rev: string };
 type ReadLocal = <T>(operation: (pouch: Db) => Promise<T>) => Promise<T>;
 
 const LOCAL_READ_BATCH_SIZE = 100;
-
-export class GcAdmissionChangedError extends Error {}
 
 function mayContainMetadata(id: string): boolean {
     return (
@@ -294,30 +288,6 @@ async function readLocalGcChunk(read: ReadLocal, id: DocumentID, deletionRev: st
     return undefined;
 }
 
-export async function readGcControlRows(remote: Db) {
-    const { rows } = await remote.allDocs({
-        keys: [DEVICE_AGREEMENT_CONTROL_ID],
-        include_docs: true,
-        conflicts: true,
-    });
-    return rows;
-}
-
-export function projectGcAuthority(
-    rows: readonly unknown[],
-    binding: GcLocalBinding,
-    deviceIds: readonly string[],
-    mode: DeviceAgreementProjectionMode = "strict"
-) {
-    try {
-        return projectDeviceAgreementAuthority(rows, binding.remoteId, deviceIds, binding, mode);
-    } catch (error) {
-        throw new GcAdmissionChangedError("The CouchDB garbage collection control could not be verified.", {
-            cause: error,
-        });
-    }
-}
-
 type GcTransferLocal = {
     db: Db;
     read: ReadLocal;
@@ -329,11 +299,7 @@ type GcTransferLocal = {
 
 type GcTransferOptions = {
     readLocalMergeSettings(): LocalMergeSettings;
-    readAdmission(): Promise<{
-        binding: GcLocalBinding;
-        authority: DeviceAgreementAuthority;
-        deviceIds: readonly string[];
-    }>;
+    readAdmission(): Promise<GCTransferAdmission>;
     resultPages: Pick<ReturnType<typeof createVaultRemoteLocalDocuments>, "read">;
     serviceRepairs(binding: GcLocalBinding): Promise<boolean>;
     requestRepair(binding: GcLocalBinding, deletion: GcDeletion): Promise<void>;
@@ -359,16 +325,7 @@ export async function prepareGcTransfer(
     const { read: readLocal } = local;
     checkActive();
     let admission = await readAdmission();
-    if (
-        admission.authority.members?.some(
-            ({ deviceId, databaseId }) =>
-                deviceId === admission.binding.deviceId && databaseId === admission.binding.databaseId
-        ) &&
-        admission.authority.members.length === admission.authority.deviceIds.length &&
-        admission.authority.gc?.state === "open" &&
-        admission.authority.gc.completedGeneration > 0 &&
-        (await serviceRepairs(admission.binding))
-    ) {
+    if (canServiceGCRepairs(admission) && (await serviceRepairs(admission.binding))) {
         checkActive();
         admission = await readAdmission();
     }
@@ -377,7 +334,7 @@ export async function prepareGcTransfer(
         checkActive();
         const current = await readAdmission();
         checkActive();
-        if (!sameGcLocalBinding(current.binding, binding) || current.authority.revision !== authority.revision) {
+        if (!isSameGCAdmission(admission, current)) {
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
         }
     };

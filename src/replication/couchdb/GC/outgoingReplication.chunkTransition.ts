@@ -7,7 +7,7 @@ import {
     readRevisionAncestry,
 } from "@lib/pouchdb/revisionIdentity.ts";
 import { getUnencryptedContentRejection } from "../../UnencryptedContentRejectedError.ts";
-import { readCurrentGcChunks, reconcileGcChunks } from "./chunkRepair.ts";
+import { readCurrentGcChunks, reconcileGCChunkConflicts, reconcileGcChunks } from "./chunkRepair.ts";
 import type { GcDeletion } from "./generation.ts";
 
 type Db = PouchDB.Database<EntryDoc>;
@@ -78,13 +78,12 @@ export async function settleGcChunkRevisions(
 ): Promise<void> {
     for (let offset = 0; offset < deletions.length; offset += CHUNK_BATCH_SIZE) {
         const batch = deletions.slice(offset, offset + CHUNK_BATCH_SIZE);
-        const current = await readCurrentGcChunks(remote, batch, sources);
+        const current = await reconcileGCChunkConflicts(remote, batch, sources);
         sources.checkActive();
         const keys = batch.map(({ id }) => id);
         const { rows } = await readLocal((pouch) => pouch.allDocs({ keys, include_docs: true, conflicts: true }));
         sources.checkActive();
         const imports: ImportRequest[] = [];
-        const conflicted: (GcDeletion & { data: string })[] = [];
         for (const [index, { id, rev }] of batch.entries()) {
             const state = current.get(id as DocumentID);
             const row = rows[index];
@@ -110,9 +109,6 @@ export async function settleGcChunkRevisions(
                     id
                 );
                 live = liveBody;
-                if (live._conflicts?.length) {
-                    conflicted.push({ id, rev, data: live.data });
-                }
             }
             if (state.kind === "live") {
                 if (live) {
@@ -127,13 +123,6 @@ export async function settleGcChunkRevisions(
                 requireChunkState(await sources.verifyChunk(id as DocumentID, live.data), id);
             }
             imports.push({ id, rev, local: live });
-        }
-        if (conflicted.length > 0) {
-            const verified = await readLocal((pouch) => readCurrentGcChunks(pouch, conflicted, sources));
-            for (const { id, data } of conflicted) {
-                const state = verified.get(id as DocumentID);
-                requireChunkState(state?.kind === "live" && state.data === data, id);
-            }
         }
         if (imports.length > 0) {
             await settleChunkImports(local, readLocal, remote, imports, sources);
@@ -282,14 +271,12 @@ async function importChunkRevisions(
     checkActive();
     for (const [index, request] of imports.entries()) {
         const row = rows[index];
-        const expectDeleted = "rev" in request;
-        requireChunkState(
-            row?.key === request.id &&
-                "id" in row &&
-                row.id === request.id &&
-                row.value.rev === bodies.get(request.id)!.doc._rev &&
-                (row.value.deleted === true) === expectDeleted,
-            request.id
-        );
+        requireChunkState(row?.key === request.id && "id" in row && row.id === request.id, request.id);
+        if ("rev" in request) {
+            // The exact tombstone and its ancestry were verified above. Any deleted winner proves no live leaf remains.
+            requireChunkState(row.value.deleted === true, request.id);
+        } else {
+            requireChunkState(row.value.deleted !== true && row.value.rev === bodies.get(request.id)!.doc._rev, request.id);
+        }
     }
 }

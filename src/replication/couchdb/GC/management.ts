@@ -26,6 +26,7 @@ import {
 import { publishGcRepairRequest, serviceGcRepairRequests } from "./repairRequests.ts";
 import { settleRetiredGcMetadataReferences } from "./liveMetadataReferences.ts";
 import { isGcRecoveryReleased, pruneGcReleasedLocalRecovery, releaseGcRecovery } from "./recoveryRelease.ts";
+import { closeLosingChunkRevisions } from "./chunkConflicts.ts";
 import { reconcileGcChunks } from "./chunkRepair.ts";
 import { isGcChunkId, type GcDeletion, type GcGenerationControl } from "./generation.ts";
 import type { createVaultRemoteLocalDocuments } from "../remoteLocalDocument.ts";
@@ -199,6 +200,20 @@ function createGcCollectorIO(
 ): GcCollectorIO {
     const { binding, documents, remote, readAuthority, verifyChunk, checkActive } = context;
     const recoveryIO = createGcRecoveryIO(context);
+    const checkDeletionAuthority = async (controlRevision: string) => {
+        checkActive();
+        const { revision, gc, members } = await readAuthority();
+        if (
+            revision !== controlRevision ||
+            (gc?.state !== "deleting" && gc?.state !== "reconciling") ||
+            gc.runId !== runId ||
+            gc.owner !== binding.deviceId ||
+            !members?.some((member) => matchesGcRecoveryOwner(member, binding))
+        ) {
+            throw new Error("The CouchDB garbage collection run changed before its Chunk deletion.");
+        }
+        checkActive();
+    };
     return {
         readAuthority,
         readHeads: recoveryIO.readHeads,
@@ -260,18 +275,30 @@ function createGcCollectorIO(
                 return undefined;
             }
         },
-        deleteChunks: async (sources, controlRevision) => {
-            const { revision, gc, members } = await readAuthority();
-            if (
-                revision !== controlRevision ||
-                (gc?.state !== "deleting" && gc?.state !== "reconciling") ||
-                gc.runId !== runId ||
-                gc.owner !== binding.deviceId ||
-                !members?.some((member) => matchesGcRecoveryOwner(member, binding))
-            ) {
-                throw new Error("The CouchDB garbage collection run changed before its Chunk deletion.");
-            }
+        readDeletedLeafRevisions: async (id, deletedWinner) => {
             checkActive();
+            const { results } = await remote.changes({ doc_ids: [id], limit: 1, style: "all_docs" });
+            checkActive();
+            const [row] = results;
+            if (results.length !== 1 || row.id !== id || row.deleted !== true || !Array.isArray(row.changes)) {
+                throw new Error("The CouchDB garbage collection deleted Chunk leaves could not be verified.");
+            }
+            const revisions = row.changes.map((change) => change?.rev);
+            if (
+                revisions.some((rev) => !parseRevisionIdentifier(rev)) ||
+                new Set(revisions).size !== revisions.length ||
+                !revisions.includes(deletedWinner)
+            ) {
+                throw new Error("The CouchDB garbage collection deleted Chunk revisions could not be verified.");
+            }
+            return revisions;
+        },
+        closeLosingChunks: async (losing, controlRevision) => {
+            await checkDeletionAuthority(controlRevision);
+            await closeLosingChunkRevisions(remote, losing, checkActive);
+        },
+        deleteChunks: async (sources, controlRevision) => {
+            await checkDeletionAuthority(controlRevision);
             return (remote as GcDatabase).bulkDocs(
                 sources.map(({ id, rev, marker }) => ({
                     _id: id as DocumentID,

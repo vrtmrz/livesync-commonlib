@@ -1,12 +1,9 @@
 import type { GcCollectorIO } from "./collector.types.ts";
 import { gcMembersWithoutAcknowledgement } from "../../GC/acknowledgement.ts";
 import { digestEntries } from "../../GC/protocolDigest.ts";
-import { EntryTypes } from "../../../common/types.ts";
-import {
-    matchesRevisionIdentity,
-    parseRevisionIdentifier,
-    readRevisionAncestry,
-} from "../../../pouchdb/revisionIdentity.ts";
+import { parseRevisionIdentifier } from "../../../pouchdb/revisionIdentity.ts";
+import { closeSourceConflicts, selectSources } from "./collector.chunks.ts";
+import { deleteAndVerify, reconcileDeletions, requireDeleteOutcome, verifiedRecoveryCopies } from "./collector.deletions.ts";
 import {
     decodeAgreementMembers,
     type DeviceAgreementAuthority,
@@ -22,14 +19,12 @@ import {
 } from "./generation.ts";
 import {
     gcRunEvidenceIds,
-    gcSourceBodyDigest,
     readGcDeletionIntent,
     readGcSettledDeletions,
     stageGcDeletionIntent,
     stageGcRunDocument,
     stageGcSettledDeletions,
     type GcDeletionIntent,
-    type GcDeletionIntentEntry,
 } from "./collectorRun.ts";
 import {
     hasOnlyKeys,
@@ -44,7 +39,6 @@ import type {
     GcRunRequest,
     GcCollectionRequest,
     GcCollectionPlan,
-    GcSourceChunk,
     GcCollectionOutcome,
     GcCancellationOutcome,
 } from "../../GC/collection.types.ts";
@@ -188,232 +182,6 @@ async function stagePlan(io: GcCollectorIO, plan: GcCollectionPlan): Promise<voi
     io.checkActive?.();
     await io.writeDocument(doc);
     requirePlan(planDigest(await readGcCollectionPlan(io.readDocument, plan.remoteId, plan.runId)) === digest);
-}
-
-function readRow(rows: ReadonlyMap<string, unknown>, { id, rev }: GcDeletion): Record<string, unknown> | undefined {
-    const row = rows.get(id);
-    if (isRecord(row) && row.id === id && row.error === undefined && isRecord(row.value) && row.value.rev === rev) {
-        return row;
-    }
-}
-
-async function chunkRows(
-    io: GcCollectorIO,
-    chunks: readonly Pick<GcDeletion, "id">[]
-): Promise<ReadonlyMap<string, unknown>> {
-    if (chunks.length === 0) {
-        return new Map();
-    }
-    io.checkActive?.();
-    const rows = await io.readChunkRows(chunks.map(({ id }) => id));
-    io.checkActive?.();
-    if (rows.length !== chunks.length) {
-        throw new Error("The CouchDB garbage collection Chunk read was incomplete.");
-    }
-    const keyed = new Map<string, unknown>();
-    for (const row of rows) {
-        if (!isRecord(row) || typeof row.key !== "string" || keyed.has(row.key)) {
-            throw new Error("The CouchDB garbage collection Chunk rows could not be verified.");
-        }
-        keyed.set(row.key, row);
-    }
-    if (chunks.some(({ id }) => !keyed.has(id))) {
-        throw new Error("The CouchDB garbage collection Chunk IDs could not be verified.");
-    }
-    return keyed;
-}
-
-function currentChunkData(rows: ReadonlyMap<string, unknown>, source: GcDeletion): string | undefined {
-    const row = readRow(rows, source);
-    if (!row || !isRecord(row.value) || (row.value.deleted !== undefined && row.value.deleted !== false)) {
-        return undefined;
-    }
-    const { doc } = row;
-    if (
-        matchesRevisionIdentity(doc, source) &&
-        doc.type === EntryTypes.CHUNK &&
-        typeof doc.data === "string" &&
-        (doc._deleted === undefined || doc._deleted === false) &&
-        (doc.isCorrupted === undefined || doc.isCorrupted === false) &&
-        (doc._conflicts === undefined || (Array.isArray(doc._conflicts) && doc._conflicts.length === 0))
-    ) {
-        return doc.data;
-    }
-}
-
-async function selectSources(io: GcCollectorIO, plan: GcCollectionPlan): Promise<GcSourceChunk[]> {
-    io.checkActive?.();
-    const eligible = await io.recheckCandidates(plan);
-    const candidates = plan.candidates.filter(({ id }) => eligible.has(id));
-    const rows = await chunkRows(io, candidates);
-    const sources: GcSourceChunk[] = [];
-    for (const source of candidates) {
-        const data = currentChunkData(rows, source);
-        if (data !== undefined && (await io.verifyChunk(source.id, data))) {
-            sources.push({ ...source, data });
-        }
-    }
-    if (sources.length === 0) {
-        return [];
-    }
-    io.checkActive?.();
-    const retained = await io.retainChunks(plan, sources);
-    const recoverable = sources.filter(({ id, data }) => retained.get(id) === data);
-    const current = await chunkRows(io, recoverable);
-    return recoverable.filter((source) => currentChunkData(current, source) === source.data);
-}
-
-function requireDeleteOutcome(condition: unknown): asserts condition {
-    if (!condition) {
-        throw new Error("The outcome of the CouchDB garbage collection deletion is uncertain.");
-    }
-}
-
-function acceptedDeletions(sources: readonly GcDeletionIntentEntry[], rows: readonly unknown[]) {
-    requireDeleteOutcome(Array.isArray(rows) && rows.length === sources.length);
-    const expected = new Map(sources.map((source) => [source.id, source]));
-    const deletions: GcDeletion[] = [];
-    const conflicts: GcDeletionIntentEntry[] = [];
-    for (const row of rows) {
-        requireDeleteOutcome(isRecord(row) && typeof row.id === "string");
-        const source = expected.get(row.id);
-        requireDeleteOutcome(source);
-        expected.delete(row.id);
-        if (row.error === "conflict" && row.ok !== true && row.rev === undefined) {
-            conflicts.push(source);
-            continue;
-        }
-        const { rev } = row;
-        requireDeleteOutcome(
-            row.ok === true &&
-                row.error === undefined &&
-                typeof rev === "string" &&
-                parseRevisionIdentifier(rev)?.generation === parseRevisionIdentifier(source.rev)!.generation + 1
-        );
-        deletions.push({ id: row.id, rev });
-    }
-    return { deletions, conflicts };
-}
-
-function currentRevision(rows: ReadonlyMap<string, unknown>, id: string): string | undefined {
-    const row = rows.get(id);
-    if (isRecord(row) && row.id === id && row.error === undefined && isRecord(row.value)) {
-        const { rev } = row.value;
-        if (typeof rev === "string" && parseRevisionIdentifier(rev)) {
-            return rev;
-        }
-    }
-}
-
-function isCurrentDeletion(rows: ReadonlyMap<string, unknown>, deletion: GcDeletion): boolean {
-    const row = readRow(rows, deletion);
-    return !!row && isRecord(row.value) && row.value.deleted === true && row.doc == null;
-}
-
-async function confirmedMarkedDeletion(
-    io: GcCollectorIO,
-    rows: ReadonlyMap<string, unknown>,
-    source: GcDeletionIntentEntry
-): Promise<GcDeletion | undefined> {
-    const rev = currentRevision(rows, source.id);
-    const parsed = parseRevisionIdentifier(rev);
-    const parent = parseRevisionIdentifier(source.rev);
-    if (!rev || !parsed || !parent || parsed.generation !== parent.generation + 1) {
-        return undefined;
-    }
-    const deletion = { id: source.id, rev };
-    if (!isCurrentDeletion(rows, deletion)) {
-        return undefined;
-    }
-    io.checkActive?.();
-    const body = await io.readTombstone(source.id, rev);
-    if (
-        matchesRevisionIdentity(body, deletion) &&
-        body._deleted === true &&
-        body.type === EntryTypes.CHUNK &&
-        body.data === source.marker &&
-        readRevisionAncestry(body._revisions, parsed)?.[1] === parent.hash
-    ) {
-        return deletion;
-    }
-}
-
-async function deleteAndVerify(
-    io: GcCollectorIO,
-    sources: readonly GcDeletionIntentEntry[],
-    revision: string
-): Promise<GcDeletion[]> {
-    if (sources.length === 0) {
-        return [];
-    }
-    io.checkActive?.();
-    const { deletions, conflicts } = acceptedDeletions(sources, await io.deleteChunks(sources, revision));
-    const current = await chunkRows(io, [...deletions, ...conflicts]);
-    for (const deletion of deletions) {
-        requireDeleteOutcome(isCurrentDeletion(current, deletion));
-    }
-    for (const source of conflicts) {
-        const marked = await confirmedMarkedDeletion(io, current, source);
-        if (marked) {
-            deletions.push(marked);
-            continue;
-        }
-        // A same-source conflict alone cannot settle an earlier outstanding conditional write.
-        const rev = currentRevision(current, source.id);
-        requireDeleteOutcome(rev && rev !== source.rev);
-        const data = currentChunkData(current, { id: source.id, rev });
-        requireDeleteOutcome(data !== undefined && (await io.verifyChunk(source.id, data)));
-    }
-    return deletions;
-}
-
-async function verifiedRecoveryCopies(
-    io: GcCollectorIO,
-    plan: GcCollectionPlan,
-    sources: readonly GcDeletionIntentEntry[]
-): Promise<ReadonlyMap<string, string>> {
-    if (sources.length === 0) {
-        return new Map();
-    }
-    io.checkActive?.();
-    const copies = await io.readRetainedChunks(plan, sources);
-    for (const { id, bodyDigest } of sources) {
-        const data = copies.get(id);
-        requireDeleteOutcome(
-            data !== undefined && gcSourceBodyDigest(data) === bodyDigest && (await io.verifyChunk(id, data))
-        );
-    }
-    return copies;
-}
-
-async function reconcileDeletions(
-    io: GcCollectorIO,
-    plan: GcCollectionPlan,
-    intent: GcDeletionIntent,
-    revision: string
-): Promise<GcDeletion[]> {
-    const copies = await verifiedRecoveryCopies(io, plan, intent.entries);
-    const rows = await chunkRows(io, intent.entries);
-    const deletions: GcDeletion[] = [];
-    const undecided: GcDeletionIntentEntry[] = [];
-    for (const source of intent.entries) {
-        const deletion = await confirmedMarkedDeletion(io, rows, source);
-        if (deletion) {
-            deletions.push(deletion);
-        } else {
-            requireDeleteOutcome(currentChunkData(rows, source) === copies.get(source.id));
-            undecided.push(source);
-        }
-    }
-    if (undecided.length === 0) {
-        return deletions;
-    }
-
-    // An earlier request on an unchanged source could still arrive. Keep the lock if it is now protected.
-    io.checkActive?.();
-    const eligible = await io.recheckCandidates(plan);
-    requireDeleteOutcome(undecided.every(({ id }) => eligible.has(id)));
-    return deletions.concat(await deleteAndVerify(io, undecided, revision));
 }
 
 function checkNewControlRevision(previous: string, next: string): void {
@@ -570,7 +338,12 @@ export async function collectGcBatch(request: GcCollectionRequest, io: GcCollect
             state: "deleting",
         });
         checkNewControlRevision(preparingRevision, deletingRevision);
-        const deletions = await deleteAndVerify(io, intent.entries, deletingRevision);
+        const ready = await closeSourceConflicts(io, sources, deletingRevision);
+        const deletions = await deleteAndVerify(
+            io,
+            intent.entries.filter(({ id }) => ready.has(id)),
+            deletingRevision
+        );
         return await publishResult(io, plan, intent, deletingRevision, deletions);
     } catch (error) {
         return { kind: "interrupted", runId, error };

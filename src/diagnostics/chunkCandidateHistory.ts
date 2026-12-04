@@ -70,7 +70,7 @@ function readHistory(document: EntryDoc): History | undefined {
     return valid ? (_revs_info as History) : undefined;
 }
 
-type ReferenceReader = (document: EntryDoc) => ReturnType<typeof readMetadataChunkReferences>;
+export type MetadataReferenceReader = (document: EntryDoc) => ReturnType<typeof readMetadataChunkReferences>;
 
 /** Compare a retained revision with the exact Chunk references witnessed by a participant. */
 export function classifyProtectedRevisionReferences(
@@ -78,7 +78,7 @@ export function classifyProtectedRevisionReferences(
     revision: string,
     body: EntryDoc | undefined,
     exact: ReadonlySet<string> | undefined,
-    readReferences: ReferenceReader = readMetadataChunkReferences
+    readReferences: MetadataReferenceReader = readMetadataChunkReferences
 ): { chunkIds: string[]; issue?: FileRetentionIssue } {
     const references = body && readReferences(body);
     const chunkIds = references?.chunkIds ?? [];
@@ -431,7 +431,7 @@ async function collectRequiredExactReferences({
     plan: BranchReadPlan;
     reader: ReturnType<typeof createExactRevisionReader>;
     hasLeaves: boolean;
-    readReferences: ReferenceReader;
+    readReferences: MetadataReferenceReader;
     readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[] }> {
@@ -502,7 +502,7 @@ export async function inspectFileChunkReferences({
     leaves?: DiagnosticDocumentLeaves;
     evidence: FileRetentionEvidence;
     participantCount: number;
-    readReferences: ReferenceReader;
+    readReferences: MetadataReferenceReader;
     readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[]; retainedAllHistory: boolean }> {

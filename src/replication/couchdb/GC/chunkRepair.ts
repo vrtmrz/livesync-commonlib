@@ -13,9 +13,11 @@ import {
 } from "@lib/common/types.ts";
 import type { HashManager } from "@lib/managers/HashManager/HashManager.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier } from "@lib/pouchdb/revisionIdentity.ts";
+import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
+import { closeLosingChunkRevisions, readLosingChunkRevisions } from "./chunkConflicts.ts";
 import type { GcDeletion } from "./generation.ts";
 
-type RemoteChunks = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "bulkGet">;
+type RemoteChunks = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "get">;
 type ChunkVerifier = (id: DocumentID, data: string) => Promise<boolean>;
 type ChunkRepairSources = {
     readLocalChunk: (id: DocumentID) => Promise<EntryLeaf | false | undefined>;
@@ -25,9 +27,8 @@ type ChunkRepairSources = {
 };
 
 type ConfirmedDeletion = { id: DocumentID; rev: string };
-type CurrentChunk = { kind: "live"; data: string } | { kind: "deleted" };
+type CurrentChunk = { kind: "live"; data: string; conflicts?: readonly string[] } | { kind: "deleted" };
 export type GcCurrentChunk = CurrentChunk;
-type ConflictedChunk = { id: DocumentID; data: string; revisions: Set<string> };
 
 const CHUNK_READ_BATCH_SIZE = 100;
 const CHUNK_WRITE_BATCH_BYTES = DEFAULT_SETTINGS.sendChunksBulkMaxSize * 1024 * 1024;
@@ -60,43 +61,24 @@ export function createGcChunkVerifier(settings: RemoteDBSettings, hashManager: H
     };
 }
 
-function hasNoLiveConflicts(conflicts: unknown): boolean {
-    return conflicts === undefined || (Array.isArray(conflicts) && conflicts.length === 0);
-}
-
-async function readIdenticalLiveSiblings(
+async function isExactGCTombstone(
     remote: RemoteChunks,
-    conflicted: ReadonlyMap<string, ConflictedChunk>,
+    deletion: ConfirmedDeletion,
     checkActive: ChunkRepairSources["checkActive"]
-): Promise<ConflictedChunk[]> {
-    const docs = [...conflicted.values()].flatMap(({ id, revisions }) => [...revisions].map((rev) => ({ id, rev })));
+): Promise<boolean> {
     checkActive?.();
-    const { results } = await remote.bulkGet({ docs });
-    checkActive?.();
-
-    const valid = new Set(conflicted.keys());
-    for (const result of results) {
-        const chunk = conflicted.get(result.id);
-        if (!chunk) {
-            return [];
+    let body: EntryDoc;
+    try {
+        body = await remote.get(deletion.id, { rev: deletion.rev, revs: true });
+    } catch (error) {
+        checkActive?.();
+        if (isErrorOfMissingDoc(error)) {
+            return false;
         }
-        if (result.docs.length === 0) {
-            valid.delete(result.id);
-        }
-        for (const row of result.docs) {
-            if (
-                !("ok" in row) ||
-                !isReadableChunkForId(row.ok, chunk.id) ||
-                !row.ok._rev ||
-                !chunk.revisions.delete(row.ok._rev) ||
-                row.ok.data !== chunk.data
-            ) {
-                valid.delete(result.id);
-                break;
-            }
-        }
+        throw error;
     }
-    return [...conflicted.values()].filter(({ id, revisions }) => valid.has(id) && revisions.size === 0);
+    checkActive?.();
+    return matchesRevisionIdentity(body, deletion) && body._deleted === true;
 }
 
 async function readCurrentChunks(
@@ -115,15 +97,16 @@ async function readCurrentChunks(
         return new Map();
     }
     const current = new Map<DocumentID, CurrentChunk>();
-    const conflicted = new Map<string, ConflictedChunk>();
     await Promise.all(
         deletions.map(async ({ id, rev }, index) => {
             const row = rows[index];
             if (!row || row.key !== id || "error" in row || row.id !== id || !parseRevisionIdentifier(row.value?.rev)) {
                 return;
             }
-            if (row.value.deleted === true && row.value.rev === rev && row.doc == null) {
-                current.set(id, { kind: "deleted" });
+            if (row.value.deleted === true && row.doc == null) {
+                if (row.value.rev === rev || (await isExactGCTombstone(remote, { id, rev }, checkActive))) {
+                    current.set(id, { kind: "deleted" });
+                }
                 return;
             }
             if (
@@ -134,28 +117,15 @@ async function readCurrentChunks(
                 (await verifyChunk(id, row.doc.data))
             ) {
                 const { _conflicts, data } = row.doc;
-                if (hasNoLiveConflicts(_conflicts)) {
+                const losing = readLosingChunkRevisions(id, row.value.rev, _conflicts, rev);
+                if (losing !== undefined && losing.length === 0) {
                     current.set(id, { kind: "live", data });
-                } else if (Array.isArray(_conflicts)) {
-                    const revisions = new Set(_conflicts);
-                    if (
-                        revisions.size === _conflicts.length &&
-                        !revisions.has(row.value.rev) &&
-                        !revisions.has(rev) &&
-                        _conflicts.every(parseRevisionIdentifier)
-                    ) {
-                        conflicted.set(id, { id, data, revisions });
-                    }
+                } else if (losing?.length) {
+                    current.set(id, { kind: "live", data, conflicts: losing.map(({ rev: conflict }) => conflict) });
                 }
             }
         })
     );
-    // An ordinary push can add a live sibling after a GC repair. Both bodies must agree.
-    if (conflicted.size > 0) {
-        for (const { id, data } of await readIdenticalLiveSiblings(remote, conflicted, checkActive)) {
-            current.set(id, { kind: "live", data });
-        }
-    }
     checkActive?.();
     return current;
 }
@@ -180,6 +150,23 @@ export async function readCurrentGcChunks(
         }
     }
     return current;
+}
+
+/** Close observed live Chunk losers during an explicitly writable GC reconciliation. */
+export async function reconcileGCChunkConflicts(
+    remote: RemoteChunks,
+    deletions: readonly GcDeletion[],
+    sources: Pick<ChunkRepairSources, "verifyChunk" | "checkActive">
+): Promise<Map<DocumentID, GcCurrentChunk>> {
+    const current = await readCurrentGcChunks(remote, deletions, sources);
+    const losing = [...current.entries()].flatMap(([id, state]) =>
+        state.kind === "live" ? (state.conflicts ?? []).map((rev) => ({ id, rev })) : []
+    );
+    if (losing.length === 0) {
+        return current;
+    }
+    await closeLosingChunkRevisions(remote, losing, sources.checkActive);
+    return readCurrentGcChunks(remote, deletions, sources);
 }
 
 function* chunkWriteBatches(chunks: EntryLeaf[]): Generator<EntryLeaf[]> {
@@ -214,11 +201,7 @@ async function restoreChunks(
         sources.checkActive?.();
         const chunk = await sources.readLocalChunk(id);
         sources.checkActive?.();
-        if (
-            !isReadableChunkForId(chunk, id) ||
-            !hasNoLiveConflicts(chunk._conflicts) ||
-            !(await sources.verifyChunk(id, chunk.data))
-        ) {
+        if (!isReadableChunkForId(chunk, id) || !(await sources.verifyChunk(id, chunk.data))) {
             if (!sources.requestRepair) {
                 throw new Error(`Could not verify local bytes for Chunk ${id}`);
             }
@@ -280,7 +263,7 @@ export async function reconcileGcChunks(
         needed.push({ id: id as DocumentID, rev });
     }
     for (const batch of arrayToChunkedArray(needed, CHUNK_READ_BATCH_SIZE)) {
-        const current = await readCurrentGcChunks(remote, batch, sources);
+        const current = await reconcileGCChunkConflicts(remote, batch, sources);
         await restoreChunks(
             remote,
             batch.filter(({ id }) => current.get(id)?.kind === "deleted"),

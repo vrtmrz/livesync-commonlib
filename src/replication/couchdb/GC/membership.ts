@@ -1,4 +1,4 @@
-import type { GcLocalBinding } from "../../GC/localBinding.ts";
+import { sameDeviceDatabase, type GcLocalBinding } from "../../GC/localBinding.ts";
 import { parseRevisionIdentifier } from "../../../pouchdb/revisionIdentity.ts";
 import type { DeviceAgreementAuthority, DeviceAgreementMember } from "./deviceAgreementAuthority.ts";
 import type { DeviceSyncSummaryParticipant } from "./deviceSyncSummary.ts";
@@ -21,10 +21,6 @@ export type GcMembershipIO = {
         gc: GcOpenGenerationControl
     ): Promise<string>;
 };
-
-function sameBinding(left: Pick<GcLocalBinding, "deviceId" | "databaseId">, right: DeviceAgreementMember) {
-    return left.deviceId === right.deviceId && left.databaseId === right.databaseId;
-}
 
 async function readMembership(io: GcMembershipIO, request: GcMembershipRequest) {
     io.checkActive();
@@ -93,10 +89,10 @@ export async function removeGcDevice(io: GcMembershipIO, request: GcMembershipRe
     if (initial.revision !== request.expectedRevision) {
         throw new Error("The confirmed CouchDB garbage collection membership has changed.");
     }
-    const target = initial.members.find((member) => sameBinding(request, member));
+    const target = initial.members.find((member) => sameDeviceDatabase(request, member));
     if (
         request.deviceId === io.binding.deviceId ||
-        !initial.members.some((member) => sameBinding(io.binding, member)) ||
+        !initial.members.some((member) => sameDeviceDatabase(io.binding, member)) ||
         !target
     ) {
         throw new Error("The confirmed remote CouchDB device cannot be removed.");
@@ -109,7 +105,7 @@ export async function removeGcDevice(io: GcMembershipIO, request: GcMembershipRe
         [...initial.excluded, target],
         async ({ members, excluded }) =>
             !members.some((member) => member.deviceId === target.deviceId) &&
-            excluded.some((member) => sameBinding(target, member))
+            excluded.some((member) => sameDeviceDatabase(target, member))
     );
 }
 
@@ -136,8 +132,8 @@ export async function rejoinGcDevice(io: GcMembershipIO, request: GcReadmissionR
     }
     const { binding } = io;
     const { deviceId, databaseId } = binding;
-    const target = initial.excluded.find((member) => sameBinding(request, member));
-    if (!target || !sameBinding(binding, target)) {
+    const target = initial.excluded.find((member) => sameDeviceDatabase(request, member));
+    if (!target || !sameDeviceDatabase(binding, target)) {
         throw new Error("The original CouchDB garbage collection enrolment could not be verified.");
     }
     const { completedGeneration } = request;
@@ -181,7 +177,7 @@ export async function rejoinGcDevice(io: GcMembershipIO, request: GcReadmissionR
         [...initial.members, { deviceId, databaseId, floor }],
         initial.excluded.filter((member) => member.deviceId !== deviceId),
         async ({ members }) => {
-            const admitted = members.find((member) => sameBinding(binding, member));
+            const admitted = members.find((member) => sameDeviceDatabase(binding, member));
             if (
                 admitted?.floor?.publication !== floor.publication ||
                 admitted.floor.fingerprint !== floor.fingerprint ||

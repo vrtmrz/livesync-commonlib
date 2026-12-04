@@ -1,3 +1,4 @@
+import { sameDeviceDatabase as matchesGcRecoveryOwner } from "../../GC/localBinding.ts";
 import type { GcLocalBinding } from "../../GC/localBinding.ts";
 import { digestEntries } from "../../GC/protocolDigest.ts";
 import type { DocumentID } from "@lib/common/types.ts";
@@ -69,9 +70,7 @@ function canonicalOwner({ deviceId, databaseId }: Owner): Owner {
     return { deviceId, databaseId };
 }
 
-export function matchesGcRecoveryOwner(left: Owner, right: Owner): boolean {
-    return left.deviceId === right.deviceId && left.databaseId === right.databaseId;
-}
+export { matchesGcRecoveryOwner };
 
 function scopeDigest(scope: CompletionScope): string {
     const { remoteId, runId, generation, resultDigest, pageCount, owner, members } = scope;

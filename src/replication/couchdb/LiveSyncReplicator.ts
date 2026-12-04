@@ -1,5 +1,7 @@
 import { sameGcLocalBinding, type GcLocalBinding } from "../GC/localBinding.ts";
 import {
+    receivedGCControlChange,
+    stopForGCReadmission,
     watchGCControlChanges,
     type GCControlChangeNotification,
     type GCControlChangeWatch,
@@ -124,7 +126,6 @@ import {
 import { Sha256 } from "@aws-crypto/sha256-js";
 import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
 import {
-    DEVICE_AGREEMENT_CONTROL_ID,
     isMissingDeviceAgreementControl,
     projectDeviceAgreementAuthority,
     type DeviceAgreementProjectionMode,
@@ -175,10 +176,10 @@ import {
 } from "./GC/freshFetch.ts";
 import {
     GcAdmissionChangedError,
-    prepareGcTransfer,
     projectGcAuthority,
     readGcControlRows,
-} from "./GC/outgoingReplication.ts";
+} from "./GC/transferAdmission.ts";
+import { prepareGcTransfer } from "./GC/outgoingReplication.ts";
 
 export type { OwnedCouchDBConnection, RemoteConnectionOpenOptions } from "@lib/services/base/RemoteConnection.ts";
 
@@ -925,15 +926,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             gcControlChangeNotification
         );
         let pauseReported = false;
-        const hasChangedGcControl = (docs: readonly { _id: string; _rev?: string }[]) =>
-            gcControlRevision !== undefined &&
-            docs.some((doc) => doc._id === DEVICE_AGREEMENT_CONTROL_ID && doc._rev !== gcControlRevision);
-        const restartForGcControlChange = async () => {
-            // The ordinary pull carries lock changes and notifications for private repair requests.
-            syncHandler.cancel();
-            await syncHandler;
-            return { action: "NEED_RESURRECT" } as const;
-        };
         try {
             for await (const [type, e] of gen) {
                 // Pacing replication.
@@ -949,8 +941,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         if ("direction" in e) {
                             if (e.direction == "pull") {
                                 this.lastSyncPullSeq = Number(`${e.change.last_seq}`.split("-")[0]);
-                                if (hasChangedGcControl(e.change.docs)) {
-                                    return await restartForGcControlChange();
+                                if (receivedGCControlChange(gcControlRevision, e.change.docs)) {
+                                    return await stopForGCReadmission(syncHandler);
                                 }
                             } else {
                                 this.lastSyncPushSeq = Number(`${e.change.last_seq}`.split("-")[0]);
@@ -959,8 +951,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         } else {
                             if (syncMode == "pullOnly") {
                                 this.lastSyncPullSeq = Number(`${e.last_seq}`.split("-")[0]);
-                                if (hasChangedGcControl(e.docs)) {
-                                    return await restartForGcControlChange();
+                                if (receivedGCControlChange(gcControlRevision, e.docs)) {
+                                    return await stopForGCReadmission(syncHandler);
                                 }
                                 await this.replicationChangeDetected(
                                     { direction: "pull", change: e },
@@ -1051,9 +1043,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                             this.replicationPaused();
                             pauseReported = true;
                         }
-                        syncHandler.cancel();
-                        await syncHandler;
-                        return { action: "NEED_RESURRECT" };
+                        return await stopForGCReadmission(syncHandler);
                     case "finally":
                         break;
                     default:

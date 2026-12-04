@@ -28,6 +28,9 @@ export interface GcCollectorIO {
     readRetainedChunks(plan: GcCollectionPlan, sources: readonly GcDeletion[]): Promise<ReadonlyMap<string, string>>;
     verifyChunk(id: string, data: string): Promise<boolean>;
     readTombstone(id: string, rev: string): Promise<unknown>;
+    /** Read leaf revision IDs while the expected deleted revision still witnesses an all-deleted tree. */
+    readDeletedLeafRevisions(id: string, deletedWinner: string): Promise<readonly string[]>;
+    closeLosingChunks(losing: readonly GcDeletion[], controlRevision: string): Promise<void>;
     deleteChunks(sources: readonly GcDeletionIntentEntry[], controlRevision: string): Promise<readonly unknown[]>;
     stageCompletion?(plan: GcCollectionPlan, control: GcOpenGenerationControl): Promise<void>;
     checkActive?(): void;

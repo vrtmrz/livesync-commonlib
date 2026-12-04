@@ -1,5 +1,5 @@
 import { untilInspectionAborts } from "./inspectionSignal.ts";
-import { readCouchDBMetadataChunkReferences } from "../replication/couchdb/GC/deviceAgreementAuthority.ts";
+import { readMetadataChunkReferences } from "../common/metadataChunkReferences.ts";
 import { parseRevisionIdentifier } from "../pouchdb/revisionIdentity.ts";
 import {
     inspectFileChunkReferences,
@@ -8,6 +8,7 @@ import {
     type FileRetentionEvidence,
     type FileRetentionIssue,
     type MissingRevisionReferenceReader,
+    type MetadataReferenceReader,
 } from "./chunkCandidateHistory.ts";
 import { isDiagnosticSequence } from "./documentLeaves.ts";
 import type { DiagnosticDatabaseSource, DiagnosticDocumentLeaves, DiagnosticStatus } from "./types.ts";
@@ -175,13 +176,16 @@ function inRange(id: string, range: ChunkCandidateOptions["range"]): boolean {
 }
 
 /** Estimate protection and candidates for GC V4 (Coordinated GC) from read-only evidence. */
-export async function inspectChunkCandidates({
-    source,
-    participants,
-    readMissingRevisionReferences,
-    range,
-    signal,
-}: ChunkCandidateOptions): Promise<ChunkCandidateResult> {
+export async function inspectChunkCandidates(
+    {
+        source,
+        participants,
+        readMissingRevisionReferences,
+        range,
+        signal,
+    }: ChunkCandidateOptions,
+    readReferences: MetadataReferenceReader = readMetadataChunkReferences
+): Promise<ChunkCandidateResult> {
     const { files, protectedIds, heldIds, issues, holdAll, participantCount } =
         collectParticipantEvidence(participants);
     const liveChunks = new Set<string>();
@@ -199,7 +203,7 @@ export async function inspectChunkCandidates({
             leaves,
             evidence: files.get(id) ?? emptyFileEvidence(),
             participantCount,
-            readReferences: readCouchDBMetadataChunkReferences,
+            readReferences,
             readMissingRevisionReferences,
             signal,
         });

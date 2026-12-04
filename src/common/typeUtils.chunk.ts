@@ -1,5 +1,6 @@
 import { EntryTypes } from "./models/db.const.ts";
-import type { EntryDoc, EntryLeaf } from "./types.ts";
+import type { EntryLeaf } from "./types.ts";
+import { isRecord } from "./utils.type.ts";
 import { CHeader } from "./models/fileaccess.const.ts";
 
 export function isChunk(str: string): boolean {
@@ -11,12 +12,9 @@ export function isMetadataChunkId(value: unknown): value is string {
 }
 
 /** A readable live Chunk must carry string data for the requested ID. */
-export function isReadableChunkForId<T extends EntryDoc>(
-    doc: T | false | null | undefined,
-    id: string
-): doc is T & EntryLeaf {
+export function isReadableChunkForId<T>(doc: T, id: string): doc is T & EntryLeaf {
     return (
-        !!doc &&
+        isRecord(doc) &&
         doc._id === id &&
         doc.type === EntryTypes.CHUNK &&
         typeof doc.data === "string" &&

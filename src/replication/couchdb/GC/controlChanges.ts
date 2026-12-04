@@ -10,6 +10,26 @@ export type GCControlChangeWatch = {
     close: () => Promise<void>;
 };
 
+/** A missing control at admission is represented by null. An unchecked connection has no revision. */
+export function receivedGCControlChange(
+    admittedRevision: string | null | undefined,
+    docs: readonly { _id: string; _rev?: string }[]
+): boolean {
+    return (
+        admittedRevision !== undefined &&
+        docs.some((doc) => doc._id === DEVICE_AGREEMENT_CONTROL_ID && doc._rev !== admittedRevision)
+    );
+}
+
+/** Cancel only the active transfer and wait for it to settle before rechecking its admission. */
+export async function stopForGCReadmission(
+    transfer: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc>
+) {
+    transfer.cancel();
+    await transfer;
+    return { action: "NEED_RESURRECT" } as const;
+}
+
 /** Observe only control changes after a sequence captured before GC admission. */
 export function watchGCControlChanges(
     remote: PouchDB.Database<EntryDoc>,

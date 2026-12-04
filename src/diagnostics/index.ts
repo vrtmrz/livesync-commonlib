@@ -1,3 +1,6 @@
+import { readCouchDBMetadataChunkReferences } from "../replication/couchdb/GC/deviceAgreementAuthority.ts";
+import { inspectChunkCandidates as inspectCandidates, type ChunkCandidateOptions } from "./chunkCandidates.ts";
+
 export { analyseDatabaseUsage } from "./usage.ts";
 export type {
     DatabaseUsageSource,
@@ -7,7 +10,10 @@ export type {
     DatabaseUsageError,
 } from "./usage.ts";
 export { analyseDatabaseIntegrity } from "./integrity.ts";
-export { inspectChunkCandidates } from "./chunkCandidates.ts";
+/** Inspect candidates recognising the shared CouchDB control document in either replica. */
+export function inspectChunkCandidates(options: ChunkCandidateOptions) {
+    return inspectCandidates(options, readCouchDBMetadataChunkReferences);
+}
 export type {
     ChunkCandidateOptions,
     ChunkCandidateResult,

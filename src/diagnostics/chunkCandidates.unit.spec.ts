@@ -323,6 +323,88 @@ describe("GC V4 candidate inspection", () => {
         });
     });
 
+    it("protects both merge bases of three live leaves, other files, and reported revisions in either leaf order", async () => {
+        const forward = "three-way-forward.md";
+        const reverse = "three-way-reverse.md";
+        const branches = (id: string, prefix: string) => [
+            revision(id, ["root"], [`h:${prefix}-root-base`]),
+            revision(id, ["root", "left"], [`h:${prefix}-left-branch`]),
+            revision(id, ["root", "left", "a"], [`h:${prefix}-leaf-a`]),
+            revision(id, ["root", "right"], [`h:${prefix}-right-branch`]),
+            revision(id, ["root", "right", "bc"], [`h:${prefix}-bc-base`]),
+            revision(id, ["root", "right", "bc", "b"], [`h:${prefix}-leaf-b`]),
+            revision(id, ["root", "right", "bc", "c"], [`h:${prefix}-leaf-c`]),
+        ];
+        const branchReferences = (prefix: string) => [
+            `h:${prefix}-root-base`,
+            `h:${prefix}-left-branch`,
+            `h:${prefix}-leaf-a`,
+            `h:${prefix}-right-branch`,
+            `h:${prefix}-bc-base`,
+            `h:${prefix}-leaf-b`,
+            `h:${prefix}-leaf-c`,
+        ];
+        await store(
+            [
+                ...branches(forward, "forward"),
+                ...branches(reverse, "reverse").reverse(),
+                revision("other-file.md", ["head"], ["h:shared", "h:other-file"]),
+            ],
+            [
+                ...branchReferences("forward"),
+                ...branchReferences("reverse"),
+                "h:shared",
+                "h:other-file",
+                "h:reported-only",
+                "h:orphan",
+            ]
+        );
+
+        const localSource = createLocalDiagnosticSource(remote);
+        const enumerateLeaves = localSource.enumerateLeaves!;
+        const source: DiagnosticDatabaseSource = {
+            ...localSource,
+            async *enumerateLeaves() {
+                for await (const leaves of enumerateLeaves()) {
+                    if (leaves.id === forward) {
+                        yield { ...leaves, revisions: [...leaves.revisions].sort() };
+                    } else if (leaves.id === reverse) {
+                        yield { ...leaves, revisions: [...leaves.revisions].sort().reverse() };
+                    } else {
+                        yield leaves;
+                    }
+                }
+            },
+        };
+
+        const result = await inspectChunkCandidates({
+            source,
+            participants: [
+                participant("A", [
+                    {
+                        id: forward,
+                        revisions: [{ revision: "9-reported", chunkIds: ["h:shared", "h:reported-only"] }],
+                    },
+                ]),
+            ],
+        });
+
+        expect(result.status).toBe("complete");
+        expect(result.protected).toEqual(
+            expect.arrayContaining([
+                ...branchReferences("forward"),
+                ...branchReferences("reverse"),
+                "h:shared",
+                "h:other-file",
+                "h:reported-only",
+            ])
+        );
+        for (const id of result.protected) {
+            expect(result.candidates).not.toContain(id);
+        }
+        expect(result.candidates).toContain("h:orphan");
+    });
+
     it("protects the live conflict divergence, its nearest available shared ancestor, and a deleted branch anchor", async () => {
         const conflict = "active-conflict.md";
         const resolved = "resolved.md";

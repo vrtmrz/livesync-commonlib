@@ -7,7 +7,7 @@ import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
 import type { GcDeletion } from "./generation.ts";
 import { readCurrentGcChunks } from "./chunkRepair.ts";
 
-type GcMetadataDatabase = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "bulkGet">;
+type GcMetadataDatabase = Pick<PouchDB.Database<EntryDoc>, "allDocs" | "bulkDocs" | "bulkGet" | "get">;
 type Revision = { id: string; rev: string };
 type MetadataRange = { startkey: string; endkey: string };
 
