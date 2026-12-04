@@ -6,6 +6,7 @@ import {
     type GCControlChangeNotification,
     type GCControlChangeWatch,
 } from "./GC/controlChanges.ts";
+import { isPositiveSafeInteger } from "@lib/common/utils.type.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import {
@@ -2912,8 +2913,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         ]);
         if (
             this.rawDatabase !== local ||
-            !Number.isSafeInteger(milestone.created) ||
-            milestone.created <= 0 ||
+            !isPositiveSafeInteger(milestone.created) ||
             !databaseId ||
             !remoteDatabaseId ||
             !node.nodeid
@@ -3329,7 +3329,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         return await this.withRemoteConnection(connection, async (db) => {
             const readMilestone = () => db.get<EntryMilestoneInfo>(MILESTONE_DOCID);
             const milestone = await readMilestone();
-            if (!Number.isSafeInteger(milestone.created) || milestone.created <= 0) {
+            if (!isPositiveSafeInteger(milestone.created)) {
                 throw new Error("The remote Milestone does not identify a database instance.");
             }
             const remote = db as PouchDB.Database<EntryDoc> & { id(): Promise<string> };

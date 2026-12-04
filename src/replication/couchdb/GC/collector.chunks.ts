@@ -8,14 +8,15 @@ import type { GcCollectorIO, GcDeletionIntentEntry } from "./collector.types.ts"
 
 export type ObservedSourceChunk = GcSourceChunk & { losing: readonly ChunkRevisionIdentity[] };
 
-/** Read a row only if its winning revision matches the requested source. */
-export function readRow(
-    rows: ReadonlyMap<string, unknown>,
-    { id, rev }: GcDeletion
-): Record<string, unknown> | undefined {
+/** Read the reported winner of the requested Chunk from a successful CouchDB row. */
+export function readWinningChunkRow(rows: ReadonlyMap<string, unknown>, id: string) {
     const row = rows.get(id);
-    if (isRecord(row) && row.id === id && row.error === undefined && isRecord(row.value) && row.value.rev === rev) {
-        return row;
+    if (!isRecord(row) || row.id !== id || row.error !== undefined || !isRecord(row.value)) {
+        return;
+    }
+    const { rev, deleted } = row.value;
+    if (typeof rev === "string") {
+        return { rev, deleted, doc: row.doc };
     }
 }
 
@@ -48,8 +49,8 @@ export async function chunkRows(
 
 /** Read the observed live winner and the identities of its losing live leaves. */
 export function currentChunk(rows: ReadonlyMap<string, unknown>, source: GcDeletion): ObservedSourceChunk | undefined {
-    const row = readRow(rows, source);
-    if (!row || !isRecord(row.value) || (row.value.deleted !== undefined && row.value.deleted !== false)) {
+    const row = readWinningChunkRow(rows, source.id);
+    if (!row || row.rev !== source.rev || (row.deleted !== undefined && row.deleted !== false)) {
         return undefined;
     }
     const { doc } = row;

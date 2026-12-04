@@ -2,7 +2,7 @@ import { digestEntries } from "../../GC/protocolDigest.ts";
 import { GC_COLLECTION_BATCH_SIZE, GC_RUN_DOCUMENT_BYTES } from "../../GC/collectionLimits.ts";
 import type { ObservedSourceChunk } from "./collector.chunks.ts";
 import { parseRevisionIdentifier } from "../../../pouchdb/revisionIdentity.ts";
-import { hasOnlyKeys, isDigest, isNonEmptyString, isRecord } from "./deviceSummaryValidation.ts";
+import { hasOnlyKeys, isDigest, isNonEmptyString, isNonNegativeSafeInteger, isRecord } from "./deviceSummaryValidation.ts";
 import type { GcCollectionPlan } from "../../GC/collection.types.ts";
 import type { GcCollectorIO, GcDeletionIntentEntry } from "./collector.types.ts";
 import type { GcDeletion } from "./generation.ts";
@@ -204,9 +204,7 @@ function readSettled(value: unknown, id: string, intent: GcDeletionIntent): GCDe
     );
     const through = value.version === 1 ? intent.entries.length : value.through;
     requireEvidence(
-        typeof through === "number" &&
-            Number.isSafeInteger(through) &&
-            through >= 0 &&
+        isNonNegativeSafeInteger(through) &&
             through <= intent.entries.length &&
             (through === intent.entries.length || through % GC_COLLECTION_BATCH_SIZE === 0) &&
             value.deletions.length <= through &&

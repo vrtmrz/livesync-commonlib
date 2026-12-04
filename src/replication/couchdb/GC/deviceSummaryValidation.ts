@@ -1,4 +1,7 @@
 import { isChunk } from "../../../common/typeUtils.chunk.ts";
+import { isNonEmptyString } from "../../../common/utils.type.ts";
+
+export { isNonEmptyString, isRecord } from "../../../common/utils.type.ts";
 
 const MAX_PARTICIPANTS = 128;
 
@@ -8,14 +11,8 @@ export function requireValid(condition: unknown): asserts condition {
     }
 }
 
-export { isRecord } from "../../../common/utils.type.ts";
-
 export function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
     return Object.keys(value).every((key) => keys.includes(key));
-}
-
-export function isNonEmptyString(value: unknown): value is string {
-    return typeof value === "string" && value.length > 0;
 }
 
 export { isDigest, isNonNegativeSafeInteger, isPublication } from "../../GC/publication.predicates.ts";

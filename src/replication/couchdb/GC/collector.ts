@@ -183,22 +183,37 @@ function checkNewControlRevision(previous: string, next: string): void {
 
 type LockedControl = Exclude<GcGenerationControl, GcOpenGenerationControl>;
 
-function isOriginalRun(authority: DeviceAgreementAuthority, plan: GcCollectionPlan): boolean {
+/** Verify that the authority still names the same members and their recorded positions. */
+function hasOriginalMembership(authority: DeviceAgreementAuthority, plan: GcCollectionPlan): boolean {
     const members = membersFor(authority, plan.owner);
     return !!members && JSON.stringify(members) === JSON.stringify(plan.members);
 }
 
+/** Check the run identity available on a lock before reading its plan. */
+function matchesRequestedRun(control: LockedControl, request: GcRunRequest): boolean {
+    return control.runId === request.runId && control.owner === request.owner.deviceId;
+}
+
+/** Match the persisted plan to the run and generation recorded in the lock. */
 function sameLockedRun(control: LockedControl, plan: GcCollectionPlan): boolean {
     return (
-        control.runId === plan.runId &&
-        control.owner === plan.owner.deviceId &&
+        matchesRequestedRun(control, plan) &&
         control.started === plan.started &&
         control.completedGeneration === plan.precedingGeneration
     );
 }
 
-function ownsPlan(request: GcRunRequest, plan: GcCollectionPlan): boolean {
-    return request.owner.deviceId === plan.owner.deviceId && request.owner.databaseId === plan.owner.databaseId;
+/** Verify the request's owner binding and the plan's original membership. */
+function matchesRequestedPlan(
+    request: GcRunRequest,
+    plan: GcCollectionPlan,
+    authority: DeviceAgreementAuthority
+): boolean {
+    return (
+        request.owner.deviceId === plan.owner.deviceId &&
+        request.owner.databaseId === plan.owner.databaseId &&
+        hasOriginalMembership(authority, plan)
+    );
 }
 
 function completedOutcome(plan: GcCollectionPlan, deletions: readonly GcDeletion[]): GcCollectionOutcome {
@@ -219,7 +234,7 @@ async function verifyOpenResult(
 ): Promise<GcCollectionOutcome> {
     const expected = buildGcGenerationResult(plan.remoteId, plan.precedingGeneration + 1, deletions).control;
     requireDeleteOutcome(
-        isOriginalRun(current, plan) &&
+        hasOriginalMembership(current, plan) &&
             current.gc?.state === "open" &&
             current.gc.completedGeneration === expected.completedGeneration &&
             current.gc.result?.digest === expected.result?.digest &&
@@ -331,12 +346,12 @@ export async function resumeGcBatch(request: GcRunRequest, io: GcCollectorIO): P
         if (!authority.revision || !current || current.state === "preparing" || current.state === "manual-recovery") {
             return { kind: "blocked", reason: "run-mismatch" };
         }
-        if (current.state !== "open" && (current.runId !== runId || current.owner !== request.owner.deviceId)) {
+        if (current.state !== "open" && !matchesRequestedRun(current, request)) {
             return { kind: "blocked", reason: "run-mismatch" };
         }
 
         const plan = await readGcCollectionPlan(io.readDocument, remoteId, runId);
-        if (!ownsPlan(request, plan) || !isOriginalRun(authority, plan)) {
+        if (!matchesRequestedPlan(request, plan, authority)) {
             return { kind: "blocked", reason: "run-mismatch" };
         }
         const intent = await readGcDeletionIntent(io, plan);
@@ -376,13 +391,12 @@ export async function cancelGcBatch(request: GcRunRequest, io: GcCollectorIO): P
         if (
             !authority.revision ||
             current?.state !== "preparing" ||
-            current.runId !== runId ||
-            current.owner !== request.owner.deviceId
+            !matchesRequestedRun(current, request)
         ) {
             return { kind: "blocked", reason: "run-mismatch" };
         }
         const plan = await readGcCollectionPlan(io.readDocument, remoteId, runId);
-        if (!ownsPlan(request, plan) || !isOriginalRun(authority, plan) || !sameLockedRun(current, plan)) {
+        if (!matchesRequestedPlan(request, plan, authority) || !sameLockedRun(current, plan)) {
             return { kind: "blocked", reason: "run-mismatch" };
         }
         checkNewControlRevision(plan.controlRevision, authority.revision);

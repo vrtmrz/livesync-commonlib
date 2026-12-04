@@ -1,10 +1,8 @@
+import { isNonEmptyString, isRecord } from "../common/utils.type.ts";
+
 interface RevisionIdentifier {
     generation: number;
     hash: string;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 export function matchesRevisionIdentity(
@@ -34,7 +32,7 @@ export function readRevisionAncestry(value: unknown, revision: RevisionIdentifie
         value.ids.length > 0 &&
         value.ids.length <= revision.generation &&
         value.ids[0] === revision.hash &&
-        value.ids.every((id) => typeof id === "string" && id.length > 0)
+        value.ids.every(isNonEmptyString)
     ) {
         return value.ids;
     }

@@ -11,7 +11,7 @@ import {
     chunkRows,
     closeSourceConflicts,
     currentChunk,
-    readRow,
+    readWinningChunkRow,
     type ObservedSourceChunk,
 } from "./collector.chunks.ts";
 import type { GcCollectorIO } from "./collector.types.ts";
@@ -50,21 +50,11 @@ function acceptedDeletions(sources: readonly GcDeletionIntentEntry[], rows: read
     return { deletions, conflicts };
 }
 
-function currentRevision(rows: ReadonlyMap<string, unknown>, id: string): string | undefined {
-    const row = rows.get(id);
-    if (isRecord(row) && row.id === id && row.error === undefined && isRecord(row.value)) {
-        const { rev } = row.value;
-        if (typeof rev === "string" && parseRevisionIdentifier(rev)) {
-            return rev;
-        }
-    }
-}
-
+/** Return a tombstone revision only when CouchDB reports it as the current winner. */
 function deletedWinner(rows: ReadonlyMap<string, unknown>, id: string): string | undefined {
-    const rev = currentRevision(rows, id);
-    const row = rev && readRow(rows, { id, rev });
-    if (row && isRecord(row.value) && row.value.deleted === true && row.doc == null) {
-        return rev;
+    const row = readWinningChunkRow(rows, id);
+    if (row?.deleted === true && row.doc == null && parseRevisionIdentifier(row.rev)) {
+        return row.rev;
     }
 }
 
@@ -127,8 +117,12 @@ async function hasUnaffectedLiveChunk(
     rows: ReadonlyMap<string, unknown>,
     source: GcDeletionIntentEntry
 ): Promise<boolean> {
-    const rev = currentRevision(rows, source.id);
-    if (source.losing === undefined || !rev || rev === source.rev || source.losing.includes(rev)) {
+    const row = readWinningChunkRow(rows, source.id);
+    if (source.losing === undefined || !row || !parseRevisionIdentifier(row.rev)) {
+        return false;
+    }
+    const { rev } = row;
+    if (rev === source.rev || source.losing.includes(rev)) {
         return false;
     }
     const chunk = currentChunk(rows, { id: source.id, rev });
