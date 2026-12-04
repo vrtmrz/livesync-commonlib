@@ -20,7 +20,7 @@ import {
     readDeviceSyncSummaries,
     type DeviceSyncSummaryEvidence,
     type DeviceSyncSummaryStore,
-} from "./couchdb/deviceSyncSummary.ts";
+} from "./couchdb/GC/deviceSyncSummary.ts";
 import { LiveSyncJournalReplicator } from "@lib/replication/journal/LiveSyncJournalReplicator.ts";
 import { MinioStorageAdapter } from "@lib/replication/journal/objectstore/MinioStorageAdapter.ts";
 import { InjectableRemoteService } from "@lib/services/implements/injectable/InjectableRemoteService.ts";

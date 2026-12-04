@@ -1,5 +1,6 @@
 import { DiagnosticReadError, type DiagnosticDocumentLeaves } from "./types.ts";
 
+/** Limit each body-free changes response while inspecting a whole revision tree. */
 export const DIAGNOSTIC_LEAF_PAGE_SIZE = 256;
 
 export function isDiagnosticSequence(value: unknown): value is string | number {

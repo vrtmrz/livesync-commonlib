@@ -3,7 +3,7 @@ import type { RemoteDBSettings, RemotePreferredTweakResult } from "@lib/common/t
 import type { JoinedDevicesSnapshot, ForgetJoinedDeviceResult } from "./joinedDevices.ts";
 import type { RemoteDBStatus } from "./LiveSyncAbstractReplicator.ts";
 import { CAPABILITY_NOT_APPLICABLE, type CapabilitySupport } from "./ProviderCapability.ts";
-import type { DeviceSyncSummarySession } from "./couchdb/deviceSyncSummary.ts";
+import type { DeviceSyncSummarySession } from "./GC/deviceSummary.types.ts";
 import type { InitialFetchFastForward } from "./couchdb/fastForward.ts";
 
 /** Stable machine identifiers for finite provider-owned remote resources. */

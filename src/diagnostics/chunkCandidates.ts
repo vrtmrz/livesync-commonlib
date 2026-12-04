@@ -1,3 +1,5 @@
+import { untilInspectionAborts } from "./inspectionSignal.ts";
+import { readCouchDBMetadataChunkReferences } from "../replication/couchdb/GC/deviceAgreementAuthority.ts";
 import { parseRevisionIdentifier } from "../pouchdb/revisionIdentity.ts";
 import {
     inspectFileChunkReferences,
@@ -197,6 +199,7 @@ export async function inspectChunkCandidates({
             leaves,
             evidence: files.get(id) ?? emptyFileEvidence(),
             participantCount,
+            readReferences: readCouchDBMetadataChunkReferences,
             readMissingRevisionReferences,
             signal,
         });
@@ -239,10 +242,7 @@ export async function inspectChunkCandidates({
         } catch {
             coverage.enumerationComplete = false;
         }
-        for (const id of files.keys()) {
-            if (signal?.aborted) {
-                break;
-            }
+        for (const id of untilInspectionAborts(files.keys(), signal)) {
             await inspectFile(id);
         }
         if (!signal?.aborted) {

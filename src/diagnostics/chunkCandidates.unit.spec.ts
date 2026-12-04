@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import type { DocumentID, EntryDoc } from "../common/types.ts";
-import { DEVICE_AGREEMENT_CONTROL_ID } from "../replication/couchdb/deviceAgreementAuthority.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "../replication/couchdb/GC/deviceAgreementAuthority.ts";
 import {
     DiagnosticReadError,
     createLocalDiagnosticSource,

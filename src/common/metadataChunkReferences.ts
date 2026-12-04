@@ -1,5 +1,6 @@
 import type { EntryDoc } from "./types.ts";
-import { EntryTypes } from "./models/db.const.ts";
+import { ChunkTypes, EntryTypes } from "./models/db.const.ts";
+import { readLegacyInlineData } from "./utils.doc.ts";
 import { isMetadataChunkId } from "./typeUtils.chunk.ts";
 
 export interface MetadataChunkReferences {
@@ -7,9 +8,8 @@ export interface MetadataChunkReferences {
     complete: boolean;
 }
 
-const NON_CHUNK_RECORD_TYPES = new Set<unknown>([
-    EntryTypes.CHUNK,
-    EntryTypes.CHUNK_PACK,
+const NON_REFERENCING_TYPES = new Set<string>([
+    ...ChunkTypes,
     EntryTypes.VERSION_INFO,
     EntryTypes.SYNC_INFO,
     EntryTypes.SYNC_PARAMETERS,
@@ -26,6 +26,15 @@ const TOMBSTONE_FIELDS = new Set([
     "_deleted_conflicts",
 ]);
 
+/** Only a bare CouchDB tombstone proves that no application references remain. */
+function isBareTombstone(fields: Record<string, unknown>): boolean {
+    return fields._deleted === true && Object.keys(fields).every((key) => TOMBSTONE_FIELDS.has(key));
+}
+
+function hasKnownNonReferencingType(type: unknown): boolean {
+    return typeof type === "string" && NON_REFERENCING_TYPES.has(type);
+}
+
 /** Reads known chunk references and reports whether the document's reference shape is complete. */
 export function readMetadataChunkReferences(
     document: EntryDoc,
@@ -37,17 +46,12 @@ export function readMetadataChunkReferences(
         return { chunkIds, complete: Array.isArray(fields.children) && fields.children.length === chunkIds.length };
     }
 
-    const tombstone = document._deleted === true && Object.keys(document).every((key) => TOMBSTONE_FIELDS.has(key));
-    const inlineLegacy =
-        (fields.type === undefined || fields.type === EntryTypes.NOTE_LEGACY) &&
-        (typeof fields.data === "string" ||
-            (Array.isArray(fields.data) && fields.data.every((part) => typeof part === "string")));
     return {
         chunkIds: [],
         complete:
-            tombstone ||
-            inlineLegacy ||
-            NON_CHUNK_RECORD_TYPES.has(fields.type) ||
+            isBareTombstone(fields) ||
+            readLegacyInlineData(fields) !== undefined ||
+            hasKnownNonReferencingType(fields.type) ||
             (isAdditionalNoReferenceDocument?.(fields) ?? false),
     };
 }

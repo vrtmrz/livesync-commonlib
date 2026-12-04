@@ -1,33 +1,28 @@
-import type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState, CouchDBGcManagement } from "@lib/replication";
-import { sameGcLocalBinding } from "@lib/replication/couchdb/gcLocalBinding.ts";
+import type {
+    CouchDBGcFreshFetchScope,
+    CouchDBGcFreshFetchState,
+    CouchDBGCFreshFetchManagement,
+} from "@lib/replication";
+import { sameGcLocalBinding } from "@lib/replication/GC/localBinding.ts";
 import { isActiveReplicatorContextBoundToSetting } from "@lib/replication/ReplicatorProvider";
 import type { ReplicatorService } from "@lib/services/base/ReplicatorService";
 import type { SettingService } from "@lib/services/base/SettingService";
 
 type Settings = ReturnType<SettingService["currentSettings"]>;
-type FreshFetchProvider = Pick<
-    CouchDBGcManagement,
-    "getCouchDBGcFreshFetchState" | "pullCouchDBGcFreshFetch" | "completeCouchDBGcFreshFetch"
->;
-
 export async function withGcFreshFetchProvider<T>(
     replicator: ReplicatorService,
     settings: Settings,
-    perform: (provider: FreshFetchProvider) => Promise<T>
+    perform: (provider: CouchDBGCFreshFetchManagement) => Promise<T>
 ): Promise<T> {
     const result = await replicator.runWithActiveReplicatorContext(async (context) => {
         if (!isActiveReplicatorContextBoundToSetting(context, settings)) {
             throw new Error("The selected CouchDB connection changed during Fetch.");
         }
-        const provider = context.replicator as Partial<FreshFetchProvider>;
-        if (
-            typeof provider.getCouchDBGcFreshFetchState !== "function" ||
-            typeof provider.pullCouchDBGcFreshFetch !== "function" ||
-            typeof provider.completeCouchDBGcFreshFetch !== "function"
-        ) {
+        const provider = context.replicator.couchDBGC?.freshFetch;
+        if (!provider) {
             throw new Error("The selected CouchDB connection cannot join Coordinated GC after Fetch.");
         }
-        return { value: await perform(provider as FreshFetchProvider) };
+        return { value: await perform(provider) };
     });
     if (!result) {
         throw new Error("The selected CouchDB connection is unavailable for Fetch.");

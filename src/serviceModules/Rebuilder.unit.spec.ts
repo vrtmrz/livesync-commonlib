@@ -1481,9 +1481,13 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
                 configurationIdentity: () => "configured",
             },
             replicator: {
-                getCouchDBGcFreshFetchState: read,
-                pullCouchDBGcFreshFetch: pull,
-                completeCouchDBGcFreshFetch: complete,
+                couchDBGC: {
+                    freshFetch: {
+                        getCouchDBGcFreshFetchState: read,
+                        pullCouchDBGcFreshFetch: pull,
+                        completeCouchDBGcFreshFetch: complete,
+                    },
+                },
             },
         };
         Object.assign(services.replicator, {

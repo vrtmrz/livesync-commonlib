@@ -29,6 +29,7 @@ import {
     putDBEntryAsIndependentRoot,
     storeDeletionByPathAtRevision,
 } from "./EntryManagerImpls";
+import { withLocalGCTransition, withLocalMetadataWrite } from "./LocalMetadataWriteGate.ts";
 
 export interface EntryManagerOptions {
     hashManager: HashManager;
@@ -126,28 +127,48 @@ export class EntryManager {
     }
 
     async deleteDBEntry(path: FilePathWithPrefix | FilePath, opt?: PouchDB.Core.GetOptions): Promise<boolean> {
-        await this.checkPathIdentity();
-        return await deleteDBEntryByPath(this.serviceHost, this, path, opt);
+        return await this.withMetadataWrite(async () => {
+            await this.checkPathIdentity();
+            return await deleteDBEntryByPath(this.serviceHost, this, path, opt);
+        });
     }
 
     async storeDeletionAtRevision(path: FilePathWithPrefix | FilePath, baseRevision: string) {
-        await this.checkPathIdentity();
-        return await storeDeletionByPathAtRevision(this.serviceHost, this, path, baseRevision);
+        return await this.withMetadataWrite(async () => {
+            await this.checkPathIdentity();
+            return await storeDeletionByPathAtRevision(this.serviceHost, this, path, baseRevision);
+        });
     }
 
     async putDBEntry(note: SavingEntry, onlyChunks?: boolean, conflictBaseRev?: string) {
-        await this.checkPathIdentity();
-        return await putDBEntry(this.serviceHost, this, note, onlyChunks, conflictBaseRev);
+        return await this.withMetadataWrite(async () => {
+            await this.checkPathIdentity();
+            return await putDBEntry(this.serviceHost, this, note, onlyChunks, conflictBaseRev);
+        });
     }
 
     async putDBEntryWithLiveBaseRevision(note: SavingEntry, baseRevision: string, onlyChunks?: boolean) {
-        await this.checkPathIdentity();
-        return await putDBEntryWithLiveBaseRevision(this.serviceHost, this, note, baseRevision, onlyChunks);
+        return await this.withMetadataWrite(async () => {
+            await this.checkPathIdentity();
+            return await putDBEntryWithLiveBaseRevision(this.serviceHost, this, note, baseRevision, onlyChunks);
+        });
     }
     /** Store unknown ancestry as a fresh root; return the Metadata write result or `false`. */
     async putDBEntryAsIndependentRoot(note: SavingEntry) {
-        await this.checkPathIdentity();
-        return await putDBEntryAsIndependentRoot(this.serviceHost, this, note);
+        return await this.withMetadataWrite(async () => {
+            await this.checkPathIdentity();
+            return await putDBEntryAsIndependentRoot(this.serviceHost, this, note);
+        });
+    }
+
+    /** Run one normal local Metadata mutation; concurrent mutations may proceed together. */
+    withMetadataWrite<T>(operation: () => T | PromiseLike<T>): Promise<T> {
+        return withLocalMetadataWrite(this.localDatabase, operation);
+    }
+
+    /** Exclude normal local Metadata mutations until the generation transition completes. */
+    withGCTransition<T>(operation: () => T | PromiseLike<T>): Promise<T> {
+        return withLocalGCTransition(this.localDatabase, operation);
     }
 
     private async checkPathIdentity(): Promise<void> {

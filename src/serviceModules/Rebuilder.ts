@@ -46,7 +46,7 @@ import {
 import { isRemediationModeActive, parseHeaderValues } from "@lib/common/utils";
 import { sizeToHumanReadable } from "octagonal-wheels/number";
 import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
-import { sameGcLocalBinding } from "@lib/replication/couchdb/gcLocalBinding.ts";
+import { sameGcLocalBinding } from "@lib/replication/GC/localBinding.ts";
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance.ts";
 import type {
     CouchDBGcFreshFetchScope,

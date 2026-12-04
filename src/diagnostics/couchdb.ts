@@ -1,3 +1,4 @@
+import { isRecord } from "../common/utils.type.ts";
 import { DOCID_SYNC_PARAMETERS, type EntryDoc, type RemoteDBSettings } from "../common/types.ts";
 import { isObfuscatedEntry, parseHeaderValues } from "../common/utils.ts";
 import { getConfiguredFunctionsForEncryption, isEncryptedMeta } from "../pouchdb/encryption.ts";
@@ -24,10 +25,6 @@ export interface CouchDBDiagnosticSourceOptions {
     settings: RemoteDBSettings;
     fetch(request: string, options: RequestInit): Promise<Response>;
     signal?: AbortSignal;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-    return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function revisionKey({ id, rev }: DiagnosticRevisionRequest): string {

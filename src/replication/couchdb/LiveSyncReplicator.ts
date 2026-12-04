@@ -1,3 +1,9 @@
+import { sameGcLocalBinding, type GcLocalBinding } from "../GC/localBinding.ts";
+import {
+    watchGCControlChanges,
+    type GCControlChangeNotification,
+    type GCControlChangeWatch,
+} from "./GC/controlChanges.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import {
@@ -122,7 +128,7 @@ import {
     isMissingDeviceAgreementControl,
     projectDeviceAgreementAuthority,
     type DeviceAgreementProjectionMode,
-} from "./deviceAgreementAuthority.ts";
+} from "./GC/deviceAgreementAuthority.ts";
 import {
     cancelCouchDBGcBatch,
     collectCouchDBGcBatch,
@@ -141,6 +147,7 @@ import {
     type CouchDBGcContext,
     type CouchDBGcEnrolmentRequest,
     type CouchDBGcEnrolmentResult,
+    type CouchDBGCProviderCapabilities,
     type CouchDBGcManagement,
     type CouchDBGcMembershipContext,
     type CouchDBGcMembershipSnapshot,
@@ -148,32 +155,30 @@ import {
     type CouchDBGcReleaseRequest,
     type CouchDBGcRemoveDeviceRequest,
     type CouchDBGcResumeRequest,
-} from "./couchDBGcManagement.ts";
-import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./deviceSyncSummary.ts";
-import { createGcChunkVerifier } from "./gcChunkRepair.ts";
-import { createGcCollectorRecoveryStore } from "./gcCollectorRecovery.ts";
+} from "./GC/management.ts";
+import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./GC/deviceSyncSummary.ts";
+import { createGcChunkVerifier } from "./GC/chunkRepair.ts";
+import { createGcCollectorRecoveryStore } from "./GC/collectorRecovery.ts";
 import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
 import {
     initialiseGcFreshFetchPosition,
     planGcGeneration,
     readGcLocalState,
     writeGcLocalState,
-} from "./gcGenerationState.ts";
-import { sameGcLocalBinding, type GcLocalBinding } from "./gcLocalBinding.ts";
+} from "./GC/generationState.ts";
 import {
     checkGcFreshFetchScope,
     completeGcFreshFetch,
     getGcFreshFetchState,
     type CouchDBGcFreshFetchScope,
     type CouchDBGcFreshFetchState,
-} from "./gcFreshFetch.ts";
+} from "./GC/freshFetch.ts";
 import {
     GcAdmissionChangedError,
-    guardGcFreshFetchSource,
     prepareGcTransfer,
     projectGcAuthority,
     readGcControlRows,
-} from "./gcOutgoingReplication.ts";
+} from "./GC/outgoingReplication.ts";
 
 export type { OwnedCouchDBConnection, RemoteConnectionOpenOptions } from "@lib/services/base/RemoteConnection.ts";
 
@@ -319,23 +324,38 @@ type EventParamArray<T extends {}> =
     | ["error", unknown]
     | ["denied", unknown]
     | ["paused", unknown]
+    | ["reconnect", unknown]
+    | ["gc-control-watch-error", unknown]
     | ["finally"];
 
 async function* genReplication(
     s: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc>,
     signal: AbortSignal,
-    log: LogFunction
+    log: LogFunction,
+    managedGcSession = false,
+    gcControlChangeNotification?: Promise<GCControlChangeNotification>
 ) {
     const inbox = new StreamInbox<EventParamArray<EntryDoc>>({ capacity: 10000 });
     const push = function (e: EventParamArray<EntryDoc>) {
         if (signal.aborted || inbox.isClosed) return;
         if (inbox.post(e)) return;
         log(`Replication event queue is full: ${e[0]}`, LOG_LEVEL_VERBOSE);
-        if (e[0] === "error" || e[0] === "denied") {
+        if (
+            e[0] === "error" ||
+            e[0] === "denied" ||
+            e[0] === "reconnect" ||
+            e[0] === "gc-control-watch-error"
+        ) {
             inbox.error(e[1]);
         } else if (e[0] === "complete" || e[0] === "finally") {
             inbox.close();
         }
+    };
+    let reconnectRequested = false;
+    const requestManagedReconnect = (error: unknown) => {
+        if (!managedGcSession || error === undefined || reconnectRequested) return;
+        reconnectRequested = true;
+        push(["reconnect", error]);
     };
 
     //@ts-ignore
@@ -345,11 +365,26 @@ async function* genReplication(
     void s.on("active", () => push(["active"]));
     void s.on("denied", (err) => push(["denied", err]));
     void s.on("error", (err) => push(["error", err]));
-    void s.on("paused", (err) => push(["paused", err]));
+    void s.on("paused", (err) => {
+        push(["paused", err]);
+        requestManagedReconnect(err);
+    });
+    const childReplications = s as unknown as {
+        pull?: PouchDB.Replication.Replication<EntryDoc>;
+        push?: PouchDB.Replication.Replication<EntryDoc>;
+    };
+    const reconnectSources: PouchDB.Replication.Replication<EntryDoc>[] = [];
+    if (managedGcSession) {
+        for (const source of [childReplications.pull, childReplications.push]) {
+            if (!source || source === s) continue;
+            source.addListener("paused", requestManagedReconnect);
+            reconnectSources.push(source);
+        }
+    }
     // With retries enabled, PouchDB emits requestError before pausing. The
-    // combined Sync forwards the pause without the child error. Listen on the
-    // pull itself to settle a receive-policy rejection before PouchDB retries.
-    const requestSource = (s as { pull?: PouchDB.Replication.Replication<EntryDoc> }).pull ?? s;
+    // combined Sync may only forward the pause after both directions pause,
+    // so managed sessions also observe their public child pause events above.
+    const requestSource = childReplications.pull ?? s;
     let policyFailureReported = false;
     const onRequestError = (error: unknown) => {
         if (policyFailureReported) return;
@@ -358,6 +393,15 @@ async function* genReplication(
         push(["error", error]);
     };
     requestSource.addListener("requestError", onRequestError);
+    if (gcControlChangeNotification) {
+        void gcControlChangeNotification.then((notification) => {
+            if (notification.kind === "changed") {
+                push(["reconnect", new Error("The CouchDB garbage-collection control changed during push.")]);
+            } else {
+                push(["gc-control-watch-error", notification.error]);
+            }
+        });
+    }
     void s.then(() => push(["finally"])).catch(() => push(["finally"]));
     const onAbort = () => inbox.close();
     signal.addEventListener("abort", onAbort, { once: true });
@@ -378,6 +422,9 @@ async function* genReplication(
     } finally {
         signal.removeEventListener("abort", onAbort);
         requestSource.removeListener("requestError", onRequestError);
+        for (const source of reconnectSources) {
+            source.removeListener("paused", requestManagedReconnect);
+        }
         s.cancel();
         inbox.close();
     }
@@ -415,6 +462,13 @@ export interface CouchDBReplicationConnection extends OwnedCouchDBConnection<Ent
 
 export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implements CouchDBGcManagement {
     declare env: LiveSyncCouchDBReplicatorEnv;
+
+    readonly couchDBGC: CouchDBGCProviderCapabilities = {
+        management: this,
+        deviceManagement: this,
+        deviceSyncSummary: this,
+        freshFetch: this,
+    };
 
     /**
      * Keep Continuous ownership visible before CouchDB has created its live
@@ -808,7 +862,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
         reportCancelledAsDone = true,
-        gcControlRevision?: string | null
+        gcControlRevision?: string | null,
+        gcControlChangeNotification?: Promise<GCControlChangeNotification>
     ): Promise<SyncProcessingResult> {
         const outcome = await this.runSyncTransfer(
             syncHandler,
@@ -818,7 +873,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             syncMode,
             retrying,
             reportCancelledAsDone,
-            gcControlRevision
+            gcControlRevision,
+            gcControlChangeNotification
         );
         return outcome instanceof UnsupportedEncryptedDocumentFormatError ? outcome : outcome.action;
     }
@@ -841,7 +897,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
         reportCancelledAsDone = true,
-        gcControlRevision?: string | null
+        gcControlRevision?: string | null,
+        gcControlChangeNotification?: Promise<GCControlChangeNotification>
     ): Promise<SyncTransferResult> {
         const databaseOwner = this.env.services.database?.localDatabaseDirect;
         const controller = new AbortController();
@@ -860,7 +917,23 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 this.updateInfo();
             }
         );
-        const gen = genReplication(syncHandler, controller.signal, this.log.bind(this));
+        const gen = genReplication(
+            syncHandler,
+            controller.signal,
+            this.log.bind(this),
+            typeof gcControlRevision === "string",
+            gcControlChangeNotification
+        );
+        let pauseReported = false;
+        const hasChangedGcControl = (docs: readonly { _id: string; _rev?: string }[]) =>
+            gcControlRevision !== undefined &&
+            docs.some((doc) => doc._id === DEVICE_AGREEMENT_CONTROL_ID && doc._rev !== gcControlRevision);
+        const restartForGcControlChange = async () => {
+            // The ordinary pull carries lock changes and notifications for private repair requests.
+            syncHandler.cancel();
+            await syncHandler;
+            return { action: "NEED_RESURRECT" } as const;
+        };
         try {
             for await (const [type, e] of gen) {
                 // Pacing replication.
@@ -876,25 +949,19 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         if ("direction" in e) {
                             if (e.direction == "pull") {
                                 this.lastSyncPullSeq = Number(`${e.change.last_seq}`.split("-")[0]);
+                                if (hasChangedGcControl(e.change.docs)) {
+                                    return await restartForGcControlChange();
+                                }
                             } else {
                                 this.lastSyncPushSeq = Number(`${e.change.last_seq}`.split("-")[0]);
                             }
                             await this.replicationChangeDetected(e, showResult, docSentOnStart, docArrivedOnStart);
-                            if (
-                                gcControlRevision !== undefined &&
-                                e.direction === "pull" &&
-                                e.change.docs.some(
-                                    (doc) => doc._id === DEVICE_AGREEMENT_CONTROL_ID && doc._rev !== gcControlRevision
-                                )
-                            ) {
-                                // The ordinary pull carries lock changes and notifications for private repair requests.
-                                syncHandler.cancel();
-                                await syncHandler;
-                                return { action: "NEED_RESURRECT" };
-                            }
                         } else {
                             if (syncMode == "pullOnly") {
                                 this.lastSyncPullSeq = Number(`${e.last_seq}`.split("-")[0]);
+                                if (hasChangedGcControl(e.docs)) {
+                                    return await restartForGcControlChange();
+                                }
                                 await this.replicationChangeDetected(
                                     { direction: "pull", change: e },
                                     showResult,
@@ -930,6 +997,19 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     case "denied":
                         this.replicationDenied(e);
                         return { action: "FAILED" };
+                    case "gc-control-watch-error": {
+                        syncHandler.cancel();
+                        await syncHandler;
+                        this.syncStatus = "ERRORED";
+                        this.updateInfo();
+                        this.log(
+                            "The CouchDB garbage-collection control could not be monitored during push.",
+                            LOG_LEVEL_NOTICE,
+                            "sync"
+                        );
+                        this.log(e, LOG_LEVEL_VERBOSE);
+                        return { action: "FAILED", networkFailure: getReplicationNetworkFailure(e) };
+                    }
                     case "error": {
                         const gc = this.settleChangedGcAdmission(e);
                         if (gc) {
@@ -960,8 +1040,20 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         return { action: "FAILED", networkFailure };
                     }
                     case "paused":
-                        this.replicationPaused();
+                        if (!pauseReported) {
+                            this.replicationPaused();
+                            pauseReported = true;
+                        }
                         break;
+                    case "reconnect":
+                        // Stop before PouchDB's scheduled retry issues another request; the outer retry re-admits GC.
+                        if (!pauseReported) {
+                            this.replicationPaused();
+                            pauseReported = true;
+                        }
+                        syncHandler.cancel();
+                        await syncHandler;
+                        return { action: "NEED_RESURRECT" };
                     case "finally":
                         break;
                     default:
@@ -1416,6 +1508,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 }
                 const { db, syncOptionBase } = ret;
                 const gcSession = new AbortController();
+                let gcControlWatch: GCControlChangeWatch | undefined;
                 try {
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -1437,14 +1530,17 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                               localDB,
                               db,
                               gcSession.signal,
-                              cancellationRequested,
-                              syncMode === "pushOnly"
+                              cancellationRequested
                           );
                     if ("status" in gc) {
                         return gc;
                     }
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (syncMode === "pushOnly" && typeof gc.controlRevision === "string") {
+                        // Seed before GC admission above, then observe only later control revisions on this connection.
+                        gcControlWatch = watchGCControlChanges(db, ret.info.update_seq, gc.controlRevision);
                     }
                     if (showResult) {
                         this.log(this.translate("liveSyncReplicator.checkingLastSyncPoint"), LOG_LEVEL_NOTICE, "sync");
@@ -1480,7 +1576,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         syncMode,
                         retrying,
                         false,
-                        gc.controlRevision
+                        gc.controlRevision,
+                        gcControlWatch?.notification
                     );
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -1548,6 +1645,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     }
                     return COUCHDB_REPLICATION_FAILED;
                 } finally {
+                    if (gcControlWatch) {
+                        await gcControlWatch.close();
+                    }
                     gcSession.abort();
                     await this.closeRemoteConnection(ret);
                 }
@@ -2106,8 +2206,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         localDB,
                         db,
                         gcSession.signal,
-                        () => this.continuousStopRequested,
-                        true
+                        () => this.continuousStopRequested
                     );
                     if ("status" in gc) {
                         return gc;
@@ -2920,10 +3019,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             return revision;
         };
         const controlRevision = await checkFreshFetch();
-        const target = guardGcFreshFetchSource(remote, async () => {
-            await checkFreshFetch();
-        });
-        return { controlRevision, target, checkFreshFetch };
+        return { controlRevision, target: remote, checkFreshFetch };
     }
 
     private async prepareGcTransfer(
@@ -2932,8 +3028,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         local: PouchDB.Database<EntryDoc>,
         db: PouchDB.Database<EntryDoc>,
         signal: AbortSignal,
-        cancellationRequested: () => boolean,
-        checkControlPerBatch: boolean
+        cancellationRequested: () => boolean
     ): Promise<PreparedGcTransfer | CouchDBReplicationFailure> {
         const remote = db as IdentifiedDatabase & { type?: () => string };
         if (remote.type?.() !== "http") {
@@ -2991,8 +3086,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     requestRepair: (binding, deletion) =>
                         withSameManagementBinding(binding, (context) => requestCouchDBGcChunkRepair(context, deletion)),
                     checkActive,
-                    getTransferSignal: () => this.controller?.signal,
-                    checkControlPerBatch,
+                    withLocalGCTransition: (operation) =>
+                        localOwner.managers.entryManager.withGCTransition(operation),
                 }
             );
             if (prepared.applied) {
@@ -3357,7 +3452,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     checkSnapshot();
                     await checkBinding();
                     const managementStore = createDeviceSyncSummaryStore(documents, checkSnapshot, checkBinding);
-                    const { publishOwnerSummaryForReadmission } = await import("./deviceSyncSummary.ts");
+                    const { publishOwnerSummaryForReadmission } = await import("./GC/deviceSyncSummary.ts");
                     return await publishOwnerSummaryForReadmission(
                         { remoteId, deviceId, store: managementStore },
                         { ...evidence, databaseId },

@@ -15,9 +15,12 @@ import {
     type SavingEntry,
     type diff_result_leaf,
     SuffixDatabaseName,
+    IDPrefixes,
+    EntryTypes,
 } from "@lib/common/types.ts";
 import { isErrorOfMissingDoc } from "./utils_couchdb.ts";
 import { isTombstoneRevision } from "@lib/common/utils.doc.ts";
+import { withLocalMetadataWrite } from "@lib/managers/EntryManager/LocalMetadataWriteGate.ts";
 
 import { EVENT_CHUNK_FETCHED } from "@lib/managers/ChunkFetcher.ts";
 import type { LiveSyncEventHub } from "@lib/hub/hub.ts";
@@ -71,6 +74,14 @@ export type GeneratedChunk = {
     id: DocumentID;
     piece: string;
 };
+
+function isChunkOnlyWrite(document: { _id?: string; type?: string }): boolean {
+    return (
+        document.type === EntryTypes.CHUNK ||
+        document.type === EntryTypes.CHUNK_PACK ||
+        (document._id?.startsWith(IDPrefixes.Chunk) ?? false)
+    );
+}
 
 /** Optional host IO bound afresh to each prepared database instance. */
 export interface LiveSyncLocalDBRuntimeOptions {
@@ -608,17 +619,21 @@ export class LiveSyncLocalDB {
     }
 
     async removeRevision(docId: DocumentID, revision: string): Promise<boolean> {
-        try {
-            const doc = await this.localDatabase.get(docId, { rev: revision });
-            doc._deleted = true;
-            await this.localDatabase.put(doc);
-            return true;
-        } catch (ex) {
-            if (isErrorOfMissingDoc(ex)) {
-                this._log(`Remove revision: Missing target revision, ${docId}-${revision}`, LOG_LEVEL_VERBOSE);
+        const database = this.localDatabase;
+        const remove = async () => {
+            try {
+                const doc = await database.get(docId, { rev: revision });
+                doc._deleted = true;
+                await database.put(doc);
+                return true;
+            } catch (ex) {
+                if (isErrorOfMissingDoc(ex)) {
+                    this._log(`Remove revision: Missing target revision, ${docId}-${revision}`, LOG_LEVEL_VERBOSE);
+                }
             }
-        }
-        return false;
+            return false;
+        };
+        return isChunkOnlyWrite({ _id: docId }) ? await remove() : await withLocalMetadataWrite(database, remove);
     }
 
     /** Read a raw document by its known ID, with caller-wait retirement owned by this database. */
@@ -630,11 +645,15 @@ export class LiveSyncLocalDB {
     }
 
     removeRaw(docId: DocumentID, revision: string, options?: PouchDB.Core.Options): Promise<PouchDB.Core.Response> {
-        return this.localDatabase.remove(docId, revision, options || {});
+        const database = this.localDatabase;
+        const remove = () => database.remove(docId, revision, options || {});
+        return isChunkOnlyWrite({ _id: docId }) ? remove() : withLocalMetadataWrite(database, remove);
     }
 
     putRaw<T extends EntryDoc>(doc: T, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
-        return this.localDatabase.put(doc, options || {});
+        const database = this.localDatabase;
+        const put = () => database.put(doc, options || {});
+        return isChunkOnlyWrite(doc) ? put() : withLocalMetadataWrite(database, put);
     }
 
     /** Read a raw document listing with caller-wait retirement owned by this database. */
@@ -652,7 +671,9 @@ export class LiveSyncLocalDB {
         docs: Array<PouchDB.Core.PutDocument<T>>,
         options?: PouchDB.Core.BulkDocsOptions
     ): Promise<Array<PouchDB.Core.Response | PouchDB.Core.Error>> {
-        return this.localDatabase.bulkDocs(docs, options || {});
+        const database = this.localDatabase;
+        const put = () => database.bulkDocs(docs, options || {});
+        return docs.some((doc) => !isChunkOnlyWrite(doc)) ? withLocalMetadataWrite(database, put) : put();
     }
 
     // For compatibility

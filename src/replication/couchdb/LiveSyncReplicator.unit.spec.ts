@@ -7,11 +7,11 @@ import { createHash } from "node:crypto";
 import { HashManager } from "@lib/managers/HashManager/HashManager.ts";
 import { enableEncryption } from "@lib/pouchdb/encryption.ts";
 import type { ISettingService } from "@lib/services/base/IService.ts";
-import { digestGcResult, gcResultPageId } from "./gcGeneration.ts";
-import { readGcLocalState, writeGcLocalState } from "./gcGenerationState.ts";
-import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
-import { publishDeviceSyncSummary } from "./deviceSyncSummary.ts";
-import { gcRepairRequestDocumentId } from "./gcRepairRequests.ts";
+import { digestGcResult, gcResultPageId } from "./GC/generation.ts";
+import { readGcLocalState, writeGcLocalState } from "./GC/generationState.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "./GC/deviceAgreementAuthority.ts";
+import { publishDeviceSyncSummary } from "./GC/deviceSyncSummary.ts";
+import { gcRepairRequestDocumentId } from "./GC/repairRequests.ts";
 import { assert, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
@@ -170,7 +170,7 @@ function gcMetadata(path: string, children: string[], size = 1): PlainEntry {
 
 describe("LiveSyncCouchDBReplicator fresh Fetch", () => {
     it.each([false, true])(
-        "pulls incoming data only when Fetch is open (locked during pull: %s)",
+        "rechecks GC authority after Fetch (late lock at final check: %s)",
         async (lockDuringPull) => {
             const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
             const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
@@ -192,6 +192,7 @@ describe("LiveSyncCouchDBReplicator fresh Fetch", () => {
                     localDatabase: {
                         ...localDatabaseOwner(local),
                         managers: {
+                            entryManager: { withGCTransition: runLocalGCTransition },
                             hashManager: new HashManager({
                                 settingService: { currentSettings: () => settings } as ISettingService,
                             }),
@@ -239,16 +240,20 @@ describe("LiveSyncCouchDBReplicator fresh Fetch", () => {
                 if (lockDuringPull) {
                     const allDocs = remote.allDocs.bind(remote);
                     const from = local.replicate.from.bind(local.replicate);
-                    let pulling = false;
+                    let transferCompleted = false;
                     let locked = false;
                     const replicate = local.replicate;
-                    vi.spyOn(replicate, "from").mockImplementation((target, options) => {
-                        pulling = true;
-                        return from(target, options);
+                    const pull = vi.spyOn(replicate, "from").mockImplementation((target, options) => {
+                        expect(target).toBe(remote);
+                        const transfer = from(target, options);
+                        transfer.once("complete", () => {
+                            transferCompleted = true;
+                        });
+                        return transfer;
                     });
                     Object.assign(remote, {
                         allDocs: async (options: PouchDB.Core.AllDocsWithKeysOptions) => {
-                            if (pulling && !locked && options.keys?.includes(controlId)) {
+                            if (transferCompleted && !locked && options.keys?.includes(controlId)) {
                                 locked = true;
                                 const current = await remoteWire.get(controlId);
                                 await remoteWire.put({
@@ -265,19 +270,35 @@ describe("LiveSyncCouchDBReplicator fresh Fetch", () => {
                             return await allDocs(options);
                         },
                     });
-                    await expect(replicator.pullCouchDBGcFreshFetch(settings, scope!)).resolves.toBe(false);
+                    await expect(replicator.pullCouchDBGcFreshFetch(settings, scope!)).rejects.toThrow(
+                        "Fetch admission could not be verified"
+                    );
+                    expect(transferCompleted).toBe(true);
                     expect(locked).toBe(true);
-                    expect(bulkGet).not.toHaveBeenCalled();
-                    expect(incomingOnly).toHaveBeenCalledOnce();
-                    expect(incomingOnly.mock.calls[0]?.[0]).toMatchObject({
-                        docs: [{ _id: controlId, gc: { state: "preparing" } }],
-                    });
-                    await expect(local.get(incoming)).rejects.toMatchObject({ status: 404 });
+                    expect(pull).toHaveBeenCalledOnce();
+                    expect(pull.mock.calls[0]?.[0]).toBe(remote);
+                    const uploaded = incomingOnly.mock.calls.flatMap(([body]) =>
+                        Array.isArray(body) ? body : body.docs
+                    );
+                    expect(uploaded.map(({ _id }) => _id)).toEqual([controlId]);
+                    await expect(local.get(incoming)).resolves.toMatchObject({ _id: incoming });
                     await expect(readGcLocalState(local, scope!.binding)).resolves.toBeUndefined();
+                    await expect(replicator.completeCouchDBGcFreshFetch(settings, scope!)).rejects.toThrow(
+                        "membership is not open for Fetch"
+                    );
+                    await expect(remoteWire.get(controlId)).resolves.toMatchObject({
+                        members: [holder],
+                        gc: { state: "preparing", completedGeneration: 9 },
+                    });
+                    expect((await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID)).node_info[nodeId]).toBeUndefined();
+                    expect(applied).not.toHaveBeenCalled();
                     return;
                 }
 
+                const pull = vi.spyOn(local.replicate, "from");
                 await expect(replicator.pullCouchDBGcFreshFetch(settings, scope!)).resolves.toBe(true);
+                expect(pull).toHaveBeenCalledOnce();
+                expect(pull.mock.calls[0]?.[0]).toBe(remote);
                 expect(bulkGet).toHaveBeenCalled();
                 expect(incomingOnly).not.toHaveBeenCalled();
                 await expect(local.get(incoming)).resolves.toMatchObject({ _id: incoming });
@@ -390,7 +411,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
         expect(remote.close).toHaveBeenCalledOnce();
     });
 
-    it("repairs the losing Metadata leaf before pull and checks a later edit at the actual Pouch target", async () => {
+    it("reconciles Metadata and Chunk tombstones before ordinary transfer, then handles a later edit", async () => {
         const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remoteWire: PouchDB.Database = remote;
@@ -468,7 +489,6 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 body: BulkBody,
                 options?: PouchDB.Core.BulkDocsOptions
             ) => Promise<(PouchDB.Core.Response | PouchDB.Core.Error)[]>;
-            const allDocs = remote.allDocs.bind(remote);
             const request = vi.fn(async (body: BulkBody, options?: PouchDB.Core.BulkDocsOptions) => {
                 const docs = Array.isArray(body) ? body : body.docs;
                 for (const doc of docs) {
@@ -484,19 +504,16 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 return await bulk(body, options);
             });
             Object.assign(remote, { type: () => "http", bulkDocs: request });
-            const chunkChecks = vi.fn(async (options: PouchDB.Core.AllDocsWithKeysOptions) => {
-                for (const key of options.keys) {
-                    expect(key).not.toBe(unused);
-                }
-                return await allDocs(options);
-            });
-            Object.assign(remote, { allDocs: chunkChecks });
             const replicator = createOneShotReplicator({ close: async () => {} });
             Object.assign(replicator.env.services, {
                 database: {
                     localDatabase: {
                         ...localDatabaseOwner(local),
-                        managers: { hashManager, chunkManager: { getCachedChunk: () => false, clearCaches: vi.fn() } },
+                        managers: {
+                            entryManager: { withGCTransition: runLocalGCTransition },
+                            hashManager,
+                            chunkManager: { getCachedChunk: () => false, clearCaches: vi.fn() },
+                        },
                     },
                 },
                 replication: { parseSynchroniseResult: vi.fn(async () => undefined) },
@@ -511,7 +528,8 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
             const sync = local.sync.bind(local);
             let laterSave: Promise<PouchDB.Core.Response> | undefined;
             vi.spyOn(local, "sync").mockImplementation((target, options) => {
-                // This edit starts after the scan, while ordinary pull and push can race.
+                expect(target).toBe(remote);
+                // This edit starts after the generation transition, while ordinary pull and push can race.
                 const body = chunks.get(late)!;
                 laterSave = local
                     .put({ _id: late, type: "leaf", data: body })
@@ -524,9 +542,12 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
             expect(log).toEqual(["send losing leaf", "send late reference"]);
             const position = await readGcLocalState(local, binding);
             expect(position?.lastAppliedGC).toBe(1);
-            expect([...position!.rechecks.keys()]).toEqual([unused]);
+            expect([...position!.rechecks.keys()]).toEqual([]);
+            const unusedDeletion = deletions.find(({ id }) => id === unused)!;
+            await expect(
+                local.get<EntryLeaf>(unused, { rev: unusedDeletion.rev, revs: true })
+            ).resolves.toMatchObject({ _id: unused, _rev: unusedDeletion.rev, _deleted: true });
             expect((await remote.get(docId, { conflicts: true }))._conflicts).toEqual(["2-a"]);
-            expect(chunkChecks.mock.calls.flatMap(([options]) => options.keys)).toContain(late);
         } finally {
             await Promise.all([local.destroy(), remote.destroy()]);
         }
@@ -570,6 +591,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                         localDatabase: {
                             ...localDatabaseOwner(local),
                             managers: {
+                                entryManager: { withGCTransition: runLocalGCTransition },
                                 hashManager,
                                 chunkManager: { getCachedChunk: () => false, clearCaches: vi.fn() },
                             },
@@ -2373,9 +2395,14 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
     });
 });
 
+async function runLocalGCTransition<T>(operation: () => T | PromiseLike<T>): Promise<T> {
+    return await operation();
+}
+
 function localDatabaseOwner<T>(localDatabase: T) {
     return {
         localDatabase,
+        managers: { entryManager: { withGCTransition: runLocalGCTransition } },
         readFromDatabase: <R>(read: (pouch: T) => Promise<R>) => read(localDatabase),
     };
 }
@@ -2644,7 +2671,24 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
     it.each(["sync", "pushOnly"] as const)(
         "observes GC lock admission during finite %s replication",
         async (syncMode) => {
-            const remoteDatabase = { close: vi.fn().mockResolvedValue(undefined) };
+            const order: string[] = [];
+            const feedCompletion = promiseWithResolvers<PouchDB.Core.ChangesResponse<EntryDoc>>();
+            const changesFeed = Object.assign(new EventEmitter(), {
+                cancel: vi.fn(() => {
+                    order.push("feed-close");
+                    feedCompletion.resolve({ status: "cancelled", last_seq: 9, results: [] });
+                }),
+                then: feedCompletion.promise.then.bind(feedCompletion.promise),
+            }) as unknown as PouchDB.Core.Changes<EntryDoc>;
+            const remoteDatabase = {
+                close: vi.fn(async () => {
+                    order.push("connection-close");
+                }),
+                changes: vi.fn((options: PouchDB.Core.ChangesOptions) => {
+                    order.push("watch");
+                    return changesFeed;
+                }),
+            };
             const replicator = createOneShotReplicator(remoteDatabase);
             const controlRevision = "2-control";
             const prepare = vi
@@ -2652,14 +2696,40 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
                     replicator as unknown as { prepareGcTransfer: (...args: unknown[]) => Promise<unknown> },
                     "prepareGcTransfer"
                 )
-                .mockResolvedValue({ target: remoteDatabase, controlRevision });
-            const transfer = vi.spyOn(operations(replicator), "runSyncTransfer").mockResolvedValue({ action: "DONE" });
+                .mockImplementation(async () => {
+                    order.push("admission");
+                    return { target: remoteDatabase, controlRevision };
+                });
+            const transfer = vi.spyOn(operations(replicator), "runSyncTransfer").mockImplementation(async () => {
+                order.push("transfer");
+                return { action: "DONE" };
+            });
             const setting = { useRequestAPI: true, batch_size: 20, batches_limit: 20 } as RemoteDBSettings;
 
             await expect(replicator.openOneShotReplication(setting, false, false, syncMode)).resolves.toBe(true);
 
-            expect(prepare.mock.calls[0]?.[6]).toBe(syncMode === "pushOnly");
+            expect(prepare.mock.calls[0]).toHaveLength(6);
+            expect(typeof prepare.mock.calls[0]?.[5]).toBe("function");
             expect(transfer.mock.calls[0]?.[7]).toBe(controlRevision);
+            if (syncMode === "pushOnly") {
+                expect(transfer.mock.calls[0]?.[8]).toBeInstanceOf(Promise);
+            } else {
+                expect(transfer.mock.calls[0]?.[8]).toBeUndefined();
+            }
+            expect(remoteDatabase.changes).toHaveBeenCalledTimes(syncMode === "pushOnly" ? 1 : 0);
+            expect(order).toEqual(
+                syncMode === "pushOnly"
+                    ? ["admission", "watch", "transfer", "feed-close", "connection-close"]
+                    : ["admission", "transfer", "connection-close"]
+            );
+            if (syncMode === "pushOnly") {
+                expect(remoteDatabase.changes).toHaveBeenCalledWith({
+                    since: 9,
+                    live: true,
+                    doc_ids: [DEVICE_AGREEMENT_CONTROL_ID],
+                    return_docs: false,
+                });
+            }
         }
     );
 
@@ -2708,6 +2778,83 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
 
         await expect(transfer).resolves.toEqual({ action: "NEED_RESURRECT" });
         expect(settled).toBe(true);
+    });
+
+    it("fails closed and waits for the active push when the GC control feed fails", async () => {
+        const replicator = createOneShotReplicator({ close: vi.fn().mockResolvedValue(undefined) });
+        const completion = promiseWithResolvers<unknown>();
+        const handler = Object.assign(new EventEmitter(), {
+            cancel: vi.fn(),
+            then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) =>
+                completion.promise.then(resolve, reject),
+        });
+        const feedError = new Error("control notification failed");
+        const transfer = operations(replicator).runSyncTransfer(
+            handler as never,
+            false,
+            0,
+            0,
+            "pushOnly",
+            false,
+            false,
+            "1-control",
+            Promise.resolve({ kind: "error", error: feedError })
+        );
+
+        try {
+            await vi.waitFor(() => expect(handler.cancel).toHaveBeenCalled());
+            let settled = false;
+            void transfer.then(() => {
+                settled = true;
+            });
+            expect(settled).toBe(false);
+            completion.resolve({ ok: true, status: "cancelled" });
+            handler.emit("complete", { ok: true, status: "cancelled" });
+
+            await expect(transfer).resolves.toMatchObject({ action: "FAILED" });
+            expect(settled).toBe(true);
+        } finally {
+            completion.resolve({ ok: true, status: "cancelled" });
+            await Promise.allSettled([transfer]);
+        }
+    });
+
+    it("re-admits a managed GC session before PouchDB retries a transfer", async () => {
+        const replicator = createOneShotReplicator({ close: vi.fn().mockResolvedValue(undefined) });
+        const completion = promiseWithResolvers<unknown>();
+        const handler = Object.assign(new EventEmitter(), {
+            pull: new EventEmitter(),
+            push: new EventEmitter(),
+            cancel: vi.fn(),
+            then: (resolve: (value: unknown) => unknown, reject: (error: unknown) => unknown) =>
+                completion.promise.then(resolve, reject),
+        });
+        const transfer = operations(replicator).runSyncTransfer(
+            handler as never,
+            false,
+            0,
+            0,
+            "sync",
+            false,
+            false,
+            "1-control"
+        );
+        const pause = new Error("temporary remote failure");
+        handler.pull.emit("paused", pause);
+
+        try {
+            await vi.waitFor(() => expect(handler.cancel).toHaveBeenCalledOnce());
+            let settled = false;
+            void transfer.then(() => {
+                settled = true;
+            });
+            expect(settled).toBe(false);
+            completion.resolve({ ok: true, status: "cancelled" });
+            await expect(transfer).resolves.toEqual({ action: "NEED_RESURRECT" });
+        } finally {
+            completion.resolve({ ok: true, status: "cancelled" });
+            await Promise.allSettled([transfer]);
+        }
     });
 
     it("passes its prepared owned remote database into the transfer before disposal", async () => {
@@ -3966,8 +4113,10 @@ describe("E2EE receipt policy failures", () => {
             cancel: vi.fn(),
             then: unresolved.then.bind(unresolved),
         });
-        const result = replicator.processSync(handler as never, false, 0, 0, "sync", false);
-        handler.pull.emit("requestError", { status: 503, message: "temporary fixture failure" });
+        const result = replicator.processSync(handler as never, false, 0, 0, "sync", false, false, null);
+        const retry = { status: 503, message: "temporary fixture failure" };
+        handler.pull.emit("requestError", retry);
+        handler.pull.emit("paused", retry);
         handler.emit("paused");
         handler.emit("active");
         handler.emit("complete", { ok: true });

@@ -1,10 +1,11 @@
+import { untilInspectionAborts } from "./inspectionSignal.ts";
+import { isRecord } from "../common/utils.type.ts";
 import type { EntryDoc } from "../common/types.ts";
 import type { CHeader } from "../common/models/fileaccess.const.ts";
 import { readMetadataChunkReferences } from "../common/metadataChunkReferences.ts";
 import { isMetadataChunkId } from "../common/typeUtils.chunk.ts";
 import { isTombstoneRevision } from "../common/utils.doc.ts";
 import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "../pouchdb/revisionIdentity.ts";
-import { isDeviceAgreementControlDocument } from "../replication/couchdb/deviceAgreementAuthority.ts";
 import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentLeaves } from "./types.ts";
 
 export interface AgreementPoints {
@@ -40,6 +41,13 @@ export function isChunkId(value: unknown): value is `${typeof CHeader}${string}`
     return isMetadataChunkId(value);
 }
 
+/** Match a status row to its expected place in a single revision branch. */
+function matchesHistoryEntry(node: unknown, generation: number, expectedRev?: string): boolean {
+    if (!isRecord(node) || parseRevisionIdentifier(node.rev)?.generation !== generation) return false;
+    if (expectedRev !== undefined && node.rev !== expectedRev) return false;
+    return node.status === "available" || node.status === "missing" || node.status === "deleted";
+}
+
 function readHistory(document: EntryDoc): History | undefined {
     const revision = parseRevisionIdentifier(document._rev);
     if (!revision) return undefined;
@@ -53,32 +61,24 @@ function readHistory(document: EntryDoc): History | undefined {
         // A CouchDB revision path identifies the ancestors without reporting which bodies remain.
         return path?.map((rev) => ({ rev, status: "unknown" }));
     }
-    if (
-        !Array.isArray(_revs_info) ||
-        _revs_info[0]?.rev !== document._rev ||
-        _revs_info[0].status === "missing" ||
-        (path && path.length !== _revs_info.length) ||
-        !_revs_info.every(
-            (node, index) =>
-                parseRevisionIdentifier(node?.rev)?.generation === revision.generation - index &&
-                (!path || node.rev === path[index]) &&
-                (node.status === "available" || node.status === "missing" || node.status === "deleted")
-        )
-    ) {
-        return undefined;
-    }
-    return _revs_info as History;
+    if (!Array.isArray(_revs_info) || (path && path.length !== _revs_info.length)) return undefined;
+    const head = _revs_info[0];
+    if (head?.rev !== document._rev || head.status === "missing") return undefined;
+    const valid = _revs_info.every((node, index) =>
+        matchesHistoryEntry(node, revision.generation - index, path?.[index])
+    );
+    return valid ? (_revs_info as History) : undefined;
 }
 
-function readReferences(document: EntryDoc) {
-    return readMetadataChunkReferences(document, isDeviceAgreementControlDocument);
-}
+type ReferenceReader = (document: EntryDoc) => ReturnType<typeof readMetadataChunkReferences>;
 
+/** Compare a retained revision with the exact Chunk references witnessed by a participant. */
 export function classifyProtectedRevisionReferences(
     id: string,
     revision: string,
     body: EntryDoc | undefined,
-    exact: ReadonlySet<string> | undefined
+    exact: ReadonlySet<string> | undefined,
+    readReferences: ReferenceReader = readMetadataChunkReferences
 ): { chunkIds: string[]; issue?: FileRetentionIssue } {
     const references = body && readReferences(body);
     const chunkIds = references?.chunkIds ?? [];
@@ -172,20 +172,11 @@ function classifyExactError(error: unknown, acceptLocalMissing = false): ExactRe
     if (error instanceof DiagnosticReadError) {
         return { kind: error.missing ? "missing" : "unavailable" };
     }
-    if (
-        acceptLocalMissing &&
-        typeof error === "object" &&
-        error !== null &&
-        "status" in error &&
-        error.status === 404 &&
-        "name" in error &&
-        error.name === "not_found" &&
-        "message" in error &&
-        error.message === "missing"
-    ) {
-        return { kind: "missing" };
+    if (!acceptLocalMissing || !isRecord(error)) return { kind: "unavailable" };
+    if (error.status !== 404 || error.name !== "not_found" || error.message !== "missing") {
+        return { kind: "unavailable" };
     }
-    return { kind: "unavailable" };
+    return { kind: "missing" };
 }
 
 function createExactRevisionReader(source: DiagnosticDatabaseSource, id: string, signal?: AbortSignal) {
@@ -214,8 +205,7 @@ function createExactRevisionReader(source: DiagnosticDatabaseSource, id: string,
                 if (!reads.has(rev)) reads.set(rev, { kind: "unavailable" });
             }
         } else {
-            for (const rev of requested) {
-                if (signal?.aborted) break;
+            for (const rev of untilInspectionAborts(requested, signal)) {
                 try {
                     const document = await source.get(id, {
                         rev,
@@ -323,6 +313,7 @@ type BranchReadPlan = {
     required: Set<string>;
 };
 
+/** Describe the readable history and required evidence for one reported Leaf. */
 export function classifyLeafRevision(
     id: string,
     revision: string,
@@ -370,10 +361,7 @@ async function observeLeafHistory(
     };
     let observedLeaves = 0;
     let observedLiveLeaves = 0;
-    for (const revision of leafRevisions) {
-        if (signal?.aborted) {
-            break;
-        }
+    for (const revision of untilInspectionAborts(leafRevisions, signal)) {
         const leaf = classifyLeafRevision(id, revision, reader.reads.get(revision), leaves?.deleted ?? false);
         if (leaf.body) {
             observedLeaves++;
@@ -434,6 +422,7 @@ async function collectRequiredExactReferences({
     plan,
     reader,
     hasLeaves,
+    readReferences,
     readMissingRevisionReferences,
     signal,
 }: {
@@ -442,6 +431,7 @@ async function collectRequiredExactReferences({
     plan: BranchReadPlan;
     reader: ReturnType<typeof createExactRevisionReader>;
     hasLeaves: boolean;
+    readReferences: ReferenceReader;
     readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[] }> {
@@ -460,8 +450,7 @@ async function collectRequiredExactReferences({
         await reader.read(readMissingRevisionReferences ? new Set([...plan.planned, ...plan.required]) : plan.planned);
     }
 
-    for (const revision of new Set([...plan.planned, ...plan.required])) {
-        if (signal?.aborted) break;
+    for (const revision of untilInspectionAborts(new Set([...plan.planned, ...plan.required]), signal)) {
         const result = reader.reads.get(revision);
         if (result?.kind === "missing") {
             if (!plan.required.has(revision)) {
@@ -485,7 +474,8 @@ async function collectRequiredExactReferences({
             id,
             revision,
             result?.kind === "body" ? result.body : undefined,
-            evidence.exactReferences.get(revision)
+            evidence.exactReferences.get(revision),
+            readReferences
         );
         for (const chunkId of protectedRevision.chunkIds) {
             chunkIds.add(chunkId);
@@ -503,6 +493,7 @@ export async function inspectFileChunkReferences({
     leaves,
     evidence,
     participantCount,
+    readReferences,
     readMissingRevisionReferences,
     signal,
 }: {
@@ -511,6 +502,7 @@ export async function inspectFileChunkReferences({
     leaves?: DiagnosticDocumentLeaves;
     evidence: FileRetentionEvidence;
     participantCount: number;
+    readReferences: ReferenceReader;
     readMissingRevisionReferences?: MissingRevisionReferenceReader;
     signal?: AbortSignal;
 }): Promise<{ chunkIds: Set<string>; issues: FileRetentionIssue[]; retainedAllHistory: boolean }> {
@@ -524,6 +516,7 @@ export async function inspectFileChunkReferences({
         plan: branchReadPlan,
         reader,
         hasLeaves: leaves !== undefined,
+        readReferences,
         readMissingRevisionReferences,
         signal,
     });

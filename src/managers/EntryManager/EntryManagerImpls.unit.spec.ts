@@ -282,6 +282,68 @@ describe("EntryManagerImpls", () => {
         });
     });
 
+    describe("GC transition coordination", () => {
+        it("holds normal metadata writes through scan, import, and cache clearing", async () => {
+            const manager = new EntryManager({
+                database: db,
+                chunkManager,
+                hashManager,
+                splitter,
+                pathService: mockPathService,
+                settingService: mockSettingService,
+            });
+
+            const forceBase = await manager.putDBEntry(createSavingEntry("gc-force-base.md", "base"));
+            const liveBase = await manager.putDBEntry(createSavingEntry("gc-live-base.md", "base"));
+            const deletedEntry = await manager.putDBEntry(createSavingEntry("gc-delete.md", "delete"));
+            const deletionBase = await manager.putDBEntry(createSavingEntry("gc-delete-revision.md", "base"));
+            if (!forceBase || !liveBase || !deletedEntry || !deletionBase) {
+                throw new Error("Could not prepare GC transition metadata fixtures");
+            }
+
+            const events: string[] = [];
+            const transitionEntered = promiseWithResolvers<void>();
+            const releaseTransition = promiseWithResolvers<void>();
+            const transition = manager.withGCTransition(async () => {
+                events.push("scan");
+                events.push("import");
+                transitionEntered.resolve();
+                await releaseTransition.promise;
+                events.push("cache-clear");
+            });
+            await transitionEntered.promise;
+
+            const originalGet = db.get.bind(db);
+            const metadataReads = vi.spyOn(db, "get").mockImplementation((...args) => {
+                events.push("metadata-write-start");
+                return originalGet(...args);
+            });
+            const saves = [
+                manager.putDBEntry(createSavingEntry("gc-latest.md", "latest")),
+                manager.putDBEntry(createSavingEntry("gc-force-base.md", "branch"), false, forceBase.rev),
+                manager.putDBEntryWithLiveBaseRevision(
+                    createSavingEntry("gc-live-base.md", "live branch"),
+                    liveBase.rev
+                ),
+                manager.putDBEntryAsIndependentRoot(createSavingEntry("gc-root.md", "independent root")),
+                manager.deleteDBEntry("gc-delete.md" as FilePathWithPrefix),
+                manager.storeDeletionAtRevision("gc-delete-revision.md" as FilePathWithPrefix, deletionBase.rev),
+            ];
+
+            try {
+                expect(metadataReads).not.toHaveBeenCalled();
+                releaseTransition.resolve();
+                await transition;
+                const results = await Promise.all(saves);
+                expect(results.every((result) => result !== false)).toBe(true);
+                expect(events.slice(0, 4)).toEqual(["scan", "import", "cache-clear", "metadata-write-start"]);
+            } finally {
+                releaseTransition.resolve();
+                metadataReads.mockRestore();
+            }
+        });
+    });
+
     describe("isTargetFile", () => {
         it("should return true for normal files", () => {
             const host = createHost(mockSettingService);

@@ -10,6 +10,7 @@ export {
     REPLICATION_PROGRESS_PRESENTATIONS,
     USER_INITIATED_REPLICATION_AUTHORITY,
     defineReplicatorProviderDefinitions,
+    isActiveReplicatorContextBoundToSetting,
     isReplicationCompleted,
     observedOfflineReplicationFailure,
     outcomeFromContinuousOpenReplication,
@@ -165,24 +166,24 @@ export type {
 
 // Load CouchDB's summary codec when an exchange starts. Other providers and host lifecycle
 // consumers can use the replication contracts before the host environment is initialised.
-type DeviceSyncSummaryProtocol = typeof import("./couchdb/deviceSyncSummary.ts");
+type DeviceSyncSummaryProtocol = typeof import("./couchdb/GC/deviceSyncSummary.ts");
 export const publishDeviceSyncSummary: DeviceSyncSummaryProtocol["publishDeviceSyncSummary"] = async (...args) => {
-    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    const protocol = await import("./couchdb/GC/deviceSyncSummary.ts");
     return protocol.publishDeviceSyncSummary(...args);
 };
 export const publishAppliedDeviceSyncSummary: DeviceSyncSummaryProtocol["publishAppliedDeviceSyncSummary"] = async (
     ...args
 ) => {
-    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    const protocol = await import("./couchdb/GC/deviceSyncSummary.ts");
     return protocol.publishAppliedDeviceSyncSummary(...args);
 };
 export const publishDeviceSyncSummaryForReadmission: DeviceSyncSummaryProtocol["publishDeviceSyncSummaryForReadmission"] =
     async (...args) => {
-        const protocol = await import("./couchdb/deviceSyncSummary.ts");
+        const protocol = await import("./couchdb/GC/deviceSyncSummary.ts");
         return protocol.publishDeviceSyncSummaryForReadmission(...args);
     };
 export const readDeviceSyncSummaries: DeviceSyncSummaryProtocol["readDeviceSyncSummaries"] = async (...args) => {
-    const protocol = await import("./couchdb/deviceSyncSummary.ts");
+    const protocol = await import("./couchdb/GC/deviceSyncSummary.ts");
     return protocol.readDeviceSyncSummaries(...args);
 };
 export type {
@@ -192,19 +193,19 @@ export type {
     DeviceSyncSummaryReadmissionEvidence,
     DeviceSyncSummarySession,
     DeviceSyncSummaryStore,
-} from "./couchdb/deviceSyncSummary.ts";
+} from "./couchdb/GC/deviceSyncSummary.ts";
 
-type DeviceAgreementReportProtocol = typeof import("./couchdb/deviceAgreementReport.ts");
+type DeviceAgreementReportProtocol = typeof import("./couchdb/GC/deviceAgreementReport.ts");
 export const publishDeviceAgreementReport: DeviceAgreementReportProtocol["publishDeviceAgreementReport"] = async (
     ...args
 ) => {
-    const protocol = await import("./couchdb/deviceAgreementReport.ts");
+    const protocol = await import("./couchdb/GC/deviceAgreementReport.ts");
     return protocol.publishDeviceAgreementReport(...args);
 };
 export const readDeviceAgreementReports: DeviceAgreementReportProtocol["readDeviceAgreementReports"] = async (
     ...args
 ) => {
-    const protocol = await import("./couchdb/deviceAgreementReport.ts");
+    const protocol = await import("./couchdb/GC/deviceAgreementReport.ts");
     return protocol.readDeviceAgreementReports(...args);
 };
 export type {
@@ -212,28 +213,33 @@ export type {
     DeviceAgreementMember,
     DeviceAgreementReport,
     DeviceAgreementReportParticipant,
-} from "./couchdb/deviceAgreementReport.ts";
+} from "./couchdb/GC/deviceAgreementReport.ts";
 
 export {
     DEVICE_AGREEMENT_CONTROL_ID,
     isDeviceAgreementControlDocument,
     type DeviceAgreementAuthority,
-} from "./couchdb/deviceAgreementAuthority.ts";
-export type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState } from "./couchdb/gcFreshFetch.ts";
-export type { GcGenerationControl } from "./couchdb/gcGeneration.ts";
+} from "./couchdb/GC/deviceAgreementAuthority.ts";
+export type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState } from "./couchdb/GC/freshFetch.ts";
+export type { GcGenerationControl } from "./couchdb/GC/generation.ts";
 export type {
     CouchDBGcCancelRequest,
     CouchDBGcChunkRestoreRequest,
     CouchDBGcCollectionRequest,
     CouchDBGcEnrolmentRequest,
     CouchDBGcEnrolmentResult,
+    CouchDBGCDeviceManagement,
+    CouchDBGCDeviceSyncSummaryManagement,
+    CouchDBGCFreshFetchManagement,
+    CouchDBGCCollectionManagement,
+    CouchDBGCProviderCapabilities,
     CouchDBGcManagement,
     CouchDBGcMembershipSnapshot,
     CouchDBGcRejoinDeviceRequest,
     CouchDBGcReleaseRequest,
     CouchDBGcRemoveDeviceRequest,
     CouchDBGcResumeRequest,
-} from "./couchdb/couchDBGcManagement.ts";
-export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/gcCollector.ts";
-export type { GcCancellationOutcome, GcCollectionOutcome, GcCollectionPlan } from "./couchdb/gcCollector.ts";
-export type { GcRecoverySettlement } from "./couchdb/gcRecoveryRelease.ts";
+} from "./couchdb/GC/management.ts";
+export { GC_MAX_COLLECTION_CANDIDATES } from "./couchdb/GC/collector.ts";
+export type { GcCancellationOutcome, GcCollectionOutcome, GcCollectionPlan } from "./couchdb/GC/collector.ts";
+export type { GcRecoverySettlement } from "./couchdb/GC/recoveryRelease.ts";

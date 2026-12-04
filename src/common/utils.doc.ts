@@ -2,7 +2,19 @@
 // There may be a few redundant or duplicated functions during the migration,
 // but for the most part, the code in this file should be correct as things stand.
 
+import { EntryTypes } from "./models/db.const.ts";
 import type { DatabaseEntry, LoadedEntry, MetaEntry } from "./models/db.type";
+
+/** Return the inline text or fragments of a legacy note, including its valid empty body. */
+export function readLegacyInlineData(entry: { type?: unknown; data?: unknown }): string | string[] | undefined {
+    if (entry.type !== undefined && entry.type !== EntryTypes.NOTE_LEGACY) {
+        return undefined;
+    }
+    const data = entry.data;
+    if (typeof data === "string" || (Array.isArray(data) && data.every((part) => typeof part === "string"))) {
+        return data;
+    }
+}
 
 /** Check the CouchDB tombstone marker on a raw revision. */
 export function isTombstoneRevision(revision: Pick<DatabaseEntry, "_deleted">): boolean {
