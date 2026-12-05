@@ -1,5 +1,5 @@
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
-import { LOG_LEVEL_VERBOSE, type FilePathWithPrefix } from "@lib/common/types";
+import { LOG_LEVEL_VERBOSE, type FilePathWithPrefix, type ObsidianLiveSyncSettings } from "@lib/common/types";
 import type { KeyValueDatabase } from "@lib/interfaces/KeyValueDatabase";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
@@ -12,7 +12,8 @@ const fileStatuses = new WeakMap<object, FileStatusState>();
 const FILE_STATUS_MAP_KEY = "fileStatusMap";
 const FILE_STATUS_MAP_LOCK = "offlineScanner-fileStatusMap";
 
-type FileStatusStore = Pick<KeyValueDBService, "kvDB">;
+/** The key-value store which holds the last-seen records. */
+export type FileStatusStore = Pick<KeyValueDBService, "kvDB">;
 
 /** Last-seen observations and persistence bound to one backing store. */
 export interface FileStatusContext {
@@ -122,6 +123,56 @@ export async function clearOfflineScannerLastSeen(
         forgetFileMTime(status, key);
         await writeFileStatus(status);
     });
+}
+
+/**
+ * Forget the records of paths which ordinary file handling deleted or moved away while running.
+ * @param keyValueDB - Borrowed key-value store which holds the records.
+ * @param settings - Active path-normalisation and filename-case settings.
+ * @param paths - Logical paths which no longer hold the observed files.
+ * @param log - Host-provided logger for asynchronous write failures.
+ * @returns Whether a record of the current store was removed.
+ * @remarks A forgotten record can only make a later scan restore a file instead of deleting it. The stored map is
+ * loaded first when necessary, so a partial map never replaces the stored records, and nothing is written when the
+ * store changes meanwhile. The write is coalesced with other last-seen updates.
+ * @throws If the stored map cannot be read.
+ */
+export async function forgetOfflineScannerLastSeen(
+    keyValueDB: FileStatusStore,
+    settings: ObsidianLiveSyncSettings,
+    paths: readonly FilePathWithPrefix[],
+    log: LogFunction
+): Promise<boolean> {
+    const status = captureFileStatus(keyValueDB);
+    if (!status.kvDB) {
+        return false;
+    }
+    const keys = paths.map((path) => convertCase(settings, path));
+    const removed = await withLock(FILE_STATUS_MAP_LOCK, async () => {
+        if (!isCurrentFileStatus(status)) {
+            return false;
+        }
+        if (!status.state.loaded) {
+            // Observations made in this session before loading are newer than the stored records.
+            const observed = status.state.map;
+            await readFileStatus(status);
+            if (!isCurrentFileStatus(status)) {
+                return false;
+            }
+            for (const [key, mtime] of observed) {
+                status.state.map.set(key, mtime);
+            }
+        }
+        let changed = false;
+        for (const key of keys) {
+            changed = status.state.map.delete(key) || changed;
+        }
+        return changed;
+    });
+    if (removed) {
+        saveFileStatus(status, log);
+    }
+    return removed;
 }
 
 /**
