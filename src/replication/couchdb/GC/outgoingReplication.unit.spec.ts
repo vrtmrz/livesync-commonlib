@@ -1,32 +1,33 @@
 import { randomUUID } from "node:crypto";
-import { DEFAULT_SETTINGS, E2EEAlgorithms, type DocumentID, type EntryDoc, type FilePathWithPrefix } from "@lib/common/types.ts";
+import { DEFAULT_SETTINGS, type DocumentID, type EntryDoc, type FilePathWithPrefix } from "@lib/common/types.ts";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import Replication from "pouchdb-replication";
 import Transform from "transform-pouch";
-import { enableEncryption } from "@lib/pouchdb/encryption.ts";
-import { UnencryptedContentRejectedError } from "../../UnencryptedContentRejectedError.ts";
-import { settleGcChunkRevisions } from "./outgoingReplication.chunkTransition.ts";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { prepareGcTransfer } from "./outgoingReplication.ts";
 import type { DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import { initialiseGcFreshFetchPosition, readGcLocalState, writeGcLocalState, type GcLocalBinding } from "./generationState.ts";
 import { buildGcGenerationResult } from "./generation.ts";
+import { CouchDBGCTransferBlockedError } from "./transferAdmission.ts";
 
 PouchDB.plugin(MemoryAdapter).plugin(Replication).plugin(Transform);
+
+const gcSettings = { ...DEFAULT_SETTINGS, readChunksOnline: false };
 
 async function prepare(
     binding: GcLocalBinding,
     authority: DeviceAgreementAuthority,
     local: PouchDB.Database<EntryDoc>,
-    overrides: Partial<Parameters<typeof prepareGcTransfer>[3]> = {}
+    overrides: Partial<Parameters<typeof prepareGcTransfer>[3]> = {},
+    setting: Parameters<typeof prepareGcTransfer>[0] = gcSettings
 ) {
     const remote = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
     onTestFinished(async () => {
         await remote.destroy();
     });
     return await prepareGcTransfer(
-        DEFAULT_SETTINGS,
+        setting,
         {
             db: local,
             read: async (operation) => await operation(local),
@@ -308,12 +309,30 @@ async function createConflictCatchUp({
             rechecks: new Map([[deletion.id, deletion.rev]]),
         });
     }
-    const sequenceBeforeObservation = (await local.info()).update_seq;
     const requestRepair = vi.fn(async () => {});
     const resultPageRead = vi.fn(async (id: string) => pageById.get(id));
     const clearCaches = vi.fn();
     const transitionEntered = vi.fn();
     const transitionExited = vi.fn();
+    const pullCompleted = vi.fn();
+    const pullCancelled = vi.fn();
+    let cancelNextPull = false;
+    const pullForGC = vi.fn(async (controlRevision: string | null) => {
+        const replication = local.replicate.from(remote);
+        if (cancelNextPull) {
+            cancelNextPull = false;
+            replication.cancel();
+        }
+        const result = await replication;
+        if (result.status === "cancelled") {
+            pullCancelled(controlRevision);
+            throw new Error("The required GC Pull was cancelled.");
+        }
+        pullCompleted(controlRevision);
+    });
+    const cancelNextPullOnce = () => {
+        cancelNextPull = true;
+    };
     const withLocalGCTransition = async <T>(operation: () => Promise<T>) => {
         transitionEntered();
         try {
@@ -323,9 +342,24 @@ async function createConflictCatchUp({
         }
     };
     const readLocalMergeSettings = vi.fn(() => localMergeSettings);
-    const prepare = () =>
-        prepareGcTransfer(
-            DEFAULT_SETTINGS,
+    const prepareWithPull = (
+        includePull: boolean,
+        setting: Parameters<typeof prepareGcTransfer>[0] = gcSettings
+    ) => {
+        const options: Parameters<typeof prepareGcTransfer>[3] = {
+            readLocalMergeSettings,
+            readAdmission: async () => ({ binding, authority, deviceIds: [binding.deviceId] }),
+            resultPages: { read: resultPageRead },
+            serviceRepairs: async () => false,
+            requestRepair,
+            checkActive,
+            withLocalGCTransition,
+        };
+        if (includePull) {
+            options.pullForGC = pullForGC;
+        }
+        return prepareGcTransfer(
+            setting,
             {
                 db: local,
                 read: async (operation) => await operation(local),
@@ -338,96 +372,115 @@ async function createConflictCatchUp({
                 },
             },
             remote,
-            {
-                readLocalMergeSettings,
-                readAdmission: async () => ({ binding, authority, deviceIds: [binding.deviceId] }),
-                resultPages: { read: resultPageRead },
-                serviceRepairs: async () => false,
-                requestRepair,
-                checkActive,
-                withLocalGCTransition,
-            }
+            options
         );
+    };
+    const prepare = () => prepareWithPull(true);
+    const preparePushOnly = () => prepareWithPull(false);
+    const prepareWithOnDemandFetch = () => prepareWithPull(true, { ...gcSettings, readChunksOnline: true });
     return {
         local,
         remote,
         binding,
+        authority,
         chunk,
         deletion,
         prepare,
+        preparePushOnly,
+        prepareWithOnDemandFetch,
+        pullForGC,
+        pullCompleted,
+        pullCancelled,
+        cancelNextPullOnce,
         requestRepair,
         readLocalMergeSettings,
         resultPageRead,
         clearCaches,
         transitionEntered,
         transitionExited,
-        sequenceBeforeObservation,
     };
 }
 
-describe("CouchDB GC catch-up exact encrypted revision reads", () => {
-    async function encryptedDatabases(algorithm: (typeof E2EEAlgorithms)["ForceV1" | "V2"]) {
-        const name = randomUUID();
-        const remote = new PouchDB<EntryDoc>(name, { adapter: "memory" });
-        const raw = new PouchDB<EntryDoc>(name, { adapter: "memory" });
-        const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
-        const readLocal = async <T>(operation: (pouch: typeof local) => Promise<T>) => await operation(local);
-        await Promise.all([remote.info(), raw.info(), local.info()]);
-        enableEncryption(remote, "GC exact revision fixture", false, false, async () => new Uint8Array(32), algorithm);
-        onTestFinished(async () => {
-            await Promise.all([remote.destroy(), local.destroy()]);
-        });
-        const chunk = { _id: "h:+exact" as DocumentID, type: "leaf" as const, data: "restored data" };
-        const settle = (rev: string) => settleGcChunkRevisions(
-            local, readLocal, remote, [{ id: chunk._id, rev }], new Set(),
-            { verifyChunk: async (id, data) => id === chunk._id && data === chunk.data, checkActive: () => {} }
+describe("CouchDB GC catch-up through ordinary Pull", () => {
+    it("requires on-demand Fetch to be disabled for an active GC authority", async () => {
+        const { prepareWithOnDemandFetch, pullForGC, transitionEntered } = await createConflictCatchUp();
+        const outcome = await prepareWithOnDemandFetch().then(
+            () => undefined,
+            (error: unknown) => error
         );
-        return { remote, raw, local, chunk, settle };
-    }
 
-    it.each([E2EEAlgorithms.ForceV1, E2EEAlgorithms.V2])(
-        "recovers the exact encrypted live revision when the PouchDB bulk shim applies the strict transform twice (%s)",
-        async (algorithm) => {
-            const { remote, raw, local, chunk, settle } = await encryptedDatabases(algorithm);
-            const original = await remote.put(chunk);
-            const deletion = await remote.remove(chunk._id, original.rev);
-            const restored = await remote.put(chunk);
-            const exact = { id: chunk._id, rev: restored.rev };
+        expect(outcome).toBeInstanceOf(CouchDBGCTransferBlockedError);
+        expect(outcome).toMatchObject({ reason: "on-demand-fetch-enabled" });
+        expect(pullForGC).not.toHaveBeenCalled();
+        expect(transitionEntered).not.toHaveBeenCalled();
+    });
 
-            await expect(raw.get(chunk._id)).resolves.toMatchObject({ e_: true });
-            await expect(remote.get(exact.id, { rev: exact.rev, revs: true })).resolves.toMatchObject({ data: chunk.data });
-            await expect(remote.bulkGet({ docs: [exact], revs: true })).resolves.toMatchObject({
-                results: [{ id: exact.id, docs: [{
-                    error: { name: "UnencryptedContentRejectedError", documentId: exact.id, contentKind: "chunk" },
-                }] }],
-            });
+    it("refuses Push-only catch-up with the typed pull-required reason", async () => {
+        const { local, binding, preparePushOnly, pullForGC, transitionEntered, transitionExited } =
+            await createConflictCatchUp();
+        const outcome = await preparePushOnly().then(
+            () => undefined,
+            (error: unknown) => error
+        );
 
-            await settle(deletion.rev);
-            await expect(local.get(chunk._id)).resolves.toMatchObject({ _rev: restored.rev, data: chunk.data });
-        }
-    );
+        expect(outcome).toBeInstanceOf(CouchDBGCTransferBlockedError);
+        expect(outcome).toMatchObject({ reason: "pull-required" });
+        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+        expect(pullForGC).not.toHaveBeenCalled();
+        expect(transitionEntered).toHaveBeenCalledOnce();
+        expect(transitionExited).toHaveBeenCalledOnce();
+    });
 
-    it("preserves strict plaintext rejection on the exact-revision fallback", async () => {
-        const { remote, raw, local, chunk, settle } = await encryptedDatabases(E2EEAlgorithms.V2);
-        const original = await remote.put(chunk);
-        const deletion = await remote.remove(chunk._id, original.rev);
-        const restored = await remote.put(chunk);
-        const read = remote.allDocs.bind(remote);
-        let plaintextRevision: string | undefined;
-        vi.spyOn(remote, "allDocs").mockImplementation((async (...args: unknown[]) => {
-            const response = await read.apply(remote, args as Parameters<typeof read>);
-            const [options] = args as [PouchDB.Core.AllDocsOptions];
-            if (options.include_docs && !plaintextRevision) {
-                plaintextRevision = (await raw.put({ ...chunk, _rev: restored.rev })).rev;
-            }
-            return response;
-        }) as typeof remote.allDocs);
-        const get = vi.spyOn(remote, "get");
+    it("runs ordinary Pull inside the write gate before clearing caches and recording the position", async () => {
+        const { local, remote, binding, authority, chunk, deletion, prepare, pullForGC, pullCompleted, clearCaches,
+            transitionEntered, transitionExited } = await createConflictCatchUp({ base: null });
+        const writePosition = vi.spyOn(local, "put");
 
-        await expect(settle(deletion.rev)).rejects.toBeInstanceOf(UnencryptedContentRejectedError);
-        expect(plaintextRevision).toBeDefined();
-        expect(get).toHaveBeenCalledWith(chunk._id, { rev: plaintextRevision, revs: true });
+        const result = await prepare();
+        const state = await readGcLocalState(local, binding);
+        const positionWriteIndex = writePosition.mock.calls.findIndex(
+            ([document]) =>
+                typeof document === "object" &&
+                document !== null &&
+                "_id" in document &&
+                document._id === state?.documentId
+        );
+
+        expect(result).toMatchObject({ pullCompleted: true, applied: { ...binding, lastAppliedGC: 1 } });
+        expect(positionWriteIndex).toBeGreaterThanOrEqual(0);
+        expect(pullForGC).toHaveBeenCalledExactlyOnceWith(authority.revision);
+        expect(pullCompleted).toHaveBeenCalledExactlyOnceWith(authority.revision);
+        await expect(remote.get(deletion.id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
         await expect(local.get(chunk._id)).rejects.toMatchObject({ status: 404 });
+        expect(transitionEntered.mock.invocationCallOrder[0]).toBeLessThan(pullForGC.mock.invocationCallOrder[0]);
+        expect(pullForGC.mock.invocationCallOrder[0]).toBeLessThan(pullCompleted.mock.invocationCallOrder[0]);
+        expect(pullCompleted.mock.invocationCallOrder[0]).toBeLessThan(clearCaches.mock.invocationCallOrder[0]);
+        expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(writePosition.mock.invocationCallOrder[positionWriteIndex]);
+        expect(writePosition.mock.invocationCallOrder[positionWriteIndex]).toBeLessThan(
+            transitionExited.mock.invocationCallOrder[0]
+        );
+    });
+
+    it("keeps restoration available and leaves the position pending when ordinary Pull is cancelled", async () => {
+        const { local, remote, binding, chunk, prepare, pullForGC, pullCancelled, cancelNextPullOnce, clearCaches, transitionExited } =
+            await createConflictCatchUp();
+        cancelNextPullOnce();
+
+        await expect(prepare()).rejects.toThrow("The required GC Pull was cancelled");
+
+        expect(pullForGC).toHaveBeenCalledOnce();
+        expect(pullCancelled).toHaveBeenCalledOnce();
+        expect(clearCaches).toHaveBeenCalledOnce();
+        expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(transitionExited.mock.invocationCallOrder[0]);
+        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+        await expect(local.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
+        await expect(remote.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
+
+        await expect(prepare()).resolves.toMatchObject({
+            pullCompleted: true,
+            applied: { ...binding, lastAppliedGC: 1 },
+        });
+        await expect(local.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
     });
 });
 
@@ -447,12 +500,15 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
             const unrelated = { _id: "h:other" as DocumentID, type: "leaf" as const, data: "unrelated bytes" };
             await local.put(unrelated);
             const unrelatedRemote = await remote.put(unrelated);
-            await remote.remove(unrelated._id, unrelatedRemote.rev);
+            const unrelatedDeletion = await remote.remove(unrelated._id, unrelatedRemote.rev);
 
             const prepared = await prepare();
             expect(prepared.applied).toEqual({ ...binding, lastAppliedGC: 9 });
             expect(prepared.target).toBe(remote);
-            await expect(local.get(unrelated._id)).resolves.toMatchObject({ data: unrelated.data });
+            await expect(local.get(unrelated._id)).rejects.toMatchObject({ status: 404 });
+            await expect(local.get(unrelated._id, { rev: unrelatedDeletion.rev })).resolves.toMatchObject({
+                _deleted: true,
+            });
             await expect(local.get(chunk._id, { rev: deletion.rev, revs: true })).resolves.toEqual(
                 await remote.get(chunk._id, { rev: deletion.rev, revs: true })
             );
@@ -497,14 +553,16 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         await expect(remote.get(chunk._id)).resolves.toMatchObject({ _rev: saved.rev, data: chunk.data });
     });
 
-    it("settles a legacy recheck on an already applied generation before ordinary replication", async () => {
-        const { local, remote, binding, deletion, prepare, resultPageRead, transitionEntered } = await createConflictCatchUp({
-            base: null,
-            legacyCurrent: true,
-            generation: 9,
-        });
+    it("reconciles a legacy persisted recheck through ordinary Pull", async () => {
+        const { local, remote, binding, deletion, prepare, resultPageRead, transitionEntered, pullCompleted, authority } =
+            await createConflictCatchUp({ base: null, legacyCurrent: true, generation: 9 });
 
-        await expect(prepare()).resolves.toMatchObject({ target: remote, applied: { ...binding, lastAppliedGC: 9 } });
+        await expect(prepare()).resolves.toMatchObject({
+            target: remote,
+            pullCompleted: true,
+            applied: { ...binding, lastAppliedGC: 9 },
+        });
+        expect(pullCompleted).toHaveBeenCalledExactlyOnceWith(authority.revision);
         await expect(local.get(deletion.id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
         await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 9, rechecks: new Map() });
 
@@ -513,7 +571,7 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         expect(resultPageRead).not.toHaveBeenCalled();
     });
 
-    it("installs a verified live winner when the recorded remote tombstone has been compacted", async () => {
+    it("Pulls a verified live winner when the recorded remote tombstone has been compacted", async () => {
         const { local, remote, binding, chunk, deletion, prepare } = await createConflictCatchUp({
             base: null,
             retainBaseChunkLocally: false,
@@ -530,30 +588,10 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         });
     });
 
-    it("withholds the position if an apparently successful import did not store the tombstone", async () => {
-        const { local, binding, chunk, deletion, prepare, clearCaches, transitionExited } = await createConflictCatchUp({
-            base: null,
-        });
-        const write = vi.spyOn(local, "bulkDocs").mockResolvedValueOnce([]);
-
-        await expect(prepare()).rejects.toThrow("Could not verify Chunk");
-        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
-        await expect(local.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
-        expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(transitionExited.mock.invocationCallOrder[0]);
-
-        await expect(prepare()).resolves.toMatchObject({ applied: { ...binding, lastAppliedGC: 1 } });
-        await expect(local.get(deletion.id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
-        expect(write).toHaveBeenCalledTimes(2);
-    });
-
-    it("restores a verified divergent live branch while preserving the local branch", async () => {
+    it("preserves a divergent live branch for a later ordinary Push", async () => {
         const { local, remote, binding, chunk, deletion, prepare } = await createConflictCatchUp({
             base: null,
             retainBaseChunkLocally: false,
-        });
-        const reader = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
-        onTestFinished(async () => {
-            await reader.destroy();
         });
         const divergent = {
             ...chunk,
@@ -563,29 +601,15 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         await local.bulkDocs([divergent], { new_edits: false });
 
         await expect(prepare()).resolves.toMatchObject({ applied: { ...binding, lastAppliedGC: 1 } });
-        await expect(local.get(chunk._id)).resolves.toMatchObject({ _rev: divergent._rev, data: chunk.data });
-        await expect(local.get(deletion.id, { rev: deletion.rev })).rejects.toMatchObject({ status: 404 });
-        await reader.replicate.from(remote);
-        await expect(reader.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
-    });
+        await expect(local.get(chunk._id, { rev: divergent._rev })).resolves.toMatchObject({ data: chunk.data });
+        await expect(local.get(deletion.id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
 
-    it("rejects a tombstone without a verified parent before hiding the local body", async () => {
-        const { local, remote, binding, chunk, deletion, prepare } = await createConflictCatchUp({ base: null });
-        const doc = await remote.get(deletion.id, { rev: deletion.rev, revs: true });
-        const badTree = { ...doc, _revisions: { start: 2, ids: [deletion.rev.slice(2)] } };
-        vi.spyOn(remote, "bulkGet").mockResolvedValueOnce({
-            results: [{ id: deletion.id, docs: [{ ok: badTree }] }],
-        });
-
-        await expect(prepare()).rejects.toThrow("Could not verify Chunk");
-        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
-        await expect(local.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
-        await expect(local.get(deletion.id, { rev: deletion.rev })).rejects.toMatchObject({ status: 404 });
+        await local.replicate.to(remote);
+        await expect(remote.get(chunk._id, { rev: divergent._rev })).resolves.toMatchObject({ data: chunk.data });
     });
 
     it("keeps the generation pending when the winning local Chunk fails its content check", async () => {
         const { local, remote, binding, chunk, prepare } = await createConflictCatchUp({
-            base: null,
             retainBaseChunkLocally: false,
         });
         const revisions = [
@@ -594,7 +618,7 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
         ];
         await local.bulkDocs(revisions, { new_edits: false });
 
-        await expect(prepare()).rejects.toThrow("Could not verify");
+        await expect(prepare()).rejects.toThrow("Waiting for the collector");
         await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
         await expect(local.get(chunk._id, { conflicts: true })).resolves.toMatchObject({
             data: "different bytes",
@@ -607,21 +631,40 @@ describe("CouchDB GC catch-up for future Chunk reuse", () => {
 
 describe("CouchDB GC catch-up for local conflicts", () => {
     it("restores a Chunk used only by the local merge base before applying the generation", async () => {
-        const { local, remote, binding, chunk, prepare, sequenceBeforeObservation } = await createConflictCatchUp();
+        const { local, remote, binding, chunk, prepare, pullForGC, clearCaches, transitionEntered, transitionExited } =
+            await createConflictCatchUp();
         const readRemote = vi.spyOn(remote, "allDocs");
+        const restore = vi.spyOn(remote, "bulkDocs");
         const writePosition = vi.spyOn(local, "put");
         const changes = vi.spyOn(local, "changes");
 
         const result = await prepare();
+        const state = await readGcLocalState(local, binding);
+        const positionWriteIndex = writePosition.mock.calls.findIndex(
+            ([document]) =>
+                typeof document === "object" &&
+                document !== null &&
+                "_id" in document &&
+                document._id === state?.documentId
+        );
 
         await expect(remote.get(baseChunkId)).resolves.toMatchObject({ data: chunk.data });
-        expect(readRemote.mock.invocationCallOrder.at(-1)).toBeLessThan(writePosition.mock.invocationCallOrder[0]);
+        expect(restore).toHaveBeenCalledOnce();
+        expect(positionWriteIndex).toBeGreaterThanOrEqual(0);
+        expect(readRemote.mock.invocationCallOrder.at(-1)).toBeLessThan(writePosition.mock.invocationCallOrder[positionWriteIndex]);
+        expect(transitionEntered.mock.invocationCallOrder[0]).toBeLessThan(restore.mock.invocationCallOrder[0]);
+        expect(restore.mock.invocationCallOrder[0]).toBeLessThan(pullForGC.mock.invocationCallOrder[0]);
+        expect(pullForGC.mock.invocationCallOrder[0]).toBeLessThan(clearCaches.mock.invocationCallOrder[0]);
+        expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(writePosition.mock.invocationCallOrder[positionWriteIndex]);
+        expect(writePosition.mock.invocationCallOrder[positionWriteIndex]).toBeLessThan(
+            transitionExited.mock.invocationCallOrder[0]
+        );
         expect(result.applied).toEqual({ ...binding, lastAppliedGC: 1 });
         await expect(readGcLocalState(local, binding)).resolves.toMatchObject({
             lastAppliedGC: 1,
             rechecks: new Map(),
         });
-        expect((await local.info()).update_seq).toBe(sequenceBeforeObservation);
+        expect(pullForGC).toHaveBeenCalledOnce();
         await expect(prepare()).resolves.toMatchObject({ applied: { ...binding, lastAppliedGC: 1 } });
         expect(changes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ since: 0, style: "all_docs" }));
     });

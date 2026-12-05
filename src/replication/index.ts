@@ -221,6 +221,7 @@ export {
     type DeviceAgreementAuthority,
 } from "./couchdb/GC/deviceAgreementAuthority.ts";
 export type { CouchDBGcFreshFetchScope, CouchDBGcFreshFetchState } from "./couchdb/GC/freshFetch.ts";
+export { CouchDBGCTransferBlockedError } from "./couchdb/GC/transferAdmission.ts";
 export type { GcGenerationControl } from "./couchdb/GC/generation.ts";
 export type {
     CouchDBGcCancelRequest,

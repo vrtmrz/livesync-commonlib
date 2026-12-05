@@ -24,12 +24,13 @@ import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
 import { DEVICE_AGREEMENT_CONTROL_ID } from "./deviceAgreementAuthority.ts";
 import {
     canServiceGCRepairs,
+    CouchDBGCTransferBlockedError,
     GcAdmissionChangedError,
     isSameGCAdmission,
+    requireCouchDBGCFullPull,
     type GCTransferAdmission,
 } from "./transferAdmission.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./chunkRepair.ts";
-import { settleGcChunkRevisions } from "./outgoingReplication.chunkTransition.ts";
 import { readGcGenerationResult, type GcDeletion } from "./generation.ts";
 import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalState } from "./generationState.ts";
 import type { createVaultRemoteLocalDocuments } from "../remoteLocalDocument.ts";
@@ -311,6 +312,8 @@ type GcTransferOptions = {
     requestRepair(binding: GcLocalBinding, deletion: GcDeletion): Promise<void>;
     checkActive(): void;
     withLocalGCTransition<T>(operation: () => Promise<T>): Promise<T>;
+    /** Complete ordinary Pull within the local write gate. Omitted for Push-only. */
+    pullForGC?(controlRevision: string | null): Promise<void>;
 };
 
 async function applyGCPositionTransition(
@@ -325,8 +328,9 @@ async function applyGCPositionTransition(
         requestRepair,
         checkActive,
         withLocalGCTransition,
+        pullForGC,
     }: Omit<GcTransferOptions, "serviceRepairs">
-): Promise<GcLocalState> {
+): Promise<{ state: GcLocalState; pulled: boolean }> {
     const { binding, authority } = admission;
     const { read: readLocal } = local;
     const assertCurrent = async () => {
@@ -343,10 +347,15 @@ async function applyGCPositionTransition(
         checkActive();
         const transition = planGcGeneration(authority, binding, previous);
         if (transition.kind === "current" && previous?.rechecks.size === 0) {
-            return previous;
+            return { state: previous, pulled: false };
         }
         if (transition.kind === "unconfigured") {
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
+        }
+
+        const needsPull = transition.kind === "catch-up" || Boolean(previous?.rechecks.size);
+        if (needsPull && !pullForGC) {
+            throw new CouchDBGCTransferBlockedError("pull-required");
         }
 
         let lastAppliedGC = previous?.lastAppliedGC ?? 0;
@@ -385,15 +394,10 @@ async function applyGCPositionTransition(
                 },
                 checkActive,
             });
+        }
+        if (needsPull && pullForGC) {
             try {
-                await settleGcChunkRevisions(
-                    local.db,
-                    readLocal,
-                    remote,
-                    [...deletionRevs].map(([id, rev]) => ({ id, rev })),
-                    references,
-                    { verifyChunk, checkActive }
-                );
+                await pullForGC(authority.revision);
             } finally {
                 local.managers.chunkManager.clearCaches();
             }
@@ -402,7 +406,7 @@ async function applyGCPositionTransition(
         await assertCurrent();
         const applied = await writeGcLocalState(local.db, binding, previous, { lastAppliedGC, rechecks: new Map() });
         await assertCurrent();
-        return applied;
+        return { state: applied, pulled: needsPull };
     });
 }
 
@@ -412,13 +416,21 @@ export async function prepareGcTransfer(
     local: GcTransferLocal,
     remote: Db,
     options: GcTransferOptions
-): Promise<{ target: Db; controlRevision: string | null; applied?: GcLocalBinding & { lastAppliedGC: number } }> {
+): Promise<{
+    target: Db;
+    controlRevision: string | null;
+    pullCompleted?: true;
+    applied?: GcLocalBinding & { lastAppliedGC: number };
+}> {
     const { readAdmission, serviceRepairs, checkActive } = options;
     const readOpenAdmission = async () => {
         checkActive();
         const admission = await readAdmission();
         checkActive();
         assertGCTransferUnlocked(admission.authority.gc);
+        if (admission.authority.gc) {
+            requireCouchDBGCFullPull(setting);
+        }
         return admission;
     };
     let admission = await readOpenAdmission();
@@ -434,9 +446,11 @@ export async function prepareGcTransfer(
         return { target: remote, controlRevision: null };
     }
 
-    if (plan.kind !== "current" || state?.rechecks.size) {
-        state = await applyGCPositionTransition(setting, local, remote, admission, options);
-    }
+    const transition =
+        plan.kind !== "current" || state?.rechecks.size
+            ? await applyGCPositionTransition(setting, local, remote, admission, options)
+            : undefined;
+    state = transition?.state ?? state;
     if (!state) {
         throw new Error("The applied CouchDB garbage collection position is unavailable.");
     }
@@ -445,6 +459,7 @@ export async function prepareGcTransfer(
     return {
         target: remote,
         controlRevision: authority.revision,
+        ...(transition?.pulled ? { pullCompleted: true } : {}),
         applied:
             authority.gc?.state === "open" && authority.gc.completedGeneration === lastAppliedGC
                 ? { ...binding, lastAppliedGC }

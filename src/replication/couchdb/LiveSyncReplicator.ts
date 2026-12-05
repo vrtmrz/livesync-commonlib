@@ -116,6 +116,7 @@ import {
 import {
     getReplicationNetworkFailure,
     OneShotConnectivityPreflightTimeoutError,
+    ReplicationNetworkError,
 } from "@lib/replication/remoteTransportFailure.ts";
 import {
     forgetJoinedDevice as forgetJoinedDeviceFromStore,
@@ -176,9 +177,11 @@ import {
     type CouchDBGcFreshFetchState,
 } from "./GC/freshFetch.ts";
 import {
+    CouchDBGCTransferBlockedError,
     GcAdmissionChangedError,
     projectGcAuthority,
     readGcControlRows,
+    requireCouchDBGCFullPull,
 } from "./GC/transferAdmission.ts";
 import { prepareGcTransfer } from "./GC/outgoingReplication.ts";
 
@@ -200,6 +203,7 @@ type IdentifiedDatabase = PouchDB.Database<EntryDoc> & { id(): Promise<string> }
 type PreparedGcTransfer = {
     target: PouchDB.Database<EntryDoc>;
     controlRevision?: string | null;
+    pullCompleted?: true;
     checkFreshFetch?: () => Promise<string | null>;
 };
 
@@ -292,7 +296,9 @@ type SyncTransferResult =
     | { readonly action: "DONE" | "NEED_RESURRECT" | "CANCELLED" }
     | { readonly action: "FAILED" | "NEED_RETRY"; readonly networkFailure?: ContinuousReplicationNetworkFailure }
     | UnsupportedEncryptedDocumentFormatError;
-type CouchDBReplicationFailure = Extract<ContinuousReplicationStartResult, { status: "failed" }>;
+type CouchDBReplicationFailure = Extract<ContinuousReplicationStartResult, { status: "failed" }> & {
+    blockedByGC?: CouchDBGCTransferBlockedError;
+};
 type OneShotReplicationExecution =
     | true
     | CouchDBReplicationFailure
@@ -306,6 +312,13 @@ type SettleContinuousStart = (result: ContinuousReplicationStartResult) => void;
 
 const COUCHDB_REPLICATION_FAILED = { status: "failed" } as const;
 
+/** Release the GC write gate and the connection before retrying the whole transfer. */
+class GCTransitionPullRetry extends Error {
+    constructor(readonly networkFailure?: ContinuousReplicationNetworkFailure) {
+        super("The Pull required to apply the Coordinated GC generation needs smaller batches.");
+    }
+}
+
 function couchDBReplicationFailure(
     networkFailure: ContinuousReplicationNetworkFailure | undefined
 ): CouchDBReplicationFailure {
@@ -313,6 +326,9 @@ function couchDBReplicationFailure(
 }
 
 function couchDBReplicationFailureFromError(error: unknown): CouchDBReplicationFailure {
+    if (error instanceof CouchDBGCTransferBlockedError) {
+        return { status: "failed", blockedByGC: error };
+    }
     return couchDBReplicationFailure(getReplicationNetworkFailure(error));
 }
 
@@ -723,6 +739,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             }
             if (result instanceof UnsupportedEncryptedDocumentFormatError) {
                 return replicationFailed(result);
+            }
+            if (result !== true && result.blockedByGC) {
+                return replicationFailed(result.blockedByGC);
             }
             return outcomeFromFiniteOpenReplication(result === true, centralCompatibilityRecoveryHint(decision));
         } catch (error) {
@@ -1453,6 +1472,23 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         if (cancellationRequested() || (freshFetch && syncMode !== "pullOnly")) {
             return COUCHDB_REPLICATION_FAILED;
         }
+        const retryWithSmallerBatches = (failure?: ContinuousReplicationNetworkFailure): OneShotReplicationStep => {
+            const reducedSetting = this.reducedBatchSettings(setting, showResult);
+            if (!reducedSetting) {
+                return couchDBReplicationFailure(failure);
+            }
+            return () =>
+                this.runOneShotReplication(
+                    reducedSetting,
+                    showResult,
+                    true,
+                    syncMode,
+                    ignoreCleanLock,
+                    recordCompatibilityDecision,
+                    cancellationRequested,
+                    freshFetch
+                );
+        };
         let ownsSharedAttempt = false;
         let next: OneShotReplicationStep;
         try {
@@ -1460,6 +1496,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 ownsSharedAttempt = true;
                 if (cancellationRequested()) {
                     return COUCHDB_REPLICATION_FAILED;
+                }
+                if (freshFetch) {
+                    requireCouchDBGCFullPull(setting);
                 }
                 const seed = await this.prepareOneShotSecuritySeed(setting, showResult);
                 if (cancellationRequested()) {
@@ -1504,6 +1543,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
+                    if (!retrying) {
+                        this.originalSetting = setting;
+                    }
                     this.maxPullSeq = Number(`${ret.info.update_seq}`.split("-")[0]);
                     this.maxPushSeq = Number(
                         `${(await this.readLocalDatabase(localOwner, (pouch) => pouch.info())).update_seq}`.split(
@@ -1520,14 +1562,31 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                               localOwner,
                               localDB,
                               db,
-                              gcSession.signal,
-                              cancellationRequested
+                              {
+                                  signal: gcSession.signal,
+                                  cancellationRequested,
+                                  pullForGC:
+                                      syncMode === "pushOnly"
+                                          ? undefined
+                                          : (controlRevision) =>
+                                                this.pullForGCTransition(
+                                                    localDB,
+                                                    db,
+                                                    syncOptionBase,
+                                                    showResult && syncMode === "pullOnly",
+                                                    controlRevision
+                                                ),
+                              }
                           );
                     if ("status" in gc) {
                         return gc;
                     }
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (syncMode === "pullOnly" && gc.pullCompleted) {
+                        await this.notifyFiniteReplicationCompleted();
+                        return true;
                     }
                     if (syncMode === "pushOnly" && typeof gc.controlRevision === "string") {
                         // Seed before GC admission above, then observe only later control revisions on this connection.
@@ -1540,10 +1599,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
-                    if (!retrying) {
-                        // If initial replication, save setting to rollback
-                        this.originalSetting = setting;
-                    }
                     this.abortController();
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -1604,35 +1659,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                             );
                     }
                     if (syncResult.action === "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return couchDBReplicationFailure(syncResult.networkFailure);
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () =>
-                                await this.runOneShotReplication(
-                                    tempSetting,
-                                    showResult,
-                                    true,
-                                    syncMode,
-                                    ignoreCleanLock,
-                                    recordCompatibilityDecision,
-                                    cancellationRequested,
-                                    freshFetch
-                                );
-                        }
+                        return retryWithSmallerBatches(syncResult.networkFailure);
                     }
                     return COUCHDB_REPLICATION_FAILED;
                 } finally {
@@ -1647,12 +1674,41 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             if (!ownsSharedAttempt) {
                 return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
             }
-            throw error;
+            if (error instanceof GCTransitionPullRetry) {
+                next = retryWithSmallerBatches(error.networkFailure);
+            } else if (error instanceof UnsupportedEncryptedDocumentFormatError) {
+                return error;
+            } else if (error instanceof CouchDBGCTransferBlockedError) {
+                this.log(error.message, LOG_LEVEL_NOTICE, "sync");
+                return couchDBReplicationFailureFromError(error);
+            } else {
+                throw error;
+            }
         }
         if (!ownsSharedAttempt) {
             return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
         }
         return typeof next === "function" ? await next() : next;
+    }
+
+    /** Use the same batch reduction for ordinary transfers and Pulls that apply a GC generation. */
+    private reducedBatchSettings(setting: RemoteDBSettings, showResult: boolean): RemoteDBSettings | undefined {
+        const reduced: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
+        reduced.batch_size = Math.ceil(reduced.batch_size / 2) + 2;
+        reduced.batches_limit = Math.ceil(reduced.batches_limit / 2) + 2;
+        const level = showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO;
+        if (reduced.batch_size <= 5 && reduced.batches_limit <= 5) {
+            this.log(this.translate("liveSyncReplicator.cantReplicateLowerValue"), level);
+            return undefined;
+        }
+        this.log(
+            this.translate("liveSyncReplicator.retryLowerBatchSize", {
+                batch_size: reduced.batch_size.toString(),
+                batches_limit: reduced.batches_limit.toString(),
+            }),
+            level
+        );
+        return reduced;
     }
 
     private async prepareOneShotSecuritySeed(
@@ -2154,6 +2210,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         retrying: boolean,
         settleStart?: SettleContinuousStart
     ): Promise<ContinuousExecution> {
+        const retryWithSmallerBatches = (failure?: ContinuousReplicationNetworkFailure): ContinuousStep => {
+            const reducedSetting = this.reducedBatchSettings(setting, showResult);
+            if (!reducedSetting) {
+                return couchDBReplicationFailure(failure);
+            }
+            return async () => {
+                if (this.continuousStopRequested) {
+                    return COUCHDB_REPLICATION_FAILED;
+                }
+                return await this.runContinuousReplication(reducedSetting, showResult, true, settleStart);
+            };
+        };
         let ownsSharedAttempt = false;
         const shared = shareRunningResult("continuousReplication", async (): Promise<ContinuousStep> => {
             ownsSharedAttempt = true;
@@ -2185,19 +2253,26 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     }
                     return ret;
                 }
-                const { db, syncOption } = ret;
+                const { db, syncOption, syncOptionBase } = ret;
                 const gcSession = new AbortController();
                 try {
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (!retrying) {
+                        this.originalSetting = setting;
                     }
                     const gc = await this.prepareGcTransfer(
                         setting,
                         localOwner,
                         localDB,
                         db,
-                        gcSession.signal,
-                        () => this.continuousStopRequested
+                        {
+                            signal: gcSession.signal,
+                            cancellationRequested: () => this.continuousStopRequested,
+                            pullForGC: (controlRevision) =>
+                                this.pullForGCTransition(localDB, db, syncOptionBase, false, controlRevision),
+                        }
                     );
                     if ("status" in gc) {
                         return gc;
@@ -2221,10 +2296,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
-                    if (!retrying) {
-                        //TODO if successfully saved, roll back org setting.
-                        this.originalSetting = setting;
-                    }
                     this.abortController();
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -2264,30 +2335,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         };
                     }
                     if (syncResult == "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return COUCHDB_REPLICATION_FAILED;
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () => {
-                                if (this.continuousStopRequested) {
-                                    return COUCHDB_REPLICATION_FAILED;
-                                }
-                                return await this.runContinuousReplication(tempSetting, showResult, true);
-                            };
-                        }
+                        return retryWithSmallerBatches();
                     }
                 } finally {
                     gcSession.abort();
@@ -2305,7 +2353,15 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         if (!ownsSharedAttempt) {
             return COUCHDB_REPLICATION_FAILED;
         }
-        const next = await shared;
+        let next: ContinuousStep;
+        try {
+            next = await shared;
+        } catch (error) {
+            if (!(error instanceof GCTransitionPullRetry)) {
+                throw error;
+            }
+            next = retryWithSmallerBatches(error.networkFailure);
+        }
         return typeof next === "function" ? await next() : next;
     }
 
@@ -2996,7 +3052,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         remote: PouchDB.Database<EntryDoc>,
         scope: CouchDBGcFreshFetchScope,
         signal: AbortSignal
-    ) {
+    ): Promise<PreparedGcTransfer> {
         const checkFreshFetch = async () => {
             signal.throwIfAborted();
             const revision = await this.checkCouchDBGcFreshFetch(
@@ -3017,8 +3073,15 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         localOwner: LiveSyncLocalDB,
         local: PouchDB.Database<EntryDoc>,
         db: PouchDB.Database<EntryDoc>,
-        signal: AbortSignal,
-        cancellationRequested: () => boolean
+        {
+            signal,
+            cancellationRequested,
+            pullForGC,
+        }: {
+            signal: AbortSignal;
+            cancellationRequested: () => boolean;
+            pullForGC?: (controlRevision: string | null) => Promise<void>;
+        }
     ): Promise<PreparedGcTransfer | CouchDBReplicationFailure> {
         const remote = db as IdentifiedDatabase & { type?: () => string };
         if (remote.type?.() !== "http") {
@@ -3078,6 +3141,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     checkActive,
                     withLocalGCTransition: (operation) =>
                         localOwner.managers.entryManager.withGCTransition(operation),
+                    pullForGC,
                 }
             );
             if (prepared.applied) {
@@ -3085,11 +3149,52 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             }
             return prepared;
         } catch (error) {
+            if (error instanceof UnsupportedEncryptedDocumentFormatError || error instanceof GCTransitionPullRetry) {
+                throw error;
+            }
             if (!signal.aborted && !cancellationRequested()) {
                 this.log(error, LOG_LEVEL_NOTICE, "sync");
             }
             return couchDBReplicationFailureFromError(error);
         }
+    }
+
+    /** Route the GC Pull through the same receive queue and checkpoint as ordinary replication. */
+    private async pullForGCTransition(
+        local: PouchDB.Database<EntryDoc>,
+        remote: PouchDB.Database<EntryDoc>,
+        syncOptions: PouchDB.Replication.SyncOptions,
+        showResult: boolean,
+        controlRevision: string | null
+    ): Promise<void> {
+        const pull = local.replicate.from(remote, syncOptions);
+        const result = await this.processSyncWithOutcome(
+            pull,
+            showResult,
+            this.docSent,
+            this.docArrived,
+            "pullOnly",
+            false,
+            false,
+            controlRevision
+        );
+        if (result instanceof UnsupportedEncryptedDocumentFormatError) {
+            throw result;
+        }
+        if (result.action === "NEED_RETRY") {
+            throw new GCTransitionPullRetry(result.networkFailure);
+        }
+        if (result.action === "DONE") {
+            const completion = await pull;
+            if (completion.status === "complete" && completion.doc_write_failures === 0) {
+                return;
+            }
+        }
+        const message = "The Pull required to apply the Coordinated GC generation did not complete.";
+        if ("networkFailure" in result && result.networkFailure) {
+            throw new ReplicationNetworkError(message, result.networkFailure);
+        }
+        throw new Error(message);
     }
 
     private notifyCouchDBGcApplied(position: GcLocalBinding & { lastAppliedGC: number }): void {
@@ -3189,10 +3294,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     /** Execute one explicitly confirmed, bounded collection on the configured remote. */
-    enrolCouchDBGc(
+    async enrolCouchDBGc(
         setting: RemoteDBSettings,
         request: CouchDBGcEnrolmentRequest = {}
     ): Promise<CouchDBGcEnrolmentResult> {
+        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(setting, request.signal, (context) => enrolCouchDBGcControl(context));
     }
 
@@ -3213,6 +3319,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 "freshFetchDiscovery",
                 rows
             );
+            if (authority.gc) {
+                requireCouchDBGCFullPull(setting);
+            }
             return getGcFreshFetchState(binding, authority);
         });
     }
@@ -3232,6 +3341,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     async completeCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<void> {
+        requireCouchDBGCFullPull(setting);
         const localOwner = this.database;
         await this.withCouchDBGcManagement(
             setting,
@@ -3280,7 +3390,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         );
     }
 
-    rejoinCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRejoinDeviceRequest): Promise<void> {
+    async rejoinCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRejoinDeviceRequest): Promise<void> {
+        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(
             setting,
             request.signal,
@@ -3289,13 +3400,15 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         );
     }
 
-    collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
+    async collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
+        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(setting, request.signal, (context) =>
             collectCouchDBGcBatch(context, request)
         );
     }
 
-    resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
+    async resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
+        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(setting, request.signal, (context) => resumeCouchDBGcBatch(context, request));
     }
 

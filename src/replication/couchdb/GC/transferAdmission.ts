@@ -1,5 +1,6 @@
 import type PouchDB from "pouchdb-core";
 import type { EntryDoc } from "@lib/common/types.ts";
+import type { RemoteDBSettings } from "@lib/common/models/setting.type.ts";
 import { sameDeviceDatabase, sameGcLocalBinding, type GcLocalBinding } from "../../GC/localBinding.ts";
 import {
     DEVICE_AGREEMENT_CONTROL_ID,
@@ -16,6 +17,24 @@ export type GCTransferAdmission = {
 };
 
 export class GcAdmissionChangedError extends Error {}
+
+/** A transfer refused by the Coordinated GC admission policy. */
+export class CouchDBGCTransferBlockedError extends Error {
+    constructor(readonly reason: "on-demand-fetch-enabled" | "pull-required") {
+        super(
+            reason === "on-demand-fetch-enabled"
+                ? "Turn off 'Fetch chunks on demand' to use Coordinated GC."
+                : "Run a regular sync or Pull to apply the current Coordinated GC generation before Push."
+        );
+    }
+}
+
+/** Require ordinary Pull to replicate Chunks and their tombstones on this device. */
+export function requireCouchDBGCFullPull(setting: Pick<RemoteDBSettings, "readChunksOnline">): void {
+    if (setting.readChunksOnline) {
+        throw new CouchDBGCTransferBlockedError("on-demand-fetch-enabled");
+    }
+}
 
 /** A changed control revision or database binding invalidates this transfer's observation. */
 export function isSameGCAdmission(previous: GCTransferAdmission, current: GCTransferAdmission): boolean {
