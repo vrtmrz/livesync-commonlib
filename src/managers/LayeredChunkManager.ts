@@ -1,3 +1,4 @@
+import { isChunkDocumentId, isTombstoneRevision } from "@lib/common/utils.doc.ts";
 import { LOG_LEVEL_VERBOSE, Logger } from "@lib/common/logger.ts";
 import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
@@ -271,21 +272,41 @@ export class LayeredChunkManager {
     }
 
     // Event handlers
-    private onChunkArrived(doc: EntryLeaf, deleted: boolean = false): void {
-        this.arrivalWaitLayer.onChunkArrived(doc, deleted);
+    private onChunkArrived(doc: EntryLeaf): void {
+        for (const layer of this.readLayers) {
+            layer.onChunkArrived?.(doc);
+        }
     }
-    protected onChunkArrivedHandler = this.onChunkArrived.bind(this);
+
+    private onChunkDeleted(id: DocumentID): void {
+        for (const layer of this.readLayers) {
+            layer.onChunkDeleted?.(id);
+        }
+    }
+
+    protected onChunkArrivedHandler = (doc: EntryLeaf) => {
+        if (isTombstoneRevision(doc)) {
+            this.onChunkDeleted(doc._id);
+        } else {
+            this.onChunkArrived(doc);
+        }
+    };
 
     private onChange(change: PouchDB.Core.ChangesResponseChange<EntryDoc>): void {
         const doc = change.doc;
-        if (!doc || !doc._id) {
+        const id = doc?._id ?? change.id;
+        const leafId = doc?.type === "leaf" ? doc._id : undefined;
+        const deleted = change.deleted === true || (doc !== undefined && isTombstoneRevision(doc));
+        if (deleted) {
+            const deletedId = leafId ?? (isChunkDocumentId(id) ? id : undefined);
+            if (deletedId) {
+                this.onChunkDeleted(deletedId);
+            }
             return;
         }
-
-        if (doc.type !== "leaf") {
-            return;
+        if (doc?.type === "leaf") {
+            this.onChunkArrived(doc);
         }
-        this.onChunkArrived(doc, change.deleted);
     }
     protected onChangeHandler = this.onChange.bind(this);
 

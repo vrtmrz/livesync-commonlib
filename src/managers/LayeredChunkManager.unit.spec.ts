@@ -7,7 +7,8 @@ import MemoryAdapter from "pouchdb-adapter-memory";
 import { LayeredChunkManager } from "./LayeredChunkManager";
 import type { DocumentID, EntryLeaf, EntryDoc } from "@lib/common/types";
 import type { ChunkManagerOptions } from "./LayeredChunkManager/types";
-import { EVENT_MISSING_CHUNKS, EVENT_MISSING_CHUNK_REMOTE } from "@lib/managers/ChunkFetcher";
+import type { IReadLayer } from "./LayeredChunkManager/ChunkLayerInterfaces";
+import { EVENT_MISSING_CHUNKS, EVENT_MISSING_CHUNK_REMOTE, EVENT_CHUNK_FETCHED } from "@lib/managers/ChunkFetcher";
 
 // Set up PouchDB with memory adapter
 PouchDB.plugin(MemoryAdapter);
@@ -287,6 +288,119 @@ describe("LayeredChunkManager Integration Tests", () => {
     });
 
     describe("Cache Management", () => {
+        it("routes living Chunk bodies and tombstones to separate layer hooks exactly once", () => {
+            const layers = (chunkManager as unknown as { readLayers: IReadLayer[] }).readLayers;
+            const arrivals = layers.flatMap((layer) =>
+                layer.onChunkArrived ? [vi.spyOn(layer, "onChunkArrived")] : []
+            );
+            const deletions = layers.flatMap((layer) =>
+                layer.onChunkDeleted ? [vi.spyOn(layer, "onChunkDeleted")] : []
+            );
+            const liveChunk = createMockLeaf("h:hook-route");
+            const tombstone = { ...liveChunk, _deleted: true } as EntryLeaf;
+            const dispatchChange = (doc: EntryLeaf, deleted: boolean) => {
+                const change = {
+                    id: doc._id,
+                    seq: 1,
+                    changes: [{ rev: "1-test" }],
+                    doc: doc as unknown as EntryDoc,
+                    deleted,
+                } as PouchDB.Core.ChangesResponseChange<EntryDoc>;
+                for (const callback of changeManagerCallbacks) callback(change);
+            };
+
+            chunkManager.emitEvent(EVENT_CHUNK_FETCHED, liveChunk);
+            for (const arrival of arrivals) {
+                expect(arrival).toHaveBeenCalledExactlyOnceWith(liveChunk);
+            }
+            for (const deletion of deletions) {
+                expect(deletion).not.toHaveBeenCalled();
+            }
+
+            for (const arrival of arrivals) arrival.mockClear();
+            for (const deletion of deletions) deletion.mockClear();
+            chunkManager.emitEvent(EVENT_CHUNK_FETCHED, tombstone);
+            for (const arrival of arrivals) {
+                expect(arrival).not.toHaveBeenCalled();
+            }
+            for (const deletion of deletions) {
+                expect(deletion).toHaveBeenCalledExactlyOnceWith(tombstone._id);
+            }
+
+            for (const arrival of arrivals) arrival.mockClear();
+            for (const deletion of deletions) deletion.mockClear();
+            dispatchChange(liveChunk, false);
+            for (const arrival of arrivals) {
+                expect(arrival).toHaveBeenCalledExactlyOnceWith(liveChunk);
+            }
+            for (const deletion of deletions) {
+                expect(deletion).not.toHaveBeenCalled();
+            }
+
+            for (const arrival of arrivals) arrival.mockClear();
+            for (const deletion of deletions) deletion.mockClear();
+            dispatchChange(tombstone, true);
+            for (const arrival of arrivals) {
+                expect(arrival).not.toHaveBeenCalled();
+            }
+            for (const deletion of deletions) {
+                expect(deletion).toHaveBeenCalledExactlyOnceWith(tombstone._id);
+            }
+        });
+
+        it("evicts a cached Chunk and settles an active read on a deletion without a document", async () => {
+            const activity = reactiveSource(1);
+            chunkManager.destroy();
+            chunkManager = new LayeredChunkManager({ ...managerOptions, finiteReplicationActivity: activity });
+            const chunk = createMockLeaf("h:deleted-without-document");
+            const waiting = promiseWithResolvers<void>();
+            chunkManager.addListener(EVENT_MISSING_CHUNKS, () => waiting.resolve());
+            const pending = chunkManager.read([chunk._id], { waitForDelivery: true });
+            await waiting.promise;
+            chunkManager.cacheChunk(chunk);
+            try {
+                const saved = await db.put(chunk);
+                const since = (await db.info()).update_seq;
+                await db.remove(chunk._id, saved.rev);
+                const { results: [deletion] } = await db.changes({ since });
+                expect(deletion).toMatchObject({ id: chunk._id, deleted: true });
+                expect(deletion.doc).toBeUndefined();
+                for (const deliver of changeManagerCallbacks) {
+                    deliver(deletion);
+                }
+                expect(chunkManager.getCachedChunk(chunk._id)).toBe(false);
+                await expect(pending).resolves.toEqual([false]);
+            } finally {
+                activity.value = 0;
+                await pending.catch(() => {});
+            }
+        });
+
+        it("reads a stored Chunk tombstone as missing", async () => {
+            const chunk = createMockLeaf("h:stored-tombstone");
+            const saved = await db.put(chunk);
+            await db.remove(chunk._id, saved.rev);
+            const onMissing = vi.fn();
+            chunkManager.addListener(EVENT_MISSING_CHUNKS, onMissing);
+
+            await expect(chunkManager.read([chunk._id], { waitForDelivery: true })).resolves.toEqual([false]);
+            expect(onMissing).not.toHaveBeenCalled();
+        });
+
+        it("invalidates a cached Chunk for a received tombstone with no leaf type", async () => {
+            const chunk = createMockLeaf("h:cached-tombstone");
+            const saved = await db.put(chunk);
+            chunkManager.cacheChunk(await db.get(chunk._id) as EntryLeaf);
+            expect(chunkManager.getCachedChunk(chunk._id)).toMatchObject({ data: chunk.data });
+            const since = (await db.info()).update_seq;
+            await db.put({ _id: chunk._id, _rev: saved.rev, _deleted: true, gcGeneration: 1 });
+            const { results } = await db.changes({ since, include_docs: true });
+            expect(results[0]).toMatchObject({ id: chunk._id, deleted: true });
+            expect(results[0].doc).not.toHaveProperty("type");
+            for (const deliver of changeManagerCallbacks) deliver(results[0]);
+            expect(chunkManager.getCachedChunk(chunk._id)).toBe(false);
+        });
+
         it("should cache chunks manually", () => {
             const chunk = createMockLeaf("chunk-1");
 

@@ -1,8 +1,22 @@
 import type { LocalDatabaseReadScope } from "@lib/pouchdb/LocalDatabaseReadScope.ts";
 import { ContentReadError } from "@lib/common/LSError";
+import { isErrorOfMissingDoc, isTombstoneRevision } from "@lib/common/utils.doc.ts";
 import type { EntryLeaf, DocumentID, EntryDoc } from "@lib/common/types";
 import type { IReadLayer } from "./ChunkLayerInterfaces";
 import type { ChunkReadOptions } from "./types.ts";
+
+type ChunkReadRow = PouchDB.Core.AllDocsWithKeysResponse<EntryDoc>["rows"][number];
+
+/** A stored tombstone is definitive even when the adapter omits its body. */
+function isDeletedChunkRow(row: ChunkReadRow): boolean {
+    if (!("value" in row)) {
+        return false;
+    }
+    if (row.value.deleted) {
+        return true;
+    }
+    return row.doc != null && isTombstoneRevision(row.doc);
+}
 
 /**
  * Database read layer - reads chunks from the database
@@ -22,7 +36,7 @@ export class DatabaseReadLayer implements IReadLayer {
         if (typeof error !== "object" || error === null) {
             return false;
         }
-        if ("status" in error && error.status === 404) {
+        if (isErrorOfMissingDoc(error)) {
             return true;
         }
         if ("error" in error && error.error === "not_found") {
@@ -73,6 +87,9 @@ export class DatabaseReadLayer implements IReadLayer {
         }
 
         for (const row of results.rows) {
+            if (isDeletedChunkRow(row)) {
+                continue;
+            }
             if ("doc" in row && row.doc && this.isChunkDoc(row.doc)) {
                 const chunk = row.doc;
                 resultMap.set(chunk._id, chunk);

@@ -144,7 +144,7 @@ describe("ArrivalWaitLayer", () => {
         const chunk = createMockLeaf("chunk-1");
 
         const promise = arrivalWaitLayer.read([chunk._id], { waitForDelivery: true }, vi.fn());
-        arrivalWaitLayer.onChunkArrived(chunk, true);
+        arrivalWaitLayer.onChunkDeleted(chunk._id);
 
         claim.release();
         await expect(promise).resolves.toEqual([false]);

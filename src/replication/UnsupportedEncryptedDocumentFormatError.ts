@@ -4,8 +4,9 @@ const UNSUPPORTED_FORMAT_ERROR_NAME = "UnsupportedEncryptedDocumentFormatError";
 export class UnsupportedEncryptedDocumentFormatError extends Error {
     override readonly name = UNSUPPORTED_FORMAT_ERROR_NAME;
 
-    constructor(options?: { cause?: unknown }) {
-        super("Encrypted file content uses a representation which this E2EE reader cannot decrypt.", options);
+    /** Report encrypted content which the configured reader cannot decode. */
+    constructor(options?: { cause?: unknown; message?: string }) {
+        super(options?.message ?? "Encrypted file content uses a representation which this E2EE reader cannot decrypt.", options);
     }
 
     /**
@@ -19,7 +20,7 @@ export class UnsupportedEncryptedDocumentFormatError extends Error {
         while (typeof current === "object" && current !== null && !seen.has(current)) {
             if (current instanceof UnsupportedEncryptedDocumentFormatError) return current;
             if (current instanceof Error && current.name === UNSUPPORTED_FORMAT_ERROR_NAME) {
-                return new UnsupportedEncryptedDocumentFormatError({ cause: current });
+                return new UnsupportedEncryptedDocumentFormatError({ cause: current, message: current.message || undefined });
             }
             seen.add(current);
             current = "cause" in current ? current.cause : undefined;

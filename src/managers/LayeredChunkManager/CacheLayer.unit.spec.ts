@@ -145,18 +145,18 @@ describe("CacheLayer", () => {
         });
     });
 
-    describe("deleteCachedChunk", () => {
+    describe("onChunkDeleted", () => {
         it("should delete a cached chunk", () => {
             const chunk = createMockChunk("chunk-1");
             cacheLayer.cacheChunk(chunk);
             expect(cacheLayer.getCachedChunk("chunk-1" as DocumentID)).toBe(chunk);
 
-            cacheLayer.deleteCachedChunk("chunk-1" as DocumentID);
+            cacheLayer.onChunkDeleted("chunk-1" as DocumentID);
             expect(cacheLayer.getCachedChunk("chunk-1" as DocumentID)).toBe(false);
         });
 
         it("should handle deletion of non-existent chunk gracefully", () => {
-            cacheLayer.deleteCachedChunk("non-existent" as DocumentID);
+            cacheLayer.onChunkDeleted("non-existent" as DocumentID);
             expect(cacheLayer.getStatistics().size).toBe(0);
         });
     });
@@ -238,7 +238,7 @@ describe("CacheLayer", () => {
             let stats = cacheLayer.getStatistics();
             expect(stats.size).toBe(2);
 
-            cacheLayer.deleteCachedChunk("chunk-1" as DocumentID);
+            cacheLayer.onChunkDeleted("chunk-1" as DocumentID);
             stats = cacheLayer.getStatistics();
             expect(stats.size).toBe(1);
         });

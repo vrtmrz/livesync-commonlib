@@ -21,6 +21,16 @@ export interface IReadLayer {
         next: (remaining: DocumentID[]) => Promise<(EntryLeaf | false)[]>
     ): Promise<(EntryLeaf | false)[]>;
 
+    /**
+     * Observe a living Chunk delivered by a changes feed or a remote fetch.
+     * @param doc - The Chunk body.
+     */
+    onChunkArrived?(doc: EntryLeaf): void;
+    /**
+     * Observe a Chunk tombstone without a Chunk body in the changes feed.
+     * @param id - The deleted Chunk's document identifier.
+     */
+    onChunkDeleted?(id: DocumentID): void;
     tearDown?(): void;
 }
 

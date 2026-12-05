@@ -1,3 +1,4 @@
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { withLock } from "octagonal-wheels/concurrency/lock";
 import type {
     DatabaseRecoveryOptions,
@@ -18,6 +19,7 @@ import type { PouchDBConstructor } from "@lib/pouchdb/PouchDBConstructor.ts";
 import { ExtraSuffixIndexedDB, SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
 import type { SettingService } from "./SettingService";
 import type { APIService } from "./APIService";
+import type { EntryDoc } from "@lib/common/types.ts";
 import type { ObsidianLiveSyncSettings } from "@lib/common/models/setting.type";
 import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
 
@@ -119,8 +121,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         return new this.services.pouchDB(optionPass.name, optionPass.options);
     }
 
-    private selectDatabase(): DatabaseSelection {
-        const vaultName = this.services.vault.getVaultName();
+    private selectDatabase(vaultName = this.services.vault.getVaultName()): DatabaseSelection {
         const resolved = this.modifyDatabaseOptions(
             this.services.setting.currentSettings(),
             vaultName + SuffixDatabaseName,
@@ -129,9 +130,38 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         return { vaultName, ...resolved };
     }
 
-    private isSelectedDatabase(selection: DatabaseSelection): boolean {
-        const current = this.selectDatabase();
+    private isSelectedDatabase(selection: DatabaseSelection, current = this.selectDatabase()): boolean {
         return current.name === selection.name && current.options.adapter === selection.options.adapter;
+    }
+
+    /** Inspect a physical DB without publishing an owner or running lifecycle hooks. */
+    async withSelectedDatabaseForRead<T>(
+        read: (database: PouchDB.Database<EntryDoc>) => Promise<T>,
+        vaultName?: string
+    ): Promise<T> {
+        return await withLock(this.databaseLock, async () => {
+            const selected = this.selectDatabase(vaultName);
+            const current = this._localDatabase?.localDatabase;
+            if (current && this.databaseSelection && this.isSelectedDatabase(this.databaseSelection, selected)) {
+                return await read(current);
+            }
+            const probe = new this.services.pouchDB<EntryDoc>(selected.name, selected.options);
+            let readCompleted = false;
+            try {
+                const result = await read(probe);
+                readCompleted = true;
+                return result;
+            } finally {
+                try {
+                    await probe.close();
+                } catch (error) {
+                    if (readCompleted) {
+                        throw error;
+                    }
+                    // Preserve the error from inspecting the selected database.
+                }
+            }
+        });
     }
 
     /**
@@ -329,7 +359,9 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             }
             return true;
         } catch (error) {
-            await this.discardFailedActiveDatabase(activeDatabase);
+            if (!(DatabaseResetVetoError.is(error))) {
+                await this.discardFailedActiveDatabase(activeDatabase);
+            }
             throw error;
         }
     }
@@ -343,12 +375,13 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * The formerly active physical database is closed but not destroyed.
      */
     async resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean> {
-        const selectedDatabaseName = this.services.vault.getVaultName();
-        if (this._localDatabase?.dbname !== selectedDatabaseName) {
-            if (!(await this.openDatabase(params))) {
-                return false;
-            }
-            if (this._localDatabase?.dbname !== selectedDatabaseName) {
+        const selected = this.selectDatabase();
+        const hasSelectedOwner = () =>
+            this._localDatabase !== null &&
+            this.databaseSelection !== undefined &&
+            this.isSelectedDatabase(this.databaseSelection, selected);
+        if (!hasSelectedOwner()) {
+            if (!(await this.openDatabase(params)) || !hasSelectedOwner() || !this.isSelectedDatabase(selected)) {
                 return false;
             }
         }

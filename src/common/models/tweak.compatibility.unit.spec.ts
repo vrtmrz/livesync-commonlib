@@ -15,6 +15,19 @@ import { DEFAULT_SETTINGS } from "./setting.const.defaults.ts";
 import { configuredIdKey } from "../idDerivation.ts";
 
 describe("assessTweakCompatibility", () => {
+    it.each([false, true])("uses false to compare a missing Coordinated GC preference with %s", (enabled) => {
+        const explicit = { useCoordinatedGC: enabled };
+        for (const [current, preferred] of [[{}, explicit], [explicit, {}]] as const) {
+            const assessment = assessTweakCompatibility(current, preferred);
+            expect(assessment.alignment).toBe(enabled ? "mismatched" : "matched");
+            expect(assessment.entries.find(({ key }) => key === "useCoordinatedGC")).toMatchObject({
+                relation: enabled ? "different" : "equal",
+            });
+            expect(assessment.adoptPreferred.reconstruction).toBe("none");
+            expect(assessment.adoptCurrent.reconstruction).toBe("none");
+        }
+    });
+
     it.each([false, true])(
         "preserves each ID configuration when adopting ordinary tweaks (obfuscation: %s)",
         (usePathObfuscation) => {
@@ -296,6 +309,7 @@ describe("legacy tweak compatibility projections", () => {
             encryptInternalMetadata: false,
             enableCompression: false,
             useEden: false,
+            useCoordinatedGC: false,
             customChunkSize: 0,
             useDynamicIterationCount: false,
             hashAlg: "xxhash64",
@@ -323,6 +337,7 @@ describe("legacy tweak compatibility projections", () => {
             idDerivationVersion: 0,
             pathNormalizationVersion: 0,
             encryptInternalMetadata: false,
+            useCoordinatedGC: false,
             usePluginSyncV2: false,
             E2EEAlgorithm: "v2",
             chunkSplitterVersion: "v3-rabin-karp",

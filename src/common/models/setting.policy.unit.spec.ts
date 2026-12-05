@@ -47,6 +47,14 @@ function profilesWithSpecialIds(): ObsidianLiveSyncSettings["remoteConfiguration
 }
 
 describe("settings property policy", () => {
+    it("shares the Coordinated GC opt-in without sharing credentials", () => {
+        const original = { ...settings(), useCoordinatedGC: true };
+        const exported = createMarkdownSettings(original, false);
+
+        expect(exported).toMatchObject({ useCoordinatedGC: true });
+        expect(mergeMarkdownSettings(exported, settings())).toMatchObject({ useCoordinatedGC: true });
+    });
+
     it("applies the connection sharing option to Markdown settings", () => {
         const original = settings();
         const output = createMarkdownSettings(original, false);

@@ -27,6 +27,8 @@ import type {
 } from "@lib/common/types";
 
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
+import type { CouchDBTransferParticipant } from "@lib/replication/couchdb/transferParticipant.ts";
+import type { PeerCompatibilityPolicy } from "@lib/replication/trystero/peerCompatibility.ts";
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance";
 import type { SimpleStore } from "octagonal-wheels/databases/SimpleStoreBase";
 import type { Confirm } from "@lib/interfaces/Confirm";
@@ -292,6 +294,8 @@ export interface IDatabaseEventService {
 
     onDatabaseHasReady(): Promise<boolean>;
 
+    /** Check reset policy before changing the database or stopping its transfers. */
+    onBeforeResetDatabase(target: { database: PouchDB.Database<EntryDoc>; owner?: LiveSyncLocalDB }): Promise<boolean>;
     onResetDatabase(db: LiveSyncLocalDB): Promise<boolean>;
 
     initialiseDatabase(
@@ -420,6 +424,10 @@ export type ReplicatorFactoryCallback = (
 ) => Promise<ReplicatorInstance | undefined | false>;
 export type ReplicatorFactoryHandler = MultipleHandlerFunction<ReplicatorFactoryCallback>;
 export interface IReplicationService {
+    /** Peer compatibility policy supplied by this host. */
+    readonly peerCompatibility?: PeerCompatibilityPolicy;
+    /** Suspend each registered peer transport and return the release callbacks or failures. */
+    suspendPeerTransport(): Promise<((() => Promise<void>) | Error)[]>;
     processSynchroniseResult(
         doc: MetaEntry,
         operation?: ReflectionOperationContext
@@ -495,6 +503,9 @@ export interface IReplicationService {
     markResolved(): Promise<void>;
 }
 export interface IRemoteService {
+    /** CouchDB policy supplied by the host, when configured. */
+    readonly couchDBTransferParticipant?: CouchDBTransferParticipant;
+
     /**
      * Opens an owned remote CouchDB connection.
      *
@@ -527,9 +538,9 @@ export interface IRemoteService {
     ): Promise<string | OwnedCouchDBConnection<EntryDoc>>;
 
     /** Open a remote connection with its original failure available to the caller. */
-    openCouchDBConnection?(
+    openCouchDBConnection?<T extends object = EntryDoc>(
         ...args: Parameters<IRemoteService["connect"]>
-    ): Promise<CouchDBConnectionOpenResult<EntryDoc>>;
+    ): Promise<CouchDBConnectionOpenResult<T>>;
 
     /**
      * State if the last POST request failed due to payload size.

@@ -922,6 +922,9 @@ interface DataOnRemoteDBSettings {
  * Interface representing the settings for replication.
  */
 interface ReplicationSetting {
+    /** Allow this device to use a CouchDB remote with Coordinated Garbage Collection. */
+    useCoordinatedGC: boolean;
+
     /**
      * The maximum number of documents to be processed in a batch.
      */

@@ -31,6 +31,18 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
         expect(decoded.pathNormalizationVersion).toBe(1);
     });
 
+    it.each([false, true])("round-trips the Coordinated GC opt-in %s at QR index 172", (useCoordinatedGC) => {
+        const settings = { ...DEFAULT_SETTINGS, useCoordinatedGC };
+        const qr = encodeSettingsToQRCodeData(settings);
+        const values = decodeAnyArray(qr);
+
+        expect(values[172]).toBe(useCoordinatedGC);
+        expect(decodeSettingsFromQRCodeData(qr)).toMatchObject({ useCoordinatedGC });
+        expect(decodeSettingsFromQRCodeData(encodeAnyArray(values.slice(0, 172)))).toMatchObject({
+            useCoordinatedGC: false,
+        });
+    });
+
     it.each([false, true])("round-trips plaintext acceptance %s in QR data", (acceptUnencryptedContent) => {
         const decoded = decodeSettingsFromQRCodeData(
             encodeSettingsToQRCodeData({ ...DEFAULT_SETTINGS, acceptUnencryptedContent })
@@ -305,6 +317,13 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
         const decoded = await decodeSettingsFromSetupURI(uri, "setup-pass");
 
         expect(decoded && decoded.acceptUnencryptedContent).toBe(acceptUnencryptedContent);
+    });
+
+    it("preserves the Coordinated GC opt-in and Chunk settings in a Setup URI", async () => {
+        const chosen = { useCoordinatedGC: true, readChunksOnline: true, useEden: true };
+        const uri = await encodeSettingsToSetupURI({ ...DEFAULT_SETTINGS, ...chosen }, "setup-pass");
+
+        await expect(decodeSettingsFromSetupURI(uri, "setup-pass")).resolves.toMatchObject(chosen);
     });
 
     it("keeps legacy Setup URI output and decoding for manual settings", async () => {

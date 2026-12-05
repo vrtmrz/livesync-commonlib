@@ -1,5 +1,6 @@
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { describe, expect, it, vi } from "vitest";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { DatabaseUseNotifier } from "./DatabaseUseNotifier";
 
 function createNotifier() {
@@ -76,6 +77,28 @@ describe("DatabaseUseNotifier", () => {
         expect(operation).not.toHaveBeenCalled();
         finish.resolve("finished");
         await expect(admitted).resolves.toEqual({ ready: true, value: "finished" });
+    });
+
+    it.each([true, false])("settles waiters according to database readiness after a reset veto (ready=%s)", async (ready) => {
+        const { notifier, options } = createNotifier();
+        const veto = new DatabaseResetVetoError("The reset was refused.");
+        const finish = promiseWithResolvers<void>();
+        const operation = vi.fn(() => "existing database");
+        const use = notifier.capture();
+        const resetting = notifier.trackTransition("explicit", async () => {
+            await finish.promise;
+            throw veto;
+        });
+        const refused = expect(resetting).rejects.toBe(veto);
+        const waiting = use.runWhenReady(operation);
+        expect(operation).not.toHaveBeenCalled();
+        options.isReady.mockReturnValue(ready);
+        finish.resolve();
+        await refused;
+        const expected = ready ? { ready: true, value: "existing database" } : { ready: false };
+        await expect(waiting).resolves.toEqual(expected);
+        await expect(use.runWhenReady(operation)).resolves.toEqual(expected);
+        expect(operation).toHaveBeenCalledTimes(ready ? 2 : 0);
     });
 
     it("settles a rejected foreground check and its consumers", async () => {

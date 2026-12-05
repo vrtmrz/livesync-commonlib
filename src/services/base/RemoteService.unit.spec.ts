@@ -313,6 +313,36 @@ describe("RemoteService opening transport failure", () => {
 });
 
 describe("RemoteService request activity", () => {
+    it.each([
+        { id: "/sys:gc:control-v1", seeded: false },
+        { id: "sys:note.md", seeded: true },
+    ])("checks the decoded document identifier $id before resolving the Security Seed", async ({ id, seeded }) => {
+        const { service, webCompatFetch } = createService(async () => new Response(
+            JSON.stringify({ _id: id, _rev: "1-control" }),
+            { headers: { "content-type": "application/json" } }
+        ));
+        const getSeed = vi.fn(async () => new Uint8Array([1, 2, 3, 4]));
+        const args = connectionArguments(true, {
+            allowNativeFallback: false,
+            encryptionAlgorithm: E2EEAlgorithms.V2,
+            acceptUnencryptedContent: true,
+        });
+        args[3] = "secret";
+        args[10] = getSeed;
+        const connection = await service.openCouchDBConnection(...args);
+        assert("db" in connection);
+        try {
+            await expect(connection.db.get(id)).resolves.toMatchObject({ _id: id });
+            const [request, options] = webCompatFetch.mock.calls[0];
+            const url = new URL(typeof request === "string" ? request : request.url);
+            expect(url.searchParams.has("_livesync_epoch")).toBe(seeded);
+            expect(options?.cache).toBe("no-cache");
+            expect(getSeed).toHaveBeenCalledTimes(seeded ? 1 : 0);
+        } finally {
+            await connection.close();
+        }
+    });
+
     it.each([false, true])(
         "carries headers-only cache compatibility through the request and fallback (%s)",
         async (fallback) => {

@@ -1,6 +1,8 @@
+import { SYSTEM_DOCUMENT_ID_PREFIX } from "@lib/common/pathNamespace.ts";
 import { uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
 
 const processEpoch = Math.floor(Date.now() / 1000);
+const UNSEEDED_DOCUMENT_PREFIXES = ["_local/", SYSTEM_DOCUMENT_ID_PREFIX] as const;
 
 /** Keep encrypted HTTP responses within the Security Seed which produced them. */
 export function createCouchDBHttpCache(
@@ -37,8 +39,13 @@ export function createCouchDBHttpCache(
         const relativePath = url.pathname.startsWith(`${databasePath}/`)
             ? decodeURIComponent(url.pathname.slice(databasePath.length + 1))
             : "";
-        // Local documents have body-dependent ETags and must bootstrap the Seed without recursion.
-        if (getPBKDF2Salt && relativePath && !relativePath.startsWith("_local/")) {
+        // Some documents are read while obtaining the Security Seed. They still revalidate
+        // but cannot depend on a Seed-based namespace without making that read recursive.
+        if (
+            getPBKDF2Salt &&
+            relativePath &&
+            !UNSEEDED_DOCUMENT_PREFIXES.some((prefix) => relativePath.startsWith(prefix))
+        ) {
             url.searchParams.set("_livesync_epoch", await getNamespace());
             request = typeof request === "string" ? url.href : new Request(url.href, request);
         }

@@ -2,37 +2,53 @@
  * Eden is being phased out. Avoid proactive refactoring or enhancements;
  * limit changes to necessary fixes and compatibility maintenance.
  */
-import type { AnyEntry, EntryLeaf, DocumentID } from "@lib/common/types";
+import type { AnyEntry, DatabaseEntry, DocumentID } from "@lib/common/types";
 
 export const EDEN_ENCRYPTED_KEY = "h:++encrypted" as DocumentID;
 export const EDEN_ENCRYPTED_KEY_HKDF = "h:++encrypted-hkdf" as DocumentID;
 
-export function shouldEncryptEden(doc: AnyEntry | EntryLeaf): doc is AnyEntry {
-    if ("eden" in doc && !(EDEN_ENCRYPTED_KEY in doc.eden)) {
-        return true;
+function isEdenRecord(value: unknown): value is Record<string, unknown> {
+    if (typeof value !== "object" || value === null || Array.isArray(value)) {
+        return false;
     }
-    return false;
-}
-export function shouldEncryptEdenHKDF(doc: AnyEntry | EntryLeaf): doc is AnyEntry {
-    if ("eden" in doc && !(EDEN_ENCRYPTED_KEY_HKDF in doc.eden)) {
-        if (Object.keys(doc.eden).length === 0) {
-            return false; // If eden is empty, do not encrypt.
-        }
-        return true;
-    }
-    return false;
+    const prototype: object | null = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
 }
 
-export function shouldDecryptEden(doc: AnyEntry | EntryLeaf): doc is AnyEntry {
-    if ("eden" in doc && EDEN_ENCRYPTED_KEY in doc.eden) {
-        return true;
+/** Return the Eden record, undefined for a missing field, or false for a malformed field. */
+export function getEdenRecord(doc: DatabaseEntry): Record<string, unknown> | undefined | false {
+    if (!("eden" in doc) || doc.eden === undefined) {
+        return undefined;
     }
-    return false;
+    return isEdenRecord(doc.eden) ? doc.eden : false;
 }
 
-export function shouldDecryptEdenHKDF(doc: AnyEntry | EntryLeaf): doc is AnyEntry {
-    if ("eden" in doc && EDEN_ENCRYPTED_KEY_HKDF in doc.eden) {
-        return true;
+/** Reject malformed Eden and bodies that mix encrypted envelopes with plaintext children. */
+export function hasInvalidEdenDocument(doc: DatabaseEntry): boolean {
+    const eden = getEdenRecord(doc);
+    if (!eden) {
+        return eden === false;
     }
-    return false;
+    const keys = Object.keys(eden);
+    const isEncryptedKey = (key: string) => key === EDEN_ENCRYPTED_KEY || key === EDEN_ENCRYPTED_KEY_HKDF;
+    return keys.some(isEncryptedKey) && keys.some((key) => !isEncryptedKey(key));
+}
+
+export function shouldEncryptEden(doc: DatabaseEntry): doc is AnyEntry {
+    const eden = getEdenRecord(doc);
+    return !!eden && !(EDEN_ENCRYPTED_KEY in eden);
+}
+export function shouldEncryptEdenHKDF(doc: DatabaseEntry): doc is AnyEntry {
+    const eden = getEdenRecord(doc);
+    return !!eden && !(EDEN_ENCRYPTED_KEY_HKDF in eden) && Object.keys(eden).length > 0;
+}
+
+export function shouldDecryptEden(doc: DatabaseEntry): doc is AnyEntry {
+    const eden = getEdenRecord(doc);
+    return !!eden && EDEN_ENCRYPTED_KEY in eden;
+}
+
+export function shouldDecryptEdenHKDF(doc: DatabaseEntry): doc is AnyEntry {
+    const eden = getEdenRecord(doc);
+    return !!eden && EDEN_ENCRYPTED_KEY_HKDF in eden;
 }

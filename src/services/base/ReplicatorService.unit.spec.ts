@@ -158,6 +158,28 @@ function createProviderFixture(
 }
 
 describe("ReplicatorService lifecycle", () => {
+    it("honours signal lifetimes and priorities for legacy replicator factories", async () => {
+        const { service } = createLifecycleService(() => ({ remoteType: REMOTE_COUCHDB }));
+        const lifetime = new AbortController();
+        const later = vi.fn(async () => undefined);
+        const earlier = vi.fn(async () => undefined);
+        const aborted = vi.fn(async () => undefined);
+
+        service.getNewReplicator.addHandler(later, 10);
+        service.getNewReplicator.addHandler(earlier, { priority: -5, signal: lifetime.signal });
+        service.getNewReplicator.addHandler(aborted, { priority: -10, signal: AbortSignal.abort() });
+
+        await service.getNewReplicator();
+        expect(earlier).toHaveBeenCalledBefore(later);
+        expect(aborted).not.toHaveBeenCalled();
+
+        lifetime.abort();
+        await service.getNewReplicator();
+        expect(earlier).toHaveBeenCalledOnce();
+        expect(later).toHaveBeenCalledTimes(2);
+        expect(aborted).not.toHaveBeenCalled();
+    });
+
     it("resets replication statistics to the initial state when replacing a replicator", async () => {
         let currentSettings = { remoteType: REMOTE_COUCHDB, activeConfigurationId: "profile-a" };
         const lifecycle = createProviderFixture(() => currentSettings);

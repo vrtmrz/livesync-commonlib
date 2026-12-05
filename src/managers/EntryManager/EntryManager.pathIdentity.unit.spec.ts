@@ -6,6 +6,9 @@ import { PathServiceCompat } from "@lib/services/implements/injectable/Injectabl
 import { ServiceContext } from "@lib/services/base/ServiceBase";
 import type { ISettingService } from "@lib/services/base/IService";
 import { EntryManager, type EntryManagerOptions } from "./EntryManager";
+import { withExclusivePhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
+import { DatabaseTargetChangedError } from "@lib/common/LSError.ts";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 
 PouchDB.plugin(MemoryAdapter);
 const databases: PouchDB.Database<EntryDoc>[] = [];
@@ -26,6 +29,27 @@ afterEach(async () => {
 });
 
 describe("EntryManager path identity admission", () => {
+    it("reports when the Metadata write target changes while waiting for its write turn", async () => {
+        const { database, manager } = fixture();
+        const { database: replacement } = fixture();
+        const held = promiseWithResolvers<void>();
+        const release = promiseWithResolvers<void>();
+        const exclusive = withExclusivePhysicalDatabaseWrite(database, async () => {
+            held.resolve();
+            await release.promise;
+        });
+        await held.promise;
+        try {
+            const write = manager.deleteDBEntry("missing.md" as FilePathWithPrefix);
+            const rejected = expect(write).rejects.toBeInstanceOf(DatabaseTargetChangedError);
+            manager.options.database = replacement;
+            release.resolve();
+            await rejected;
+        } finally {
+            release.resolve();
+            await exclusive;
+        }
+    });
     it("accepts a fresh database declared by another writer during the Metadata check", async () => {
         const { settings, database, manager } = fixture();
         settings.pathNormalizationVersion = 1;

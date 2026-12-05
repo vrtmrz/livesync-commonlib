@@ -30,6 +30,7 @@ import { tryGetFilePath } from "@lib/common/utils.doc";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
+import { SYSTEM_DOCUMENT_ID_PREFIX } from "@lib/common/pathNamespace.ts";
 import { stripAllPrefixes } from "@lib/string_and_binary/path";
 import { ICHeader, ICXHeader, PSCHeader } from "@lib/common/models/fileaccess.const";
 import type { GeneratedChunk } from "@lib/pouchdb/LiveSyncLocalDB";
@@ -38,6 +39,13 @@ import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import { isOutOfBandCancellableIterator } from "@lib/worker/outOfBandCancelIterator.ts";
 
 const MAX_WRITE_SIZE = 2_048_000; // Buffered chunk data in UTF-16 code units.
+
+function assertNotSystemDocumentPath(path: string): void {
+    const normalisedPath = path.toLowerCase();
+    if (normalisedPath.startsWith(SYSTEM_DOCUMENT_ID_PREFIX)) {
+        throw new Error("The " + SYSTEM_DOCUMENT_ID_PREFIX + " prefix is reserved for system documents.");
+    }
+}
 
 type Managers = {
     log?: LogFunction;
@@ -326,6 +334,8 @@ async function putDBEntryInternal(
     revisionTarget: PutDBEntryRevisionTarget
 ) {
     const { localDatabase, readScope, chunkManager, splitter, log = Logger } = managers;
+    assertNotSystemDocumentPath(stripAllPrefixes(note.path));
+    assertNotSystemDocumentPath(note._id);
 
     //safety valve
     const filename = host.services.path.id2path(note._id, note);
@@ -857,10 +867,12 @@ export async function deleteDBEntryByPath(
 ): Promise<boolean> {
     const { localDatabase, readScope } = managers;
     const log = managers.log ?? Logger;
+    assertNotSystemDocumentPath(stripAllPrefixes(path));
     if (!isTargetFile(host, path)) {
         return false;
     }
     const id = await host.services.path.path2id(path);
+    assertNotSystemDocumentPath(id);
     try {
         return (
             (await serialized("file:" + path, async () => {
@@ -923,10 +935,12 @@ export async function storeDeletionByPathAtRevision(
 ): Promise<PouchDB.Core.Response | false> {
     const { localDatabase, readScope } = managers;
     const log = managers.log ?? Logger;
+    assertNotSystemDocumentPath(stripAllPrefixes(path));
     if (!isTargetFile(host, path)) {
         return false;
     }
     const id = await host.services.path.path2id(path);
+    assertNotSystemDocumentPath(id);
     try {
         return (
             (await serialized("file:" + path, async () => {

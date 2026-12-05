@@ -12,9 +12,7 @@ export function isCloudantURI(uri: string): boolean {
     return false;
 }
 
-export function isErrorOfMissingDoc(ex: unknown): boolean {
-    return (ex && (ex as { status?: number }).status) == 404;
-}
+export { isErrorOfMissingDoc } from "@lib/common/utils.doc.ts";
 
 export const _requestToCouchDBFetch = async (
     baseUri: string,

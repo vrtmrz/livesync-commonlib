@@ -1,3 +1,6 @@
+import { physicalDatabaseId } from "@lib/pouchdb/physicalDatabaseId.ts";
+import { PouchDB } from "@lib/pouchdb/pouchdb-test.ts";
+import { withExclusivePhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
 import { defaultLogger, LOG_LEVEL_NOTICE, setGlobalLogFunction } from "@lib/common/logger.ts";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { ChunkFetcher, EVENT_CHUNK_FAILED, EVENT_MISSING_CHUNKS, EVENT_CHUNK_FETCHED, EVENT_MISSING_CHUNK_REMOTE } from "./ChunkFetcher";
@@ -34,7 +37,9 @@ describe("ChunkFetcher", () => {
 
         // Mock ChunkManager
         deliveryCoordinator = new ChunkDeliveryCoordinator();
+        const databaseId = crypto.randomUUID();
         mockChunkManager = {
+            database: { id: async () => databaseId },
             addListener: vi.fn((event: string, handler: (...args: any[]) => void, options?: any) => {
                 if (!eventListeners.has(event)) {
                     eventListeners.set(event, []);
@@ -436,6 +441,52 @@ describe("ChunkFetcher", () => {
                 expect(collectingChunks.value).toBe(initialCollectingChunks);
             } finally {
                 setGlobalLogFunction(defaultLogger);
+            }
+        });
+
+        it.each([false, true])("waits for exclusive access before storing Chunks (destroyed=%s)", async (destroyed) => {
+            const database = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+            const locked = promiseWithResolvers<void>();
+            const release = promiseWithResolvers<void>();
+            const waiting = promiseWithResolvers<void>();
+            const id = "h:queued" as DocumentID;
+            mockReplicatorService.getActiveReplicator.mockReturnValue({
+                fetchRemoteChunks: vi.fn().mockResolvedValue([createMockLeaf(id)]),
+            });
+            chunkFetcher.destroy();
+            chunkFetcher = new ChunkFetcher({
+                chunkManager: {
+                    ...mockChunkManager,
+                    database: {
+                        id: async () => {
+                            waiting.resolve();
+                            return await physicalDatabaseId(database);
+                        },
+                    },
+                } as unknown as ChunkManager,
+                replicatorService: mockReplicatorService as IReplicatorService,
+                settingService: mockSettingService as ISettingService,
+            });
+            const exclusive = withExclusivePhysicalDatabaseWrite(database, async () => {
+                locked.resolve();
+                await release.promise;
+            });
+            await locked.promise;
+            chunkFetcher.queue = [id];
+            const fetching = chunkFetcher.requestMissingChunks();
+            try {
+                await waiting.promise;
+                expect(mockChunkManager.write).not.toHaveBeenCalled();
+                if (destroyed) {
+                    chunkFetcher.destroy();
+                }
+                release.resolve();
+                await fetching;
+                expect(mockChunkManager.write).toHaveBeenCalledTimes(destroyed ? 0 : 1);
+            } finally {
+                release.resolve();
+                await Promise.allSettled([exclusive, fetching]);
+                await database.destroy();
             }
         });
 

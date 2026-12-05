@@ -3,6 +3,7 @@ import { ValueStoreError } from "@vrtmrz/value-store";
 import {
     CURRENT_SETTING_VERSION,
     DEFAULT_SETTINGS,
+    LOG_LEVEL_NOTICE,
     REMOTE_COUCHDB,
     SALT_OF_PASSPHRASE,
     SETTING_KEY_P2P_DEVICE_NAME,
@@ -115,6 +116,214 @@ function centralProfileURI(settings: ObsidianLiveSyncSettings): string {
 }
 
 describe("SettingService", () => {
+    it("persists incompatible Chunk setting corrections during load and reports them once across restarts", async () => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        const stored = {
+            ...DEFAULT_SETTINGS,
+            settingVersion: CURRENT_SETTING_VERSION,
+            isConfigured: true,
+            handleFilenameCaseSensitive: false,
+            useCoordinatedGC: true,
+            readChunksOnline: true,
+            useEden: true,
+        };
+        const loadData = vi.spyOn(service as any, "loadData").mockResolvedValue(stored);
+        const saveData = vi.spyOn(service as any, "saveData");
+
+        await service.loadSettings();
+
+        const expected = { useCoordinatedGC: true, readChunksOnline: false, useEden: false };
+        expect(service.currentSettings()).toMatchObject(expected);
+        expect(service.lastSavedSetting).toMatchObject(expected);
+
+        loadData.mockResolvedValue(service.lastSavedSetting);
+        await service.loadSettings();
+
+        expect(service.currentSettings()).toMatchObject(expected);
+        expect(saveData).toHaveBeenCalledTimes(1);
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([
+            [
+                "Coordinated Garbage Collection is enabled. Incompatible settings were turned off.",
+                LOG_LEVEL_NOTICE,
+            ],
+        ]);
+    });
+
+    it.each([undefined, null, "false", "true", 1])("persists a non-boolean GC opt-in %s as disabled on load", async (value) => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        const stored = {
+            ...DEFAULT_SETTINGS,
+            settingVersion: CURRENT_SETTING_VERSION,
+            isConfigured: true,
+            handleFilenameCaseSensitive: false,
+            useCoordinatedGC: value,
+            readChunksOnline: true,
+            useEden: true,
+        };
+        vi.spyOn(service as any, "loadData").mockResolvedValue({
+            ...stored,
+            useCoordinatedGC: value as unknown as boolean,
+        });
+
+        await service.loadSettings();
+
+        const expected = { useCoordinatedGC: false, readChunksOnline: true, useEden: true };
+        expect(service.currentSettings()).toMatchObject(expected);
+        expect(service.lastSavedSetting).toMatchObject(expected);
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([]);
+    });
+
+    it("previews candidate settings without a Coordinated GC Notice", async () => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        const candidate = { ...service.settings, useCoordinatedGC: true, readChunksOnline: true, useEden: true };
+
+        const preview = await service.adjustSettings(candidate);
+
+        expect(preview).toMatchObject({ useCoordinatedGC: true, readChunksOnline: false, useEden: false });
+        expect(candidate).toMatchObject({ useCoordinatedGC: true, readChunksOnline: true, useEden: true });
+        expect(service.currentSettings().useCoordinatedGC).toBe(false);
+        expect(service.lastSavedSetting).toBeUndefined();
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([]);
+    });
+
+    it("reports one adjustment Notice when the raw candidate is applied after preview", async () => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        const candidate = { ...service.settings, useCoordinatedGC: true, readChunksOnline: true, useEden: true };
+
+        await service.adjustSettings(candidate);
+        await service.applyExternalSettings(candidate, true);
+
+        expect(service.currentSettings()).toMatchObject({
+            useCoordinatedGC: true,
+            readChunksOnline: false,
+            useEden: false,
+        });
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([
+            ["Coordinated Garbage Collection is enabled. Incompatible settings were turned off.", LOG_LEVEL_NOTICE],
+        ]);
+    });
+
+    it("reports one adjustment Notice when the raw candidate is saved after preview", async () => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        const candidate = { ...service.settings, useCoordinatedGC: true, readChunksOnline: true, useEden: true };
+
+        await service.adjustSettings(candidate);
+        service.settings = candidate;
+        await service.saveSettingData();
+
+        expect(service.currentSettings()).toMatchObject({
+            useCoordinatedGC: true,
+            readChunksOnline: false,
+            useEden: false,
+        });
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([
+            ["Coordinated Garbage Collection is enabled. Incompatible settings were turned off.", LOG_LEVEL_NOTICE],
+        ]);
+    });
+
+    it("normalises a malformed GC opt-in when external settings are applied without saving", async () => {
+        const service = createService();
+        const invalid = {
+            useCoordinatedGC: "false",
+            readChunksOnline: true,
+            useEden: true,
+        } as unknown as Partial<ObsidianLiveSyncSettings>;
+
+        await service.applyExternalSettings(invalid);
+
+        expect(service.currentSettings()).toMatchObject({
+            useCoordinatedGC: false,
+            readChunksOnline: true,
+            useEden: true,
+        });
+        expect(service.lastSavedSetting).toBeUndefined();
+    });
+
+    it("normalises a malformed GC opt-in returned by save hooks in saved and runtime settings", async () => {
+        const service = createService();
+        const invalid = {
+            useCoordinatedGC: "true",
+            readChunksOnline: true,
+            useEden: true,
+        } as unknown as Partial<ObsidianLiveSyncSettings>;
+        service.onBeforeSaveSettingData.addHandler(async () => invalid);
+
+        await service.saveSettingData();
+
+        const expected = { useCoordinatedGC: false, readChunksOnline: true, useEden: true };
+        expect(service.currentSettings()).toMatchObject(expected);
+        expect(service.lastSavedSetting).toMatchObject(expected);
+    });
+
+    it.each([
+        {
+            enabled: true,
+            readChunksOnline: true,
+            useEden: false,
+            expected: { readChunksOnline: false, useEden: false },
+            notice: "Coordinated Garbage Collection is enabled. Incompatible settings were turned off.",
+        },
+        {
+            enabled: true,
+            readChunksOnline: false,
+            useEden: true,
+            expected: { readChunksOnline: false, useEden: false },
+            notice: "Coordinated Garbage Collection is enabled. Incompatible settings were turned off.",
+        },
+        {
+            enabled: true,
+            readChunksOnline: false,
+            useEden: false,
+            expected: { readChunksOnline: false, useEden: false },
+            notice: undefined,
+        },
+        {
+            enabled: false,
+            readChunksOnline: true,
+            useEden: true,
+            expected: { readChunksOnline: true, useEden: true },
+            notice: undefined,
+        },
+    ])(
+        "adjusts external settings for GC enabled=$enabled, on-demand=$readChunksOnline, Eden=$useEden",
+        async ({ enabled, readChunksOnline, useEden, expected, notice }) => {
+            const service = createService();
+            const log = vi.spyOn(service, "_log");
+
+            await service.applyExternalSettings({ useCoordinatedGC: enabled, readChunksOnline, useEden }, true);
+
+            expect(service.currentSettings()).toMatchObject({ useCoordinatedGC: enabled, ...expected });
+            expect(service.lastSavedSetting).toMatchObject({ useCoordinatedGC: enabled, ...expected });
+            expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual(
+                notice ? [[notice, LOG_LEVEL_NOTICE]] : []
+            );
+        }
+    );
+
+    it("adjusts the save candidate after save hooks and publishes the result once", async () => {
+        const service = createService();
+        const log = vi.spyOn(service, "_log");
+        service.settings = { ...service.settings, useCoordinatedGC: true, readChunksOnline: true };
+        service.onBeforeSaveSettingData.addHandler(async () => ({ useEden: true }));
+
+        await service.saveSettingData();
+
+        const expected = { useCoordinatedGC: true, readChunksOnline: false, useEden: false };
+        expect(service.currentSettings()).toMatchObject(expected);
+        expect(service.lastSavedSetting).toMatchObject(expected);
+        expect(log.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE)).toEqual([
+            [
+                "Coordinated Garbage Collection is enabled. Incompatible settings were turned off.",
+                LOG_LEVEL_NOTICE,
+            ],
+        ]);
+    });
+
     it("encrypts the ID derivation key before persisting version 1 settings", async () => {
         const service = createService();
         const key = "ab".repeat(32);

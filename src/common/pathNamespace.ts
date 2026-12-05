@@ -1,5 +1,8 @@
 import { ICHeader, ICXHeader, PSCHeader } from "./models/fileaccess.const.ts";
 
+/** Prefix reserved for replicated system documents. */
+export const SYSTEM_DOCUMENT_ID_PREFIX = "/sys:";
+
 export type PathNamespace = "" | typeof ICHeader | typeof ICXHeader | typeof PSCHeader;
 
 /** Separate one recognised Metadata namespace while retaining the body's spelling. */

@@ -53,6 +53,9 @@ export interface BinderHandler<T extends unknown[], U> {
 /**
  * An interface for multi-binder handlers that can add and remove handler functions.
  */
+/** Registration lifetime and dispatch priority for a multiple-handler hook. */
+export type HandlerRegistration = number | { priority?: number; signal?: AbortSignal };
+
 export interface MultiRegisterHandler<T extends unknown[], U> {
     /**
      * Adds a handler function.
@@ -61,7 +64,7 @@ export interface MultiRegisterHandler<T extends unknown[], U> {
      * @param callback The handler function to add.
      * @returns A function to remove the added handler.
      */
-    addHandler(callback: BooleanHandlerFunc<T, U>): UnregisterFunction;
+    addHandler(callback: BooleanHandlerFunc<T, U>, priorityOrOptions?: HandlerRegistration): UnregisterFunction;
     /**
      * Removes a handler function.
      * @param callback The handler function to remove.
@@ -212,7 +215,7 @@ export class MultiBinder<T extends (...args: any[]) => any> implements MultiRegi
     constructor(name: string) {
         this._name = name;
     }
-    protected _callbackMap = new Map<T, [number, number]>();
+    protected _callbackMap = new Map<T, [number, number, UnregisterFunction?]>();
     protected _isCallbackDirty = false;
     protected _maxUsedPriority = 0;
 
@@ -220,24 +223,29 @@ export class MultiBinder<T extends (...args: any[]) => any> implements MultiRegi
      * Adds a handler function.
      * Note: The same function is only added once.
      * @param callback The handler function to add.
-     * @param priority Lower numbers run first; equal priorities retain registration order. Use integers.
+     * @param priorityOrOptions Lower numeric priorities run first. A signal removes the registration on abort.
      * @returns A function to unregister the added handler.
      *
      */
-    addHandler(callback: T, priority: number = 0, allowSwap: boolean = false): UnregisterFunction {
-        // if (this._callbackMap.has(callback)) {
-        //     if (allowSwap) {
-        //         this.removeHandler(callback);
-        //     } else {
-        //         throw new Error(`Handler ${this._name} already has the same callback`);
-        //     }
-        // }
-        this._callbackMap.set(callback, [priority, this._maxUsedPriority++]);
+    addHandler(callback: T, priorityOrOptions: HandlerRegistration = 0, _allowSwap = false): UnregisterFunction {
+        const options = typeof priorityOrOptions === "number" ? { priority: priorityOrOptions } : priorityOrOptions;
+        const { priority = 0, signal } = options;
+        if (signal?.aborted) {
+            return () => {};
+        }
+        this._callbackMap.get(callback)?.[2]?.();
+        const registration: [number, number, UnregisterFunction?] = [priority, this._maxUsedPriority++];
+        this._callbackMap.set(callback, registration);
         this._isCallbackDirty = true;
         const unregister = () => {
-            this.removeHandler(callback);
-            this._isCallbackDirty = true;
+            if (this._callbackMap.get(callback) === registration) {
+                this.removeHandler(callback);
+            }
         };
+        if (signal) {
+            signal.addEventListener("abort", unregister, { once: true });
+            registration[2] = () => signal.removeEventListener("abort", unregister);
+        }
         return unregister;
     }
 
@@ -246,7 +254,9 @@ export class MultiBinder<T extends (...args: any[]) => any> implements MultiRegi
      * @param callback The handler function to remove.
      */
     removeHandler(callback: T) {
+        this._callbackMap.get(callback)?.[2]?.();
         this._callbackMap.delete(callback);
+        this._sortedCallbacks = [];
         this._isCallbackDirty = true;
     }
 
@@ -639,7 +649,7 @@ export interface MultipleHandlerFunction<TFunc extends (...args: any[]) => U | P
      * @param callback The handler function to add.
      * @returns A function to remove the added handler.
      */
-    addHandler: (callback: TFunc, priority?: number) => () => void;
+    addHandler: (callback: TFunc, priorityOrOptions?: HandlerRegistration) => () => void;
     /**
      * Removes a handler function.
      * @param callback The handler function to remove.
@@ -684,7 +694,7 @@ export interface CollectiveHandlerFunction<TFunc extends (...args: any[]) => U[]
      * @param callback The handler function to add.
      * @returns A function to remove the added handler.
      */
-    addHandler: (callback: CollectorFunction<TFunc>) => () => void;
+    addHandler: (callback: CollectorFunction<TFunc>, priorityOrOptions?: HandlerRegistration) => () => void;
     /**
      * Removes a handler function.
      * @param callback The handler function to remove.
@@ -704,7 +714,7 @@ export interface BooleanMultipleHandlerFunction<TFunc extends (...args: any[]) =
      * @param callback The handler function to add.
      * @returns A function to remove the added handler.
      */
-    addHandler: (callback: TFunc, priority?: number) => () => void;
+    addHandler: (callback: TFunc, priorityOrOptions?: HandlerRegistration) => () => void;
     /**
      * Removes a handler function.
      * @param callback The handler function to remove.
@@ -837,8 +847,8 @@ export function firstHandledFunction<TFunc extends (...args: any[]) => AnyHandle
     const toHandlerCallback = (callback: TFunc): HandlerFunc<Parameters<TFunc>, Awaited<ReturnType<TFunc>>> =>
         callback as unknown as HandlerFunc<Parameters<TFunc>, Awaited<ReturnType<TFunc>>>;
     const bound = (...args: Parameters<TFunc>) => handler.invoke(...args);
-    bound.addHandler = (callback: TFunc, priority?: number) =>
-        handler.addHandler(toHandlerCallback(callback), priority);
+    bound.addHandler = (callback: TFunc, priorityOrOptions?: HandlerRegistration) =>
+        handler.addHandler(toHandlerCallback(callback), priorityOrOptions);
     bound.removeHandler = (callback: TFunc) => handler.removeHandler(toHandlerCallback(callback));
     Object.defineProperty(bound, "hasHandlers", { get: () => handler.hasHandlers });
     return bound as FirstHandledFunction<TFunc>;

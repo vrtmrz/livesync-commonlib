@@ -111,6 +111,7 @@ export const SETTINGS_SCHEMA_DEFAULTS: ObsidianLiveSyncSettings = {
     syncIgnoreRegEx: "" as CustomRegExpSourceList<"|[]|">,
     syncOnlyRegEx: "" as CustomRegExpSourceList<"|[]|">,
     customChunkSize: 0,
+    useCoordinatedGC: false,
     readChunksOnline: true,
     watchInternalFileChanges: true,
     automaticallyDeleteMetadataOfDeletedFiles: 0,

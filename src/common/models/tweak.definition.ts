@@ -31,6 +31,7 @@ export const TweakCompatibilityRules = Object.freeze([
     { key: "encryptInternalMetadata", templateValue: false, reconstruction: "none", knownDefault: false },
     { key: "enableCompression", templateValue: false, reconstruction: "none" },
     { key: "useEden", templateValue: false, reconstruction: "none" },
+    { key: "useCoordinatedGC", templateValue: false, reconstruction: "none", knownDefault: false },
     { key: "customChunkSize", templateValue: 0, reconstruction: "recommended", compatibleLossyOrder: 1 },
     { key: "useDynamicIterationCount", templateValue: false, reconstruction: "required" },
     { key: "hashAlg", templateValue: "xxhash64", reconstruction: "recommended", compatibleLossyOrder: 0 },

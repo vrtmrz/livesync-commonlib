@@ -1,3 +1,4 @@
+import { DatabaseResetVetoError, LiveSyncError } from "@lib/common/LSError.ts";
 import {
     type EntryDoc,
     type EntryLeaf,
@@ -16,8 +17,8 @@ import {
     type diff_result_leaf,
     SuffixDatabaseName,
 } from "@lib/common/types.ts";
-import { isErrorOfMissingDoc } from "./utils_couchdb.ts";
-import { isTombstoneRevision } from "@lib/common/utils.doc.ts";
+import { isErrorOfMissingDoc, isTombstoneRevision } from "@lib/common/utils.doc.ts";
+import { withExclusivePhysicalDatabaseWrite, withPhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
 
 import { EVENT_CHUNK_FETCHED } from "@lib/managers/ChunkFetcher.ts";
 import type { LiveSyncEventHub } from "@lib/hub/hub.ts";
@@ -29,6 +30,16 @@ import type { AutoMergeResult } from "@lib/managers/ConflictManager.ts";
 import type { IServiceHub } from "@lib/services/base/IService.ts";
 import type { ServiceContext } from "@lib/services/base/ServiceBase.ts";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils.ts";
+
+const DEFAULT_LOCAL_REVS_LIMIT = 100;
+const COORDINATED_GC_LOCAL_REVS_LIMIT = 1000;
+
+// PouchDB prunes revision trees on writes even with auto_compaction disabled.
+// Match CouchDB's default of 1,000 for Coordinated GC to preserve merge ancestors
+// and unsent parent revisions through repeated offline edits.
+function resolveLocalDatabaseRevsLimit(settings: Pick<RemoteDBSettings, "useCoordinatedGC"> | undefined): number {
+    return settings?.useCoordinatedGC === true ? COORDINATED_GC_LOCAL_REVS_LIMIT : DEFAULT_LOCAL_REVS_LIMIT;
+}
 
 export const REMOTE_CHUNK_FETCHED = "remote-chunk-fetched";
 export type REMOTE_CHUNK_FETCHED = typeof REMOTE_CHUNK_FETCHED;
@@ -92,14 +103,23 @@ export class LiveSyncLocalDB {
      * operations. These entry points end caller waits when the owner retires;
      * they do not cancel native I/O or automatically retry a failed operation.
      *
-     * Integrations which require this handle must own their operation's
-     * retirement and completion. Keep writes and mixed read/write workflows
-     * outside {@link readFromDatabase}; started writes must actually finish.
+     * Direct writes also bypass this owner's physical database lock. Use
+     * {@link putRaw}, {@link removeRaw}, or {@link bulkDocsRaw} for standalone
+     * writes, {@link withDatabaseWrite} for a workflow, or a
+     * `createWriteGuardedDatabase` wrapper when lending this handle to another
+     * component. Integrations still own the lifetime of that borrowed handle.
      */
     localDatabase!: PouchDB.Database<EntryDoc>;
     _log: LogFunction;
 
     private readScope = new LocalDatabaseReadScope();
+    private closeController = new AbortController();
+
+    /** Signals that explicit close has begun for the current physical handle, before any reservation drains. */
+    get closeSignal(): AbortSignal {
+        return this.closeController.signal;
+    }
+
     private _managers?: LiveSyncManagers;
     get managers() {
         if (!this._managers) {
@@ -186,9 +206,11 @@ export class LiveSyncLocalDB {
         return this.readScope.run(() => operation(database));
     }
 
+    /** Signal retirement, drain admitted replication work, and close the physical handle. */
     async close() {
         this._log("Database closed (by close)");
         this.isReady = false;
+        this.closeController.abort();
         this.stopReads();
         this.offRemoteChunkFetchedHandler?.();
         this.offRemoteChunkFetchedHandler = undefined;
@@ -287,13 +309,14 @@ export class LiveSyncLocalDB {
         }
         this.localDatabase = null!;
         this.readScope = new LocalDatabaseReadScope();
+        this.closeController = new AbortController();
 
         this.localDatabase = (
             this.runtimeOptions.createPouchDBInstance ??
             this.env.services.database.createPouchDBInstance.bind(this.env.services.database)
         )<EntryDoc>(this.dbname + SuffixDatabaseName, {
             auto_compaction: false,
-            revs_limit: 100,
+            revs_limit: resolveLocalDatabaseRevsLimit(this.env.services.setting.currentSettings()),
             deterministic_revs: true,
         });
         this.activeReplicationClose = undefined;
@@ -303,7 +326,7 @@ export class LiveSyncLocalDB {
         this.databaseCloseCleanup = undefined;
 
         const manager = new LiveSyncManagers({
-            database: this.localDatabase,
+            database: openedDatabase,
             readScope,
             chunkFetchSource: this.runtimeOptions?.createChunkFetchSource?.(this.localDatabase),
             APIService: this.env.services.API,
@@ -457,16 +480,90 @@ export class LiveSyncLocalDB {
         return { used, existing };
     }
 
-    async resetDatabase() {
-        this.isReady = false;
-        await this.closeActiveReplication();
+    /**
+     * Hold shared access while writing through this physical database.
+     * Direct writes to `localDatabase` outside a write turn bypass this lock.
+     * Use the supplied handle within the callback, or wrap a borrowed database
+     * in `createWriteGuardedDatabase` at the integration boundary. Reacquiring
+     * the lock inside this callback can deadlock an exclusive request.
+     * @param work - Writes using the handle admitted to this shared turn.
+     * @returns The callback's result.
+     */
+    withDatabaseWrite<T>(work: (database: PouchDB.Database<EntryDoc>) => Promise<T>): Promise<T> {
+        const database = this.localDatabase;
+        return withPhysicalDatabaseWrite(database, () => work(database));
+    }
+
+    /**
+     * Drain ordinary writes before changing the physical database or its lifecycle state.
+     * Direct writes to `localDatabase` outside a write turn bypass this lock.
+     * Normal writers use {@link withDatabaseWrite} or a
+     * `createWriteGuardedDatabase` wrapper. Use the supplied handle directly in
+     * this callback because another lock request would wait for this turn.
+     * @param work - The transition using exclusive access to database writes.
+     * @returns The callback's result.
+     */
+    withExclusiveDatabaseWrite<T>(work: (database: PouchDB.Database<EntryDoc>) => Promise<T>): Promise<T> {
+        const database = this.localDatabase;
+        return withExclusivePhysicalDatabaseWrite(database, () => work(database));
+    }
+
+    /**
+     * Store a non-replicated local control document outside the shared write lock.
+     * The Security Seed uses its own lock and an encryption transform may need it
+     * while holding physical database access. Taking that lock again would deadlock.
+     */
+    putLocalRaw(doc: { _id: string }, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
+        if (!doc._id.startsWith("_local/")) {
+            throw new LiveSyncError("An internal local document ID is required.");
+        }
+        const database: PouchDB.Database = this.localDatabase;
+        return database.put(doc, options ?? {});
+    }
+
+    private async assertResetAllowed(database: PouchDB.Database<EntryDoc>): Promise<void> {
+        if ((await this.env.services.databaseEvents.onBeforeResetDatabase({ database, owner: this })) === false) {
+            throw new DatabaseResetVetoError();
+        }
+    }
+
+    private async teardownAndDestroyDatabase(database: PouchDB.Database<EntryDoc>): Promise<boolean> {
+        await this.assertResetAllowed(database);
         if (!(await this.env.services.databaseEvents.onResetDatabase(this))) {
             this._log("Database reset has been prevented or failed on some modules.", LOG_LEVEL_NOTICE);
             return false;
         }
         await this.managers.teardownManagers();
         this._log("Database closed for reset Database.");
-        await this.localDatabase.destroy();
+        await database.destroy();
+        return true;
+    }
+
+    /** Check reset policies before destroying and reinitialising the selected physical database. */
+    async resetDatabase() {
+        await this.assertResetAllowed(this.localDatabase);
+        const wasReady = this.isReady;
+        this.isReady = false;
+        await this.closeActiveReplication();
+        try {
+            const destroyed = await this.withExclusiveDatabaseWrite((database) =>
+                this.teardownAndDestroyDatabase(database)
+            );
+            if (!destroyed) {
+                this.activeReplicationClose = undefined;
+                return false;
+            }
+        } catch (error) {
+            if (DatabaseResetVetoError.is(error)) {
+                this.activeReplicationClose = undefined;
+                this.isReady = wasReady;
+                if (wasReady && !(await this.env.services.databaseEvents.onDatabaseHasReady())) {
+                    this.isReady = false;
+                    this._log("Could not restore replication after the local database reset was refused.", LOG_LEVEL_NOTICE);
+                }
+            }
+            throw error;
+        }
         //@ts-ignore
         this.localDatabase = null;
         if (!(await this.initializeDatabase())) {
@@ -607,12 +704,15 @@ export class LiveSyncLocalDB {
         }
     }
 
+    /** Mark a selected revision deleted under the database's shared write lock. */
     async removeRevision(docId: DocumentID, revision: string): Promise<boolean> {
         try {
-            const doc = await this.localDatabase.get(docId, { rev: revision });
-            doc._deleted = true;
-            await this.localDatabase.put(doc);
-            return true;
+            return await this.withDatabaseWrite(async (database) => {
+                const doc = await database.get(docId, { rev: revision });
+                doc._deleted = true;
+                await database.put(doc);
+                return true;
+            });
         } catch (ex) {
             if (isErrorOfMissingDoc(ex)) {
                 this._log(`Remove revision: Missing target revision, ${docId}-${revision}`, LOG_LEVEL_VERBOSE);
@@ -629,12 +729,18 @@ export class LiveSyncLocalDB {
         return this.readFromDatabase((database) => database.get<T>(docId, options || {}));
     }
 
+    /** Remove a raw revision within the physical database's shared write turn. */
     removeRaw(docId: DocumentID, revision: string, options?: PouchDB.Core.Options): Promise<PouchDB.Core.Response> {
-        return this.localDatabase.remove(docId, revision, options || {});
+        return this.withDatabaseWrite((database) => database.remove(docId, revision, options || {}));
     }
 
     putRaw<T extends EntryDoc>(doc: T, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
-        return this.localDatabase.put(doc, options || {});
+        // The direct-access adapter writes its Security Seed through putRaw.
+        // Local control documents do not participate in the replicated write turn.
+        if (typeof doc._id === "string" && doc._id.startsWith("_local/")) {
+            return this.putLocalRaw(doc, options);
+        }
+        return this.withDatabaseWrite((database) => database.put(doc, options || {}));
     }
 
     /** Read a raw document listing with caller-wait retirement owned by this database. */
@@ -648,11 +754,12 @@ export class LiveSyncLocalDB {
         return this.readFromDatabase((database) => database.allDocs<T>(options));
     }
 
+    /** Submit a bulk write to the active PouchDB under its shared write lock. */
     bulkDocsRaw<T extends EntryDoc>(
         docs: Array<PouchDB.Core.PutDocument<T>>,
         options?: PouchDB.Core.BulkDocsOptions
     ): Promise<Array<PouchDB.Core.Response | PouchDB.Core.Error>> {
-        return this.localDatabase.bulkDocs(docs, options || {});
+        return this.withDatabaseWrite((database) => database.bulkDocs(docs, options || {}));
     }
 
     // For compatibility

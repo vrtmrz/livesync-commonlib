@@ -186,4 +186,5 @@ export const KeyIndexOfSettings: Record<keyof ObsidianLiveSyncSettings, number> 
     useCouchDBCacheControlHeadersOnly: 170,
     encryptedIdDerivationKey: -1,
     acceptUnencryptedContent: 171,
+    useCoordinatedGC: 172,
 } as const;

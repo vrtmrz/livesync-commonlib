@@ -94,16 +94,29 @@ describe("createCouchDBHttpCache", () => {
         );
     });
 
-    it.each(["", "/_local/name", "/_local%2Fname"])("skips Seed resolution for bootstrap path %s", async (path) => {
+    it.each(["", "/_local/name", "/_local%2Fname", "//sys:gc:control-v1", "/%2Fsys%3Agc%3Acontrol-v1"])(
+        "skips Seed resolution for bootstrap path %s",
+        async (path) => {
+            const getPBKDF2Salt = vi.fn(async () => new Uint8Array([1, 2, 3, 4]));
+            const cache = createCouchDBHttpCache(databaseUri, getPBKDF2Salt);
+            const url = `${databaseUri}${path}`;
+
+            const result = await cache(url, { method: "GET" });
+
+            expect(result.request).toBe(url);
+            expect(result.cache).toBe("no-cache");
+            expect(getPBKDF2Salt).not.toHaveBeenCalled();
+        }
+    );
+
+    it("adds the Seed namespace to an ordinary file whose name starts with sys:", async () => {
         const getPBKDF2Salt = vi.fn(async () => new Uint8Array([1, 2, 3, 4]));
         const cache = createCouchDBHttpCache(databaseUri, getPBKDF2Salt);
-        const url = `${databaseUri}${path}`;
 
-        const result = await cache(url, { method: "GET" });
+        const result = await cache(`${databaseUri}/sys%3Anote.md`);
 
-        expect(result.request).toBe(url);
-        expect(result.cache).toBe("no-cache");
-        expect(getPBKDF2Salt).not.toHaveBeenCalled();
+        expect(new URL(requestUrl(result.request)).searchParams.get("_livesync_epoch")).not.toBeNull();
+        expect(getPBKDF2Salt).toHaveBeenCalledOnce();
     });
 
     it("adds the Seed namespace to collection reads", async () => {

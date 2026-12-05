@@ -11,6 +11,10 @@ import {
 import { replicationFilter } from "@lib/pouchdb/compress";
 import { disableEncryption, enableEncryption } from "@lib/pouchdb/encryption";
 import { isCloudantURI, isValidRemoteCouchDBURI } from "@lib/pouchdb/utils_couchdb";
+import {
+    NOOP_COUCHDB_TRANSFER_PARTICIPANT,
+    type CouchDBTransferParticipant,
+} from "@lib/replication/couchdb/transferParticipant.ts";
 import { AuthorizationHeaderGenerator } from "@lib/replication/httplib";
 import { observedOfflineReplicationFailure } from "@lib/replication/ReplicatorProvider.ts";
 import { captureRemoteTransportFailure, ReplicationNetworkError } from "@lib/replication/remoteTransportFailure.ts";
@@ -189,6 +193,17 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
     protected _unresolvedErrors: UnresolvedErrorManager;
     protected _pouchDB: PouchDBConstructor;
     protected last_successful_post = false;
+    private _couchDBTransferParticipant = NOOP_COUCHDB_TRANSFER_PARTICIPANT;
+
+    /** Return the host's configured transfer participant or the default policy. */
+    get couchDBTransferParticipant(): CouchDBTransferParticipant {
+        return this._couchDBTransferParticipant;
+    }
+
+    /** Install the policy for CouchDB connections opened by this host. */
+    setCouchDBTransferParticipant(participant: CouchDBTransferParticipant): void {
+        this._couchDBTransferParticipant = participant;
+    }
 
     get hadLastPostFailedBySize(): boolean {
         return !this.last_successful_post;
@@ -287,13 +302,19 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
         return "error" in opened ? opened.error.message : opened;
     }
 
-    async openCouchDBConnection(
+    /**
+     * Open a CouchDB database and give the caller ownership of the connection.
+     * @typeParam T - The document shape the caller expects to read.
+     * @param args - The same connection settings accepted by {@link connect}.
+     * @returns An owned connection, or the original error if it could not be opened.
+     */
+    async openCouchDBConnection<T extends object = EntryDoc>(
         ...args: Parameters<IRemoteService["connect"]>
-    ): Promise<CouchDBConnectionOpenResult<EntryDoc>> {
-        return await this.openConnection(...args);
+    ): Promise<CouchDBConnectionOpenResult<T>> {
+        return await this.openConnection<T>(...args);
     }
 
-    private async openConnection(
+    private async openConnection<T extends object>(
         uri: string,
         auth: CouchDBCredentials,
         disableRequestURI: boolean,
@@ -306,7 +327,7 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
         useRequestAPI: boolean,
         getPBKDF2Salt: () => Promise<Uint8Array<ArrayBuffer>>,
         connectionOptions: RemoteConnectionOpenOptions = {}
-    ): Promise<CouchDBConnectionOpenResult<EntryDoc>> {
+    ): Promise<CouchDBConnectionOpenResult<T>> {
         if (!isValidRemoteCouchDBURI(uri)) {
             return { error: new Error("Remote URI is not valid") };
         }
@@ -436,9 +457,9 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
                 // return await fetch(url, opts);
             },
         };
-        let db: PouchDB.Database<EntryDoc>;
+        let db: PouchDB.Database<T>;
         try {
-            db = new this._pouchDB<EntryDoc>(uri, conf);
+            db = new this._pouchDB<T>(uri, conf);
         } catch (ex) {
             connectionScope.abort(ex);
             throw ex;

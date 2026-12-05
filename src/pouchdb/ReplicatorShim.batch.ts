@@ -1,3 +1,4 @@
+import { isSuccessfulBulkDocResult } from "@lib/common/utils.doc.ts";
 import type { ShimReplicationWriteFailure } from "./ReplicatorShim";
 
 export type MissingRevisionRequest = { id: string; rev: string };
@@ -35,10 +36,6 @@ export function sortBySeq<T extends { _id: string }>(
         maxSeqById.set(id, Math.max(maxSeqById.get(id) ?? 0, parseSeq(seq)));
     }
     return docs.slice().sort((a, b) => (maxSeqById.get(a._id) ?? 0) - (maxSeqById.get(b._id) ?? 0));
-}
-
-function isSuccessfulBulkDocResult(result: unknown): result is PouchDB.Core.Response {
-    return typeof result === "object" && result !== null && "ok" in result && result.ok === true;
 }
 
 export function buildMissingRevisionRequests(diff: PouchDB.Core.RevisionDiffResponse): MissingRevisionRequest[] {

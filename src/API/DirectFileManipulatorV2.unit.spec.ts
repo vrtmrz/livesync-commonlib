@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 
-import { VERSIONING_DOCID, type FilePath, type RemoteDBSettings } from "@lib/common/types.ts";
+import { VERSIONING_DOCID, type DocumentID, type FilePath, type RemoteDBSettings } from "@lib/common/types.ts";
 import { path2id_base } from "@lib/string_and_binary/path.ts";
 import type { HeadlessDatabaseService } from "@lib/services/implements/headless/HeadlessDatabaseService.ts";
 import { ServiceContext } from "@lib/services/base/ServiceBase.ts";
@@ -39,6 +39,26 @@ type GetBoundDatabaseService = (
 ) => typeof HeadlessDatabaseService;
 
 describe("DirectFileManipulator", () => {
+    it("forwards reserved system paths to the EntryManager mutation boundary", async () => {
+        const path2id = vi.fn(async (path: string) => path as DocumentID);
+        const putDBEntry = vi.fn().mockResolvedValue(true);
+        const deleteDBEntry = vi.fn().mockResolvedValue(true);
+        const manipulator = Object.assign(Object.create(DirectFileManipulator.prototype) as DirectFileManipulator, {
+            path2id,
+            liveSyncLocalDB: { putDBEntry, deleteDBEntry },
+        });
+        const reserved = "/sys:gc:control-v1";
+        const info = { ctime: 1, mtime: 1, size: 7 };
+
+        await expect(manipulator.put(reserved, ["content"], info)).resolves.toBe(true);
+        await expect(manipulator.delete(reserved)).resolves.toBe(true);
+        expect(path2id).toHaveBeenCalledExactlyOnceWith(reserved);
+        expect(putDBEntry).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ _id: reserved, path: reserved })
+        );
+        expect(deleteDBEntry).toHaveBeenCalledExactlyOnceWith(reserved);
+    });
+
     it("rejects direct access to a remote with an unknown used feature", async () => {
         const ready = promiseWithResolvers<void>();
         const refreshSettings = vi.fn();

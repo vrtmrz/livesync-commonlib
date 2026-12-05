@@ -175,6 +175,7 @@ export const SETTINGS_PROPERTY_POLICY = {
     sendChunksBulkMaxSize: SettingPolicies.Default,
     useDynamicIterationCount: SettingPolicies.Default,
     doNotPaceReplication: SettingPolicies.Default,
+    useCoordinatedGC: SettingPolicies.Default,
     readChunksOnline: SettingPolicies.Default,
     useOnlyLocalChunk: SettingPolicies.Default,
     concurrencyOfReadChunksOnline: SettingPolicies.Default,

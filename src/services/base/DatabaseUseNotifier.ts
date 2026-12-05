@@ -1,4 +1,5 @@
 import { promiseWithResolvers, type PromiseWithResolvers } from "octagonal-wheels/promises";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import type { DatabaseUse, DatabaseReadinessGate, DatabaseUseResult } from "./IService";
 
 type ReadinessWait = PromiseWithResolvers<boolean>;
@@ -190,6 +191,10 @@ export class DatabaseUseNotifier implements DatabaseReadinessGate {
         try {
             accepted = await operation();
             return accepted;
+        } catch (error) {
+            // A refused reset can leave the same database ready for waiting consumers.
+            accepted = DatabaseResetVetoError.is(error);
+            throw error;
         } finally {
             if (this.transition === transition) {
                 this.transition = undefined;

@@ -41,8 +41,10 @@ describe("ChunkFetcher retry queue", () => {
         });
         read = vi.fn(async (ids: DocumentID[]) => ids.map((id) => localChunks.get(id) ?? false));
         emitEvent = vi.fn();
+        const databaseId = crypto.randomUUID();
         fetcher = new ChunkFetcher({
             chunkManager: {
+                database: { id: async () => databaseId },
                 deliveryCoordinator: coordinator,
                 addListener: vi.fn(),
                 emitEvent,
