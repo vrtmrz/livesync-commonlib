@@ -54,6 +54,45 @@ function composeP2PProviderForTest() {
 }
 
 describe("useP2PReplicatorFeature", () => {
+    it("registers local CouchDB GC pauses through the host replication hook", async () => {
+        const events = createLiveSyncEventHub();
+        const handler = { addHandler: vi.fn() };
+        const pauseHook = { addHandler: vi.fn() };
+        const host = {
+            services: {
+                context: { events },
+                setting: {
+                    currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
+                    suspendExtraSync: handler,
+                },
+                replicator: { registerReplicatorProviderDefinitions: vi.fn() },
+                replication: { pauseP2PForCouchDBGC: pauseHook },
+                appLifecycle: {
+                    onUnload: handler,
+                    onSuspending: handler,
+                    onResumed: handler,
+                },
+                databaseEvents: {
+                    onResetDatabase: handler,
+                    onCloseDatabase: handler,
+                    onDatabaseInitialisation: handler,
+                },
+            },
+            serviceModules: {},
+        } as unknown as Parameters<typeof useP2PReplicatorFeature>[0];
+        const release = vi.fn();
+        const pauseForCouchDBGC = vi
+            .spyOn(P2PRoomSessionOwner.prototype, "pauseForCouchDBGC")
+            .mockResolvedValue(release);
+
+        useP2PReplicatorFeature(host);
+
+        expect(pauseHook.addHandler).toHaveBeenCalledOnce();
+        const registeredHandler = pauseHook.addHandler.mock.calls[0][0];
+        await expect(registeredHandler()).resolves.toBe(release);
+        expect(pauseForCouchDBGC).toHaveBeenCalledOnce();
+    });
+
     it("admits supported path identity modes as a configured primary P2P transport", () => {
         const { definition } = composeP2PProviderForTest();
 

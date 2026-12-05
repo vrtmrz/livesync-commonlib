@@ -756,6 +756,8 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: binding.deviceId });
                 await writeGcLocalState(local, binding, undefined, { lastAppliedGC: 0, rechecks: new Map() });
                 const replicator = createOneShotReplicator({ close: async () => {} });
+                const releasePeerPause = vi.fn();
+                const pauseP2PForCouchDBGC = vi.fn(async () => releasePeerPause);
                 Object.assign(replicator.env.services, {
                     database: {
                         localDatabase: {
@@ -767,7 +769,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                             },
                         },
                     },
-                    replication: { parseSynchroniseResult: vi.fn(async () => undefined) },
+                    replication: { parseSynchroniseResult: vi.fn(async () => undefined), pauseP2PForCouchDBGC },
                     remote: { hadLastPostFailedBySize: false },
                 });
                 const connection = { db: remote, info: await remote.info(), close: async () => {} };
@@ -788,7 +790,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                         expect(head?.databaseId).toBe(binding.databaseId);
                     });
                 await publishPosition(0);
-                return { replicator, publishPosition };
+                return { replicator, publishPosition, pauseP2PForCouchDBGC, releasePeerPause };
             };
 
             try {
@@ -875,6 +877,9 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                     pauseRetain.mockRestore();
                 }
                 expect(await cancelledCollection).toMatchObject({ kind: "interrupted", runId: "cancel-me" });
+                expect(collector.pauseP2PForCouchDBGC).toHaveBeenCalledOnce();
+                expect(collector.releasePeerPause).toHaveBeenCalledOnce();
+                expect(requester.pauseP2PForCouchDBGC).not.toHaveBeenCalled();
                 expect((await remote.get(chunkId))._rev).toBe(original.rev);
                 const putRemote = remote.put.bind(remote);
                 let lostOpenReply = false;
@@ -919,6 +924,8 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                         recheckCandidates: async () => new Set(),
                     })
                 ).resolves.toEqual(collected);
+                expect(collector.pauseP2PForCouchDBGC).toHaveBeenCalledTimes(3);
+                expect(collector.releasePeerPause).toHaveBeenCalledTimes(3);
 
                 const metadataId = "local-edit.md" as DocumentID;
                 await peer.put<PlainEntry>(gcMetadata(metadataId, [chunkId]));

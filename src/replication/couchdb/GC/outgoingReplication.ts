@@ -317,10 +317,15 @@ type GcTransferOptions = {
     serviceRepairs(binding: GcLocalBinding): Promise<boolean>;
     requestRepair(binding: GcLocalBinding, deletion: GcDeletion): Promise<void>;
     checkActive(): void;
+    withP2PPausedForGC<T>(operation: () => Promise<T>): Promise<T>;
     withLocalGCTransition<T>(operation: () => Promise<T>): Promise<T>;
     /** Complete ordinary Pull within the local write gate. Omitted for Push-only. */
     pullForGC?(controlRevision: string | null): Promise<void>;
 };
+
+function needsGCTransitionPull(plan: ReturnType<typeof planGcGeneration>, state?: GcLocalState): boolean {
+    return plan.kind === "catch-up" || state?.applyingGeneration !== undefined || Boolean(state?.rechecks.size);
+}
 
 async function applyGCPositionTransition(
     setting: RemoteDBSettings,
@@ -335,7 +340,7 @@ async function applyGCPositionTransition(
         checkActive,
         withLocalGCTransition,
         pullForGC,
-    }: Omit<GcTransferOptions, "serviceRepairs">
+    }: Omit<GcTransferOptions, "serviceRepairs" | "withP2PPausedForGC">
 ): Promise<{ state: GcLocalState; pulled: boolean }> {
     const { binding, authority } = admission;
     const { read: readLocal } = local;
@@ -352,20 +357,14 @@ async function applyGCPositionTransition(
         let previous = await readLocal((pouch) => readGcLocalState(pouch, binding));
         checkActive();
         const transition = planGcGeneration(authority, binding, previous);
-        const pendingPull = previous?.applyingGeneration !== undefined;
-        if (
-            transition.kind === "current" &&
-            previous?.rechecks.size === 0 &&
-            !pendingPull &&
-            previous.documentId === LOCAL_GC_POSITION_ID
-        ) {
+        const needsPull = needsGCTransitionPull(transition, previous);
+        if (transition.kind === "current" && !needsPull && previous?.documentId === LOCAL_GC_POSITION_ID) {
             return { state: previous, pulled: false };
         }
         if (transition.kind === "unconfigured") {
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
         }
 
-        const needsPull = transition.kind === "catch-up" || pendingPull || Boolean(previous?.rechecks.size);
         if (needsPull && !pullForGC) {
             throw new CouchDBGCTransferBlockedError("pull-required");
         }
@@ -457,14 +456,16 @@ export async function prepareGcTransfer(
         return { target: remote, controlRevision: null, remoteId: binding.remoteId };
     }
 
-    const transition =
-        plan.kind !== "current" ||
-        state?.rechecks.size ||
-        state?.applyingGeneration !== undefined ||
-        state?.documentId !== LOCAL_GC_POSITION_ID
-            ? await applyGCPositionTransition(setting, local, remote, admission, options)
-            : undefined;
-    state = transition?.state ?? state;
+    const needsPull = needsGCTransitionPull(plan, state);
+    let pulled = false;
+    if (plan.kind !== "current" || needsPull || state?.documentId !== LOCAL_GC_POSITION_ID) {
+        const applyPosition = () => applyGCPositionTransition(setting, local, remote, admission, options);
+        // Retiring P2P can wait for local writes, so finish retirement before taking the local write gate.
+        const transition =
+            needsPull && options.pullForGC ? await options.withP2PPausedForGC(applyPosition) : await applyPosition();
+        state = transition.state;
+        pulled = transition.pulled;
+    }
     if (!state) {
         throw new Error("The applied CouchDB garbage collection position is unavailable.");
     }
@@ -474,7 +475,7 @@ export async function prepareGcTransfer(
         target: remote,
         remoteId: binding.remoteId,
         controlRevision: authority.revision,
-        ...(transition?.pulled ? { pullCompleted: true } : {}),
+        ...(pulled ? { pullCompleted: true } : {}),
         applied:
             authority.gc?.state === "open" && authority.gc.completedGeneration === lastAppliedGC
                 ? { ...binding, lastAppliedGC }

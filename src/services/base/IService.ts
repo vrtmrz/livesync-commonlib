@@ -437,6 +437,8 @@ export interface IReplicationService {
         databaseId: string;
         lastAppliedGC: number;
     }): Promise<boolean>;
+    /** Retire this device's P2P room for local CouchDB GC work and return its release. */
+    pauseP2PForCouchDBGC?(): Promise<(() => void) | undefined>;
     /** Notify the owning startup scan that a file's content could not be read. */
     onFileReflectionFailed(target: ReflectionTarget, error: unknown): Promise<boolean>;
     /** Prepare provider state which exists only for the central remote. */

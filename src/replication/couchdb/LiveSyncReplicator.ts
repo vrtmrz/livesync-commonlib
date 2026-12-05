@@ -171,6 +171,7 @@ import {
     writeGcLocalState,
 } from "./GC/generationState.ts";
 import { readPhysicalGCPosition } from "../GC/localGCPosition.ts";
+import { withP2PPausedForGC } from "../GC/peerPause.ts";
 import {
     checkGcFreshFetchScope,
     completeGcFreshFetch,
@@ -3228,6 +3229,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     requestRepair: (binding, deletion) =>
                         withSameManagementBinding(binding, (context) => requestCouchDBGcChunkRepair(context, deletion)),
                     checkActive,
+                    withP2PPausedForGC: (operation) => withP2PPausedForGC(this.env.services.replication, operation),
                     withLocalGCTransition: (operation) =>
                         localOwner.managers.entryManager.withGCTransition(operation),
                     pullForGC,
@@ -3496,12 +3498,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
 
     async collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
         return this.withCouchDBGcManagement(setting, request.signal, (context) =>
-            collectCouchDBGcBatch(context, request)
+            withP2PPausedForGC(this.env.services.replication, () => collectCouchDBGcBatch(context, request))
         );
     }
 
     async resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
-        return this.withCouchDBGcManagement(setting, request.signal, (context) => resumeCouchDBGcBatch(context, request));
+        return this.withCouchDBGcManagement(setting, request.signal, (context) =>
+            withP2PPausedForGC(this.env.services.replication, () => resumeCouchDBGcBatch(context, request))
+        );
     }
 
     cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest) {

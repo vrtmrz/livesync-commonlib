@@ -10,6 +10,7 @@ import type { DeviceAgreementAuthority } from "./deviceAgreementAuthority.ts";
 import { initialiseGcFreshFetchPosition, readGcLocalState, writeGcLocalState, type GcLocalBinding } from "./generationState.ts";
 import { buildGcGenerationResult } from "./generation.ts";
 import { CouchDBGCTransferBlockedError } from "./transferAdmission.ts";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 
 PouchDB.plugin(MemoryAdapter).plugin(Replication).plugin(Transform);
 
@@ -44,6 +45,7 @@ async function prepare(
             serviceRepairs: async () => false,
             requestRepair: async () => {},
             checkActive: () => {},
+            withP2PPausedForGC: async (operation) => await operation(),
             withLocalGCTransition: async (operation) => await operation(),
             ...overrides,
         }
@@ -150,6 +152,7 @@ describe("initial CouchDB GC Head acknowledgement", () => {
     it("announces a formally enrolled G0 baseline on first sync and retry", async () => {
         const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
         const binding = { remoteId: "a".repeat(64), deviceId: "device-a", databaseId: await local.id() };
+        const withP2PPausedForGC = vi.fn(async <T>(operation: () => Promise<T>) => await operation());
         const authority: DeviceAgreementAuthority = {
             revision: "1-control",
             deviceIds: [binding.deviceId],
@@ -158,11 +161,12 @@ describe("initial CouchDB GC Head acknowledgement", () => {
         };
 
         try {
-            const first = await prepare(binding, authority, local);
+            const first = await prepare(binding, authority, local, { withP2PPausedForGC });
             expect(first.applied).toEqual({ ...binding, lastAppliedGC: 0 });
 
-            const retry = await prepare(binding, authority, local);
+            const retry = await prepare(binding, authority, local, { withP2PPausedForGC });
             expect(retry.applied).toEqual({ ...binding, lastAppliedGC: 0 });
+            expect(withP2PPausedForGC).not.toHaveBeenCalled();
         } finally {
             await local.destroy();
         }
@@ -255,6 +259,7 @@ async function createConflictCatchUp({
     generation = priorDeletion ? 2 : 1,
     localMergeSettings = DEFAULT_SETTINGS,
     checkActive = () => {},
+    withP2PPausedForGC = async (operation) => await operation(),
 }: {
     left?: LocalRevision;
     right?: LocalRevision | null;
@@ -268,6 +273,7 @@ async function createConflictCatchUp({
     generation?: number;
     localMergeSettings?: typeof DEFAULT_SETTINGS;
     checkActive?: () => void;
+    withP2PPausedForGC?<T>(operation: () => Promise<T>): Promise<T>;
 } = {}) {
     const local = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
     const remote = new PouchDB<EntryDoc>(randomUUID(), { adapter: "memory" });
@@ -351,6 +357,7 @@ async function createConflictCatchUp({
             requestRepair,
             checkActive,
             withLocalGCTransition,
+            withP2PPausedForGC,
         };
         if (includePull) {
             options.pullForGC = pullForGC;
@@ -397,6 +404,50 @@ async function createConflictCatchUp({
 }
 
 describe("CouchDB GC catch-up through ordinary Pull", () => {
+    it("waits for local P2P retirement before the write gate and holds the pause until the generation is applied", async () => {
+        const retired = promiseWithResolvers<void>();
+        const pauseRequested = vi.fn();
+        const pauseReleased = vi.fn();
+        const { local, binding, prepare, pullForGC, transitionEntered, transitionExited } = await createConflictCatchUp(
+            {
+                withP2PPausedForGC: async (operation) => {
+                    pauseRequested();
+                    await retired.promise;
+                    try {
+                        return await operation();
+                    } finally {
+                        pauseReleased();
+                    }
+                },
+            }
+        );
+        const applying = prepare();
+        try {
+            await vi.waitFor(() => expect(pauseRequested).toHaveBeenCalledOnce());
+            expect(transitionEntered).not.toHaveBeenCalled();
+            expect(pullForGC).not.toHaveBeenCalled();
+            await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+        } finally {
+            retired.resolve();
+            await applying;
+        }
+        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 1 });
+        expect(transitionExited.mock.invocationCallOrder[0]).toBeLessThan(pauseReleased.mock.invocationCallOrder[0]);
+    });
+
+    it("leaves the generation unapplied when local P2P retirement fails", async () => {
+        const failure = new Error("P2P close failed");
+        const { local, binding, prepare, pullForGC, transitionEntered } = await createConflictCatchUp({
+            withP2PPausedForGC: async () => {
+                throw failure;
+            },
+        });
+        await expect(prepare()).rejects.toBe(failure);
+        expect(transitionEntered).not.toHaveBeenCalled();
+        expect(pullForGC).not.toHaveBeenCalled();
+        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+    });
+
     it("refuses Push-only catch-up with the typed pull-required reason", async () => {
         const { local, binding, preparePushOnly, pullForGC, transitionEntered, transitionExited } =
             await createConflictCatchUp();

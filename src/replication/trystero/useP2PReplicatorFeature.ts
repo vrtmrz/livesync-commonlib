@@ -163,6 +163,8 @@ export function useP2PReplicatorFeature(
     host.services.databaseEvents.onCloseDatabase.addHandler(closeForDatabaseLifecycle);
     host.services.databaseEvents.onDatabaseInitialisation.addHandler(closeForDatabaseLifecycle);
 
+    host.services.replication?.pauseP2PForCouchDBGC?.addHandler(() => lifecycle.pauseForCouchDBGC());
+
     // And, reopen if auto-start is enabled when app is resumed.
     host.services.appLifecycle.onResumed.addHandler(() => {
         lifecycle.scheduleAutoStart();

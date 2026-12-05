@@ -80,9 +80,11 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     private lifecycleOperation: Promise<void> = Promise.resolve();
     private readonly persistentDemands = new Set<P2PPersistentRoomDemand>();
     private readonly finiteDemands = new Set<symbol>();
+    private readonly couchDBGCPauseScopes = new Set<symbol>();
     private readonly automationCoordinator = new P2PAutomationCoordinator();
     private activeBinding?: P2PRoomSessionBinding;
     private pendingPreparation?: PendingP2PSettingsPreparation;
+    private couchDBGCPauseRetirement?: Promise<void>;
     private runtimeGeneration = 0;
     private diagnosticGeneration = 0;
 
@@ -113,6 +115,37 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         await this.setPersistentDemand("explicit", true);
     }
 
+    /** Retire this device's room until every local CouchDB GC pause is released. */
+    async pauseForCouchDBGC(): Promise<() => void> {
+        const scope = Symbol("p2p-couchdb-gc-pause");
+        this.couchDBGCPauseScopes.add(scope);
+        this.finiteDemands.clear();
+        this.invalidatePreparation();
+
+        this.couchDBGCPauseRetirement ??= this.enqueueLifecycleOperation(async () => {
+            await this.closeTransport();
+        });
+        const retirement = this.couchDBGCPauseRetirement;
+        try {
+            await retirement;
+        } catch (error) {
+            this.couchDBGCPauseScopes.delete(scope);
+            if (this.couchDBGCPauseScopes.size === 0) {
+                this.couchDBGCPauseRetirement = undefined;
+            }
+            throw error;
+        }
+
+        let released = false;
+        return () => {
+            if (released) return;
+            released = true;
+            if (!this.couchDBGCPauseScopes.delete(scope) || this.couchDBGCPauseScopes.size > 0) return;
+            this.couchDBGCPauseRetirement = undefined;
+            void this.reconcileTransport().catch((): void => undefined);
+        };
+    }
+
     /** Reconcile one long-lived reason for keeping the room available. */
     async setPersistentDemand(demand: P2PPersistentRoomDemand, active: boolean): Promise<void> {
         const settings = this.env.services.setting.currentSettings();
@@ -137,6 +170,9 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
      * retained by another finite operation or by a persistent policy demand.
      */
     async runWithFiniteDemand<T>(task: (session: P2PRoomSession) => T | PromiseLike<T>): Promise<T> {
+        if (this.couchDBGCPauseScopes.size > 0) {
+            throw new Error("The P2P room is paused for local CouchDB GC.");
+        }
         const settings = this.env.services.setting.currentSettings();
         assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
         if (!settings.P2P_Enabled) {
@@ -167,6 +203,9 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         trialSettings: P2PConnectionProbeSettings,
         runOwnedTrial: () => Promise<T>
     ): Promise<P2PConnectionProbeAdmissionResult<T>> {
+        if (this.couchDBGCPauseScopes.size > 0) {
+            return Promise.reject(new Error("The P2P room is paused for local CouchDB GC."));
+        }
         try {
             assertSupportedPathNormalizationVersion(
                 this.env.services.setting.currentSettings().pathNormalizationVersion
@@ -175,6 +214,9 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
             return Promise.reject(error);
         }
         return this.enqueueLifecycleOperation(async () => {
+            if (this.couchDBGCPauseScopes.size > 0) {
+                throw new Error("The P2P room is paused for local CouchDB GC.");
+            }
             const current = this.current;
             const activeBinding = this.activeBinding;
             if (current?.host.isServing && activeBinding) {
@@ -198,6 +240,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
 
     private async reconcileTransport(): Promise<void> {
         await this.enqueueLifecycleOperation(async () => {
+            if (this.couchDBGCPauseScopes.size > 0) return;
             const settings = this.env.services.setting.currentSettings();
             assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
             if (!settings.P2P_Enabled) {
@@ -209,6 +252,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                 return;
             }
             const binding = await this.getEffectiveBinding();
+            if (this.couchDBGCPauseScopes.size > 0) return;
             if (!binding.enabled || !this.hasRoomDemand()) return;
             if (
                 this.current?.host.isServing &&
@@ -511,11 +555,19 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         operationGeneration: number,
         connectionSettings?: P2PSyncSetting
     ): Promise<void> {
-        if (operationGeneration !== this.runtimeGeneration || !this.hasRoomDemand()) {
+        if (
+            this.couchDBGCPauseScopes.size > 0 ||
+            operationGeneration !== this.runtimeGeneration ||
+            !this.hasRoomDemand()
+        ) {
             throw new StaleRoomReconciliationError();
         }
         const currentBinding = await this.getEffectiveBinding();
-        if (operationGeneration !== this.runtimeGeneration || !this.hasRoomDemand()) {
+        if (
+            this.couchDBGCPauseScopes.size > 0 ||
+            operationGeneration !== this.runtimeGeneration ||
+            !this.hasRoomDemand()
+        ) {
             throw new StaleRoomReconciliationError();
         }
         if (!currentBinding.enabled) throw new StaleRoomReconciliationError();

@@ -437,3 +437,92 @@ describe("P2P diagnostic observer isolation", () => {
         expect(sessions[0].host.isServing).toBe(false);
     });
 });
+
+describe("P2PRoomSessionOwner local CouchDB GC pause", () => {
+    it("drains one device's room, keeps nested scopes fenced, and resumes preserved demand on the last release", async () => {
+        const deviceA = createOwnerHarness();
+        const deviceB = createOwnerHarness();
+        deviceA.settings.P2P_managedType = "";
+        deviceB.settings.P2P_managedType = "";
+        await Promise.all([deviceA.owner.open(), deviceB.owner.open()]);
+
+        const retirement = createDeferred<void>();
+        deviceA.sessions[0].retire.mockImplementation(async () => {
+            await retirement.promise;
+            deviceA.sessions[0].host.isServing = false;
+        });
+
+        const firstPause = deviceA.owner.pauseForCouchDBGC();
+        await vi.waitFor(() => expect(deviceA.sessions[0].retire).toHaveBeenCalledOnce());
+        const secondPause = deviceA.owner.pauseForCouchDBGC();
+        const rejectedLocalWork = vi.fn();
+        await expect(deviceA.owner.runWithFiniteDemand(rejectedLocalWork)).rejects.toThrow(
+            "paused for local CouchDB GC"
+        );
+
+        const independentWork = vi.fn(async () => "device B remains active");
+        await expect(deviceB.owner.runWithFiniteDemand(independentWork)).resolves.toBe("device B remains active");
+        expect(independentWork).toHaveBeenCalledOnce();
+        expect(deviceB.sessions[0].retire).not.toHaveBeenCalled();
+        expect(deviceA.owner.currentSession).toBeUndefined();
+
+        retirement.resolve();
+        const [releaseFirst, releaseSecond] = await Promise.all([firstPause, secondPause]);
+        releaseFirst();
+        releaseFirst();
+        await Promise.resolve();
+        expect(deviceA.createSession).toHaveBeenCalledOnce();
+
+        releaseSecond();
+        await vi.waitFor(() => expect(deviceA.createSession).toHaveBeenCalledTimes(2));
+        expect(deviceA.sessions[1].host.isServing).toBe(true);
+
+        await Promise.all([deviceA.owner.close(), deviceB.owner.close()]);
+    });
+
+    it("cancels pending settings preparation before waiting for lifecycle retirement", async () => {
+        const preparation = createDeferred<P2PSyncSetting>();
+        let preparationSignal: AbortSignal | undefined;
+        const prepareP2PSettings = vi.fn((_settings: Readonly<P2PSyncSetting>, signal: AbortSignal) => {
+            preparationSignal = signal;
+            return preparation.promise;
+        });
+        const { owner, createSession } = createOwnerHarness(prepareP2PSettings);
+        const opening = owner.open();
+        await vi.waitFor(() => expect(prepareP2PSettings).toHaveBeenCalledOnce());
+
+        const release = await owner.pauseForCouchDBGC();
+        expect(preparationSignal?.aborted).toBe(true);
+        await expect(opening).resolves.toBeUndefined();
+        expect(createSession).not.toHaveBeenCalled();
+
+        await owner.close();
+        release();
+        await Promise.resolve();
+        expect(createSession).not.toHaveBeenCalled();
+    });
+
+    it("rejects the pause when the current room cannot be retired", async () => {
+        const { owner, settings, sessions } = createOwnerHarness();
+        settings.P2P_managedType = "";
+        await owner.open();
+        const retirementFailure = new Error("room retirement failed");
+        sessions[0].retire.mockRejectedValue(retirementFailure);
+
+        await expect(owner.pauseForCouchDBGC()).rejects.toBe(retirementFailure);
+        expect(sessions[0].retire).toHaveBeenCalledOnce();
+        expect(owner.currentSession).toBeUndefined();
+    });
+
+    it("does not start an owned connection probe while paused", async () => {
+        const { owner, settings } = createOwnerHarness();
+        const release = await owner.pauseForCouchDBGC();
+        const trial = vi.fn(async () => "connected");
+
+        await expect(owner.runConnectionProbe(settings, trial)).rejects.toThrow("paused for local CouchDB GC");
+        expect(trial).not.toHaveBeenCalled();
+
+        release();
+        await owner.close();
+    });
+});
