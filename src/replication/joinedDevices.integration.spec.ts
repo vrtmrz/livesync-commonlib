@@ -366,7 +366,12 @@ describe("Device Sync Summaries on CouchDB", () => {
         const replicator = new LiveSyncCouchDBReplicator({
             services: {
                 API: { isMobile: () => false },
-                database: { localDatabase: { localDatabase } },
+                database: {
+                    localDatabase: {
+                        localDatabase,
+                        readFromDatabase: <T>(read: (database: typeof localDatabase) => Promise<T>) => read(localDatabase),
+                    },
+                },
                 remote: createRemoteService(),
             },
         } as never);
