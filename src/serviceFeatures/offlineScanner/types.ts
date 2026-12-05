@@ -142,7 +142,29 @@ export interface FullScanOptions extends VaultScanOptions {
      * strict, and failed pairs remain retryable.
      */
     continueOnFileFailure?: boolean;
+    /**
+     * Ask how to handle offline local deletions when a newer-wins scan finds more than its limit.
+     * Hosts which cannot ask may omit this; the candidates are then left for a later scan.
+     * @param paths - Logical paths which the scan would record as deletions.
+     * @param limit - The largest number of offline deletions which a scan records without asking.
+     * @returns The decision applied to every candidate in this scan.
+     */
+    confirmOfflineDeletions?: (paths: FilePathWithPrefix[], limit: number) => Promise<OfflineDeletionDecision>;
 }
+
+/**
+ * Decisions for files which are missing from storage although an earlier scan saw them.
+ */
+export const OfflineDeletionDecisions = {
+    /** Record the deletions in the database, which propagates them to other devices. */
+    DELETE: "delete",
+    /** Write the database content back to storage. */
+    RESTORE: "restore",
+    /** Leave the files and their last-seen records unchanged until a later scan. */
+    LATER: "later",
+} as const;
+
+export type OfflineDeletionDecision = (typeof OfflineDeletionDecisions)[keyof typeof OfflineDeletionDecisions];
 
 export type FullScanMode = (typeof FullScanModes)[keyof typeof FullScanModes];
 export type FilePair =
