@@ -504,6 +504,7 @@ export let preprocessIncoming: (doc: EntryDoc) => Promise<EntryDoc> = async (doc
     return await Promise.resolve(doc);
 };
 
+/** Compose the incoming and outgoing transforms for one encryption configuration. */
 export function getConfiguredFunctionsForEncryption(
     passphrase: string,
     useDynamicIterationCount: boolean,
@@ -518,34 +519,45 @@ export function getConfiguredFunctionsForEncryption(
     outgoing: (doc: EntryDoc) => Promise<AnyEntry | EntryLeaf>;
 } {
     const decryptedCache = new Map();
+    // The bulkGet shim passes the outgoing result of its inner get to this transform again.
+    const transformedOutgoingDocuments = new WeakSet<EntryDoc>();
+    const isTransformedOutgoingDocument = (doc: EntryDoc): doc is AnyEntry | EntryLeaf =>
+        transformedOutgoingDocuments.has(doc);
     const acceptUnencrypted = normaliseAcceptUnencryptedContent(acceptUnencryptedContent);
     const incoming = (doc: AnyEntry | EntryLeaf) =>
         algorithm === E2EEAlgorithms.V2
             ? incomingEncryptHKDF(doc, passphrase, useDynamicIterationCount, getPBKDF2Salt, encryptInternalMetadata)
             : incomingEncryptV1(doc, passphrase, useDynamicIterationCount);
     // If unless specified algorithm is ForceV1, then use HKDF decryption for forward compatibility.
-    const outgoing = (doc: EntryDoc) =>
-        algorithm !== E2EEAlgorithms.ForceV1
-            ? outgoingDecryptHKDF(
-                  doc,
-                  migrationDecrypt,
-                  decryptedCache,
-                  passphrase,
-                  useDynamicIterationCount,
-                  getPBKDF2Salt,
-                  log,
-                  algorithm,
-                  acceptUnencrypted
-              )
-            : outgoingDecryptV1(
-                  doc,
-                  migrationDecrypt,
-                  decryptedCache,
-                  passphrase,
-                  useDynamicIterationCount,
-                  log,
-                  acceptUnencrypted
-              );
+    const outgoing = async (doc: EntryDoc) => {
+        if (isTransformedOutgoingDocument(doc)) {
+            return doc;
+        }
+        const result =
+            algorithm !== E2EEAlgorithms.ForceV1
+                ? await outgoingDecryptHKDF(
+                      doc,
+                      migrationDecrypt,
+                      decryptedCache,
+                      passphrase,
+                      useDynamicIterationCount,
+                      getPBKDF2Salt,
+                      log,
+                      algorithm,
+                      acceptUnencrypted
+                  )
+                : await outgoingDecryptV1(
+                      doc,
+                      migrationDecrypt,
+                      decryptedCache,
+                      passphrase,
+                      useDynamicIterationCount,
+                      log,
+                      acceptUnencrypted
+                  );
+        transformedOutgoingDocuments.add(result);
+        return result;
+    };
     return {
         incoming,
         outgoing,
