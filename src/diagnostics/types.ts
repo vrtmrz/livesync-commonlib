@@ -30,16 +30,34 @@ export type DiagnosticDocumentReadResult =
     | { id: string; document: EntryDoc; error?: never }
     | { id: string; error: unknown; document?: never };
 
+export interface DiagnosticRevisionRequest {
+    id: string;
+    rev: string;
+}
+
+export type DiagnosticRevisionReadResult = DiagnosticDocumentReadResult & { rev: string };
+
+/** All current leaf revisions, including physical deletion leaves. */
+export interface DiagnosticDocumentLeaves {
+    id: string;
+    deleted: boolean;
+    revisions: string[];
+}
+
 /** Only these reads are available to an analyser; it cannot initialise or repair a database. */
 export interface DiagnosticDatabaseSource {
-    info(): Promise<{ update_seq?: string | number; doc_count?: number }>;
+    info(): Promise<{ update_seq?: string | number; purge_seq?: string | number; doc_count?: number }>;
     enumerateIds(): AsyncIterable<string>;
+    /** Unfiltered leaf enumeration, including deleted documents, without returning bodies. */
+    enumerateLeaves?(): AsyncIterable<DiagnosticDocumentLeaves>;
     get(id: string, options?: DiagnosticReadOptions): Promise<EntryDoc>;
-    /** Current documents only; exact conflict revisions still use get. Results retain input order. */
+    /** Current documents in request order. */
     getMany?(
         ids: string[],
         options?: Pick<DiagnosticReadOptions, "conflicts">
     ): Promise<DiagnosticDocumentReadResult[]>;
+    /** Exact revisions in request order, with ancestry where available. Only confirmed missing bodies have a missing error. */
+    getRevisions?(requests: readonly DiagnosticRevisionRequest[]): Promise<DiagnosticRevisionReadResult[]>;
 }
 
 export interface DiagnosticError {

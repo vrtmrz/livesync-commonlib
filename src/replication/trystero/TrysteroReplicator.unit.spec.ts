@@ -22,6 +22,7 @@ import { toRpcMethodName } from "./rpcCompat";
 import { fromP2PReplicationWireResult } from "./P2PReplicationWire";
 import { TrysteroReplicatorP2PClient } from "./TrysteroReplicatorP2PClient";
 import { VERSIONING_DOCID } from "@lib/common/models/db.const.ts";
+import { LOCAL_GC_POSITION_ID } from "../GC/localGCPosition.ts";
 import { NFC_PATH_IDENTITY_FEATURE } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
 import { decryptWithEphemeralSalt, encryptWithEphemeralSalt } from "octagonal-wheels/encryption/hkdf";
 
@@ -75,7 +76,7 @@ function createReplicator(settings: Record<string, unknown> = {}, options: Tryst
             translate: (key: string) => key,
             settings: sessionSettings,
             currentSettings: () => currentSettings,
-            db: {},
+            db: { get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }) },
             simpleStore: {},
             deviceName: "device-a",
             platform: "test",
@@ -637,6 +638,49 @@ describe("TrysteroReplicator configuration import", () => {
 });
 
 describe("TrysteroReplicator tweak compatibility", () => {
+    it("exchanges GC positions through the existing RPC and refuses a legacy request against a bound peer", async () => {
+        const { roomA, roomB } = createRpcRoomPair();
+        try {
+            const settings = { encrypt: false, passphrase: "same", pathNormalizationVersion: 0 };
+            const { replicator } = createReplicator(settings);
+            const { replicator: peer } = createReplicator(settings);
+            const projectPeerTweaks = vi.spyOn(peer, "getTweakSettings");
+            const remoteId = "a".repeat(64);
+            const checkpoint = {
+                _id: LOCAL_GC_POSITION_ID,
+                _rev: "0-1",
+                version: 2,
+                remoteId,
+                deviceId: "device",
+                databaseId: "db",
+                lastAppliedGC: 2,
+                rechecks: [],
+            };
+            vi.mocked(replicator.db.get).mockResolvedValue(checkpoint as never);
+            vi.mocked(peer.db.get).mockResolvedValue(checkpoint as never);
+            const method = toRpcMethodName("getTweakSettings");
+            roomB.register(method, (_peerId, challenge, position) =>
+                peer.getCommands().getTweakSettings(String(challenge), position)
+            );
+            Object.assign(replicator, {
+                server: {
+                    knownAdvertisements: [{ peerId: "peer-b", platform: "test" }],
+                    getConnection: () => new TrysteroReplicatorP2PClient({ rpcRoom: roomA } as never, "peer-b"),
+                },
+            });
+
+            await expect(replicator.checkTweakValues("peer-b")).resolves.toBe(true);
+            expect(projectPeerTweaks).toHaveBeenCalledExactlyOnceWith(expect.any(String));
+            await expect(roomA.session("peer-b").call(method, ["legacy-challenge"], { timeoutMs: 1_000 }))
+                .rejects.toMatchObject({ details: { reason: "gc-position-mismatch" } });
+            vi.mocked(peer.db.get).mockResolvedValue({ ...checkpoint, lastAppliedGC: 3 } as never);
+            await expect(replicator.checkTweakValues("peer-b")).resolves.toBe(false);
+        } finally {
+            roomA.close();
+            roomB.close();
+        }
+    });
+
     const legacyVersionInfo = { _id: VERSIONING_DOCID, type: "versioninfo", version: 13, used_features: [] };
     const versionInfoResponse = (documentResult: unknown) => ({
         results: [{ id: VERSIONING_DOCID, docs: [documentResult] }],
@@ -917,7 +961,7 @@ describe("TrysteroReplicator path identity database compatibility", () => {
                 used_features: usesNfc ? [NFC_PATH_IDENTITY_FEATURE] : [],
             });
             const createDatabase = (name: string, identity: ReturnType<typeof versionInfo>) => {
-                const missing = () => new Error("missing");
+                const missing = () => Object.assign(new Error("missing"), { status: 404, name: "not_found" });
                 const db = {
                     info: vi.fn(async () => ({ db_name: name, update_seq: 0, doc_count: 1 })),
                     get: vi.fn(async (id: string) => {

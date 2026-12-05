@@ -5,7 +5,9 @@ import replication from "pouchdb-replication";
 import { DEFAULT_SETTINGS, type DocumentID, type EntryDoc } from "@lib/common/types";
 import { createServiceContext } from "@lib/services/base/ServiceBase";
 import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { LiveSyncLocalDB } from "./LiveSyncLocalDB";
+import { withLocalGCTransition } from "@lib/managers/EntryManager/LocalMetadataWriteGate.ts";
 
 const managerLifecycle = vi.hoisted(() => ({
     initialise: vi.fn(async () => undefined),
@@ -59,6 +61,57 @@ function subjectFor(database: PouchDB.Database<EntryDoc>): LiveSyncLocalDB {
     Object.assign(subject, { localDatabase: database });
     return subject;
 }
+
+describe("LiveSyncLocalDB local write coordination", () => {
+    let database: PouchDB.Database<EntryDoc>;
+
+    beforeEach(() => {
+        databaseSequence++;
+        database = new PouchDB(`local-write-gate-${databaseSequence}`, { adapter: "memory" });
+    });
+
+    afterEach(async () => {
+        await database.destroy();
+    });
+
+    it("queues raw Metadata writes through a transition while allowing chunk imports", async () => {
+        const subject = subjectFor(database);
+        const transitionEntered = promiseWithResolvers<void>();
+        const releaseTransition = promiseWithResolvers<void>();
+        const transition = withLocalGCTransition(database, async () => {
+            transitionEntered.resolve();
+            await releaseTransition.promise;
+        });
+        await transitionEntered.promise;
+
+        const metadata = {
+            _id: "guarded-local.md" as DocumentID,
+            path: "guarded-local.md",
+            type: "plain",
+            children: ["h:referenced"],
+            ctime: 1,
+            mtime: 1,
+            size: 1,
+            eden: {},
+        } as EntryDoc;
+        const put = vi.spyOn(database, "put");
+        const metadataWrite = subject.putRaw(metadata);
+        const chunkWrite = subject.putRaw(chunk("h:transition-import"));
+
+        try {
+            await chunkWrite;
+            expect(put.mock.calls.some(([document]) => document?._id === "h:transition-import")).toBe(true);
+            expect(put.mock.calls.some(([document]) => document?._id === metadata._id)).toBe(false);
+            releaseTransition.resolve();
+            await transition;
+            await metadataWrite;
+            expect(put.mock.calls.some(([document]) => document?._id === metadata._id)).toBe(true);
+        } finally {
+            releaseTransition.resolve();
+            put.mockRestore();
+        }
+    });
+});
 
 describe("LiveSyncLocalDB.allChunks", () => {
     let database: PouchDB.Database<EntryDoc>;

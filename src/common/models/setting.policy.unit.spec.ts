@@ -128,6 +128,34 @@ describe("settings property policy", () => {
         expect(imported.batchSaveInLiveSync).toBe(value);
     });
 
+    it("shares and persists ordinary history Pin settings", () => {
+        const original = {
+            ...settings(),
+            gcHistoryPinIntervalMinutes: 60,
+            gcHistoryPinMaxCount: 0,
+        };
+        const exported = createMarkdownSettings(original, false);
+        const imported = mergeMarkdownSettings(exported, settings());
+        const persisted = prepareSettingsForPersistence({
+            ...DEFAULT_SETTINGS,
+            gcHistoryPinIntervalMinutes: original.gcHistoryPinIntervalMinutes,
+            gcHistoryPinMaxCount: original.gcHistoryPinMaxCount,
+        });
+
+        expect(exported).toMatchObject({
+            gcHistoryPinIntervalMinutes: 60,
+            gcHistoryPinMaxCount: 0,
+        });
+        expect(imported).toMatchObject({
+            gcHistoryPinIntervalMinutes: 60,
+            gcHistoryPinMaxCount: 0,
+        });
+        expect(persisted).toMatchObject({
+            gcHistoryPinIntervalMinutes: 60,
+            gcHistoryPinMaxCount: 0,
+        });
+    });
+
     it.each([false, true])("keeps strict startup content checks local and persisted when set to %s", (value) => {
         const original = { ...settings(), strictContentCheckOnStartup: value };
         const exported = createMarkdownSettings(original);

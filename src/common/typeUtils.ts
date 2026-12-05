@@ -1,7 +1,9 @@
 import { stripAllPrefixes } from "@lib/string_and_binary/path";
 import type { DocumentID, FilePath, FilePathWithPrefix } from "./models/db.type";
-import { CHeader, ICHeader, ICHeaderLength, ICXHeader, PSCHeader } from "./models/fileaccess.const";
+import { ICHeader, ICHeaderLength, ICXHeader, PSCHeader } from "./models/fileaccess.const";
 import type { UXFileInfoStub } from "./types";
+
+export { isChunk, isMetadataChunkId, isReadableChunkForId } from "./typeUtils.chunk.ts";
 
 /** Path conversion requires identity only; internal files need no storage statistics. */
 type FilePathInput = string | Pick<UXFileInfoStub, "path" | "isInternal">;
@@ -30,11 +32,6 @@ export function stripInternalMetadataPrefix<T extends FilePath | FilePathWithPre
 }
 export function id2InternalMetadataId(id: DocumentID): DocumentID {
     return (ICHeader + id) as DocumentID;
-}
-
-// const CHeaderLength = CHeader.length;
-export function isChunk(str: string): boolean {
-    return str.startsWith(CHeader);
 }
 
 export function isPluginMetadata(str: string): boolean {

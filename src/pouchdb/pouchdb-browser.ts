@@ -1,23 +1,8 @@
-import PouchDB from "pouchdb-core";
-
 import IDBPouch from "pouchdb-adapter-idb";
 //@ts-ignore
 import INDEXEDDBPouch from "pouchdb-adapter-indexeddb";
-import HttpPouch from "pouchdb-adapter-http";
-import mapreduce from "pouchdb-mapreduce";
-import replication from "pouchdb-replication";
+import { PouchDB } from "./pouchdb-http.ts";
 
-import find from "pouchdb-find";
-import transform from "transform-pouch";
-import { installPurgeMulti } from "./purgeMulti.ts";
-
-PouchDB.plugin(IDBPouch)
-    .plugin(INDEXEDDBPouch)
-    .plugin(HttpPouch)
-    .plugin(mapreduce)
-    .plugin(replication)
-    .plugin(find)
-    .plugin(transform);
-installPurgeMulti(PouchDB);
+PouchDB.plugin(IDBPouch).plugin(INDEXEDDBPouch);
 
 export { PouchDB };

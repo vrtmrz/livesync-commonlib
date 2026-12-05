@@ -1,0 +1,74 @@
+import type {
+    CouchDBGcFreshFetchScope,
+    CouchDBGcFreshFetchState,
+    CouchDBGCFreshFetchManagement,
+} from "@lib/replication";
+import { sameGcLocalBinding } from "@lib/replication/GC/localBinding.ts";
+import { isActiveReplicatorContextBoundToSetting } from "@lib/replication/ReplicatorProvider";
+import type { ReplicatorService } from "@lib/services/base/ReplicatorService";
+import type { SettingService } from "@lib/services/base/SettingService";
+
+type Settings = ReturnType<SettingService["currentSettings"]>;
+export async function withGcFreshFetchProvider<T>(
+    replicator: ReplicatorService,
+    settings: Settings,
+    perform: (provider: CouchDBGCFreshFetchManagement) => Promise<T>
+): Promise<T> {
+    const result = await replicator.runWithActiveReplicatorContext(async (context) => {
+        if (!isActiveReplicatorContextBoundToSetting(context, settings)) {
+            throw new Error("The selected CouchDB connection changed during Fetch.");
+        }
+        const provider = context.replicator.couchDBGC?.freshFetch;
+        if (!provider) {
+            throw new Error("The selected CouchDB connection cannot join Coordinated GC after Fetch.");
+        }
+        return { value: await perform(provider) };
+    });
+    if (!result) {
+        throw new Error("The selected CouchDB connection is unavailable for Fetch.");
+    }
+    return result.value;
+}
+
+export function canResumeGcFetch(state: CouchDBGcFreshFetchState, checkpoint: CouchDBGcFreshFetchScope): boolean {
+    return (
+        (state.membership === "new" || state.membership === "active") &&
+        state.completedGeneration === checkpoint.completedGeneration &&
+        sameGcLocalBinding(state.binding, checkpoint.binding)
+    );
+}
+
+export function requireFreshGcFetchScope(
+    before: CouchDBGcFreshFetchState,
+    after: CouchDBGcFreshFetchState
+): CouchDBGcFreshFetchScope {
+    const { binding, completedGeneration } = after;
+    if (
+        after.membership !== "new" ||
+        binding.remoteId !== before.binding.remoteId ||
+        binding.databaseId === before.binding.databaseId ||
+        binding.deviceId === before.binding.deviceId ||
+        completedGeneration !== before.completedGeneration
+    ) {
+        throw new Error("The new local database could not be bound to the starting Coordinated GC generation.");
+    }
+    return { binding, completedGeneration };
+}
+
+export function isGcFetchScope(scope: unknown): scope is CouchDBGcFreshFetchScope {
+    if (typeof scope !== "object" || scope === null || !("binding" in scope) || !("completedGeneration" in scope)) {
+        return false;
+    }
+    const { binding, completedGeneration } = scope;
+    return (
+        typeof completedGeneration === "number" &&
+        Number.isSafeInteger(completedGeneration) &&
+        completedGeneration >= 0 &&
+        typeof binding === "object" &&
+        binding !== null &&
+        (["remoteId", "deviceId", "databaseId"] as const).every((key) => {
+            const value = (binding as Record<string, unknown>)[key];
+            return typeof value === "string" && value.length > 0;
+        })
+    );
+}

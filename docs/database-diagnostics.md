@@ -27,7 +27,7 @@ The first implementation supports the local database and CouchDB. Internal-file,
 
 `includeRemote` defaults to true. Setting it to false does not open the remote source: local identity, conflict, and duplicate-path checks still run, with content comparisons against the Vault for suspect groups. Remote coverage and cross-source comparisons remain `not-checked`, and `scope.remote` is `excluded` in JSON and Markdown reports. A local-only run can complete within that declared scope; excluding a remote is distinct from a failed connection. Hosts should collect this choice for each run rather than change synchronisation settings.
 
-The CouchDB reader only sends GET requests. It reads existing synchronisation parameters when decryption needs a Security Seed and never creates missing parameters, initialises a database, or invokes replication admission. Local content reads do not fetch or cache remote Chunks. Owned requests are cancelled and released when the run ends; host-native request adapters may finish an already dispatched request after cancellation, but its result is discarded.
+Integrity inspection uses HTTP GET. GC candidate inspection also uses the read-only CouchDB `POST /_bulk_get` operation for exact Metadata revisions. The reader uses the existing synchronisation parameters when decryption needs a Security Seed. It never creates missing parameters, initialises a database, or invokes replication admission. Local content reads do not fetch or cache remote Chunks. Owned requests are cancelled and released when the run ends. A host-native request adapter may finish an already dispatched request after cancellation, in which case its result is discarded.
 
 Bulk reads use `_all_docs` with selected `keys`, `include_docs`, and optional `conflicts`. The reader limits each request to 64 documents and a 6,000-character encoded URL; an individual key which exceeds that URL limit uses the existing single-document GET. ID enumeration does not include document bodies, so unrelated Chunks are not downloaded. Embedded Chunks require no request, and repeated Chunk IDs within one batch share a read. Missing rows, deleted documents, unreadable results, and failed HTTP requests retain distinct evidence; a failed batch does not establish that its documents are absent. Bulk results use the same decryption and decompression as individual reads and are released after each batch.
 
@@ -38,6 +38,70 @@ Reports project a whitelist of facts. Pseudonyms preserve exact path equality ac
 Each pseudonym report uses a random eight-character public salt. Path tokens have the form `<salt>$<hash>`; `<hash>` is the first 128 bits of a SHA-256 digest, shown as 32 lowercase hexadecimal characters. The digest is domain-separated by name kind and uses the exact stored Vault-relative path, without lower-casing or Unicode NFC normalisation. The mapper keeps no persistent salt or correspondence table. A consumer can parse a complete path token with `parseDiagnosticPathToken` and pass its salt to `createDiagnosticNameMapper('pseudonym', parsed.salt)` to reproduce path, document, revision, and Chunk pseudonyms for a targeted follow-up. Revision pseudonyms retain a valid generation prefix, such as `7-psu…`.
 
 The salt is public, so someone with the report can test guessed path values against a token; pseudonyms are not encryption. Earlier ordinal pseudonyms cannot be looked up this way. The path-token parser only extracts a salt and hash from a complete token; it does not recover the original path.
+
+## GC V4 (Coordinated GC) candidate inspection
+
+`inspectChunkCandidates` accepts a read-only source and the caller's verified participant roster and evidence for the inspected remote. Use `createCouchDBDiagnosticSource` for CouchDB. `createLocalDiagnosticSource` supports this inspection when given a PouchDB database or a read boundary that also exposes `changes`. The inspection pages through the body-free changes feed for live Chunk IDs and all Metadata leaves. It reads exact Metadata revisions, including relevant deletion and conflict history. A Chunk ID range limits the returned IDs. References are checked across the entire database.
+
+The CouchDB source requests `revs=true` for each leaf to identify its ancestors. It groups the exact revisions it needs into bounded reads and uses the configured document transforms. A bare CouchDB tombstone has no Chunk references. A deletion revision with Metadata can still protect the Chunks it names. Sources can implement `getRevisions` to return one result for each requested document ID and revision, in order. Sources providing only `get` continue to support individual revision reads.
+
+Pass each observer's current anchors, latest and previous distinct all-device agreement points, and exact references from protected revisions available only on that device. Include pending Chunk IDs from unsent or in-flight changes. The caller verifies that all evidence belongs to the same remote and enrolment, and that a complete report covers the participant's current and required historical references. Use partial coverage for unfinished or unverified observations. Where the possible references are bounded by an exact list of Chunk IDs, pass that list in `possibleChunkIds`. An omitted list, missing participant evidence, or an omitted roster holds all otherwise unprotected IDs. An empty roster asserts that there are no participants.
+
+The result reports distinct live IDs as `protected`, `candidates`, or `held`, with inspection coverage and issue reasons. Without a proven common point and a preceding distinct agreement for each observer, the inspection retains all available revisions on relevant branches. Complete device references for the same exact revision can cover an unavailable required body. An explicitly missing intermediate body on an ordinary chain may be skipped. Access, transport, and decoding failures leave its references uncertain. If that uncertainty is unbounded, the remaining IDs are held. A change to the source sequence also holds the remaining alternatives. Results reflect the evidence inspected and are a read-only estimate. Collection requires separate coordination and validation.
+
+The replication entry point exposes `publishDeviceAgreementReport` and
+`readDeviceAgreementReports` for the CouchDB Device Sync Summary session.
+Each owner binds its report to its verified Head, the physical databases
+in the enrolment, and the applicable readmission publications. A small
+report takes one owner document. Larger reports publish verified pages
+before replacing that document. Use the session store to apply the Vault's
+encryption policy to both forms.
+
+Check membership with `readAgreementAuthority` and read each owner's Head
+before using its report. Recheck the authority, the Heads, and the report
+editions after inspection. Pass earlier revisions whose agreement has
+expired as `revisions`. Omitting their Chunk list asks the inspector to
+read those exact bodies. An empty list confirms that a revision references
+no Chunks. Supply `readMissingRevisionReferences` to ask an enrolled
+device for the references of a required revision whose body is missing on
+CouchDB. The callback receives the exact Metadata ID and revision. Readable
+bodies use the existing source. Pending saves and transfers require
+separate device evidence.
+
+The CouchDB replicator also reconciles a verified, completed GC generation
+before sending dependent Metadata. It checks all live file leaves, including
+unsent conflicts. Only references to confirmed deletions or outstanding
+local rechecks require current remote Chunk reads. A device with a verified
+Chunk body can restore it through the Vault's configured transforms.
+
+A host can handle `onCouchDBGcApplied` to publish the durable position
+even while background preparation is paused. Recheck `readAppliedGC()` in
+the session for the same remote, device, and physical database, then call
+`publishAppliedDeviceSyncSummary`. This preserves the owner's recorded
+anchors and observation position. A later admission can retry an
+interrupted publication.
+
+On an enrolled CouchDB remote, the collector can submit one confirmed batch
+through `collectCouchDBGcBatch`. Supply each candidate's observed revision
+and recheck its eligibility under the lock. The collector verifies the Heads
+of the enrolled devices and keeps a separate, bounded copy of the exact
+Chunk bodies on its own device before issuing conditional deletions.
+The completed result identifies the tombstone revisions confirmed on CouchDB.
+If the original collector stops, `resumeCouchDBGcBatch` reconciles the
+recorded writes with the exact tombstone revisions on CouchDB. The original
+collector can cancel a run still in preparation with `cancelCouchDBGcBatch`.
+An ambiguous deletion keeps the run locked.
+
+An on-demand device that needs a deleted Chunk and lacks its body records
+an authenticated request before retrying its transfer. The original
+collector services requests on connection. In LiveSync mode a change to the
+regular control document wakes an idle connection to service a new request.
+The host can also call `serviceCouchDBGcRepairs`. A host can call
+`releaseCouchDBGcRecovery` once it has verified that late transfers have
+settled. Release checks every enrolled device's acknowledgement and verifies
+the requested Chunks on CouchDB. The original collector keeps its recovery
+copy if a request recorded during retirement still needs a body. An offline collector can discard its own recovery copy on return
+after it verifies the receipt for that exact run.
 
 ### Compact Integrity Markdown report
 

@@ -9,6 +9,10 @@ import { assessTweakCompatibility } from "@lib/common/models/tweak.compatibility
 import { getPathNormalizationVersion } from "@lib/common/pathNormalization.ts";
 import { getWebCrypto } from "@lib/mods.ts";
 import type { P2PDiagnosticInput } from "@lib/p2p/p2pDiagnostics";
+import { isPositiveSafeInteger, isRecord } from "@lib/common/utils.type.ts";
+import { RpcError } from "@lib/rpc";
+import type { AppliedGCPosition, PhysicalGCPosition } from "../../GC/localGCPosition.types.ts";
+import { isDigest } from "../../GC/publication.predicates.ts";
 import { uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
 import { Logger, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, type LOG_LEVEL } from "octagonal-wheels/common/logger";
 import { bindContext } from "octagonal-wheels/context";
@@ -21,12 +25,22 @@ export type PeerTweakSettings = Partial<ObsidianLiveSyncSettings> & {
     pathNormalizationVersion: ReturnType<typeof getPathNormalizationVersion>;
     idDerivationVersion: NonNullable<EncryptionSettings["idDerivationVersion"]>;
     idDerivationProof: string;
+    gcPosition?: AppliedGCPosition;
 };
+
+const GC_P2P_COMPATIBILITY_MESSAGE =
+    "Please synchronise with the configured CouchDB remote before using P2P synchronisation so that Chunk safety can be verified.";
+const GC_P2P_COMPATIBILITY_REASON = "gc-position-mismatch";
 
 /** Narrow RPC operations on a connection captured before asynchronous validation. */
 export interface PeerAgreementConnection {
     requestAuthentication(timeoutMs: number, signal?: AbortSignal): Promise<boolean | undefined>;
-    requestTweakSettings(challenge: string, timeoutMs: number, signal?: AbortSignal): Promise<PeerTweakSettings>;
+    requestTweakSettings(
+        challenge: string,
+        gcPosition: AppliedGCPosition | undefined,
+        timeoutMs: number,
+        signal?: AbortSignal
+    ): Promise<PeerTweakSettings>;
 }
 
 export interface PeerAgreementHost {
@@ -49,6 +63,7 @@ export interface PeerAgreementDependencies {
     settings(): P2PSyncSetting;
     currentSettings(): P2PSyncSetting;
     platform(): string;
+    readPhysicalGCPosition(): Promise<PhysicalGCPosition>;
     assertPathIdentity(settings: P2PSyncSetting): Promise<void>;
     /** Resolve through the facade so host overrides and observers remain effective. */
     localTweakSettings(challenge: string): Promise<PeerTweakSettings>;
@@ -67,10 +82,14 @@ export type RequestAuthenticateDependencies = Pick<PeerAgreementDependencies, "r
 };
 
 /** Host and local-policy capabilities used to compare peer tweak settings. */
-export type CheckTweakValuesDependencies = Pick<PeerAgreementDependencies, "host" | "platform" | "localTweakSettings">;
+export type CheckTweakValuesDependencies = Pick<
+    PeerAgreementDependencies,
+    "host" | "platform" | "localTweakSettings" | "readPhysicalGCPosition"
+>;
 
 export interface PeerAgreement {
     getTweakSettings(challenge: string): Promise<PeerTweakSettings>;
+    getTweakSettingsForPeer(challenge: string, remoteGCPosition?: unknown): Promise<PeerTweakSettings>;
     requestAuthenticate(peerId: string, signal?: AbortSignal): Promise<boolean | undefined>;
     checkTweakValues(peerId: string, signal?: AbortSignal, logLevel?: LOG_LEVEL): Promise<boolean>;
 }
@@ -79,6 +98,7 @@ export interface PeerAgreement {
 export function createPeerAgreement(deps: PeerAgreementDependencies): PeerAgreement {
     return {
         getTweakSettings: bindContext(deps, getTweakSettings),
+        getTweakSettingsForPeer: bindContext(deps, getTweakSettingsForPeer),
         requestAuthenticate: bindContext(deps, requestAuthenticate),
         checkTweakValues: bindContext(deps, checkTweakValues),
     };
@@ -124,15 +144,85 @@ export async function getTweakSettings(
         Partial<Pick<EncryptionSettings, "idDerivationVersion" | "idDerivationKey" | "encrypt" | "usePathObfuscation">>;
     const idDerivationVersion = idSettings.idDerivationVersion ?? 0;
     const idKey = configuredIdKey({ idDerivationVersion, idDerivationKey: idSettings.idDerivationKey ?? "" });
+    const idDerivationProof =
+        idKey && idSettings.encrypt && idSettings.usePathObfuscation
+            ? await computeKeyedId(idKey, "peer-agreement", challenge)
+            : "";
     return {
         ...allSettings,
         pathNormalizationVersion,
         idDerivationVersion,
-        idDerivationProof:
-            idKey && idSettings.encrypt && idSettings.usePathObfuscation
-                ? await computeKeyedId(idKey, "peer-agreement", challenge)
-                : "",
+        idDerivationProof,
     };
+}
+
+/** Check the incoming marker only at the authenticated RPC responder boundary. */
+export async function getTweakSettingsForPeer(
+    deps: Pick<PeerAgreementDependencies, "localTweakSettings" | "readPhysicalGCPosition">,
+    challenge: string,
+    remoteGCPosition?: unknown
+): Promise<PeerTweakSettings> {
+    const settings = { ...(await deps.localTweakSettings(challenge)) };
+    const physicalPosition = await deps.readPhysicalGCPosition();
+    if (physicalPosition.kind === "applying") {
+        throw gcCompatibilityError();
+    }
+    const gcPosition = toGCWirePosition(physicalPosition);
+    if (!peerGCPositionMatches(gcPosition, remoteGCPosition)) {
+        throw gcCompatibilityError();
+    }
+    if (gcPosition) {
+        settings.gcPosition = gcPosition;
+    } else {
+        delete settings.gcPosition;
+    }
+    return settings;
+}
+
+function toGCWirePosition(position: Exclude<PhysicalGCPosition, { kind: "applying" }>): AppliedGCPosition | undefined {
+    return position.kind === "applied"
+        ? { remoteId: position.remoteId, lastAppliedGC: position.lastAppliedGC }
+        : undefined;
+}
+
+function isAppliedGCPosition(value: unknown): value is AppliedGCPosition {
+    return (
+        isRecord(value) &&
+        Object.keys(value).length === 2 &&
+        isDigest(value.remoteId) &&
+        isPositiveSafeInteger(value.lastAppliedGC)
+    );
+}
+
+/**
+ * Guard the existing P2P attempt on the exact applied generation. Future offline
+ * recovery must first have B ask A for Chunks needed by live and conflict-parent
+ * revisions. Inside the existing local write gate, B may rev-advance only absent
+ * or deleted X with its body unchanged; live branches survive. A can Push to
+ * CouchDB, while B leaves lastAppliedGC unchanged until actual CouchDB Catch-up.
+ */
+function peerGCPositionMatches(localPosition: AppliedGCPosition | undefined, peerPosition: unknown): boolean {
+    if (!localPosition) {
+        return peerPosition === undefined;
+    }
+    return (
+        isAppliedGCPosition(peerPosition) &&
+        localPosition.remoteId === peerPosition.remoteId &&
+        localPosition.lastAppliedGC === peerPosition.lastAppliedGC
+    );
+}
+
+function isGCCompatibilityRefusal(error: unknown): boolean {
+    return (
+        isRecord(error) &&
+        error.code === "REMOTE_ERROR" &&
+        isRecord(error.details) &&
+        error.details.reason === GC_P2P_COMPATIBILITY_REASON
+    );
+}
+
+function gcCompatibilityError(): RpcError {
+    return new RpcError("REMOTE_ERROR", GC_P2P_COMPATIBILITY_MESSAGE, { reason: GC_P2P_COMPATIBILITY_REASON });
 }
 
 /**
@@ -185,19 +275,48 @@ export async function checkTweakValues(
         Logger("Peer is not found", logLevel);
         return false;
     }
+    const gcPosition = await deps.readPhysicalGCPosition();
+    if (gcPosition.kind === "applying") {
+        Logger(GC_P2P_COMPATIBILITY_MESSAGE, logLevel);
+        return false;
+    }
+    const requestedGCPosition = toGCWirePosition(gcPosition);
     const connection = host.connection(peerId);
     const challengeBytes = new Uint8Array(16);
     (await getWebCrypto()).getRandomValues(challengeBytes);
     const challenge = uint8ArrayToHexString(challengeBytes);
-    const tweakValues = await connection.requestTweakSettings(challenge, 5000, signal);
+    let tweakValues: PeerTweakSettings;
+    let thisTweakValues: PeerTweakSettings;
+    let currentGCPosition: PhysicalGCPosition;
+    try {
+        tweakValues = await connection.requestTweakSettings(challenge, requestedGCPosition, 5000, signal);
+        if (signal?.aborted) {
+            return false;
+        }
+        thisTweakValues = await deps.localTweakSettings(challenge);
+        currentGCPosition = await deps.readPhysicalGCPosition();
+    } catch (error) {
+        if (isGCCompatibilityRefusal(error)) {
+            Logger(GC_P2P_COMPATIBILITY_MESSAGE, logLevel);
+            return false;
+        }
+        throw error;
+    }
     if (signal?.aborted) {
         return false;
     }
-    const thisTweakValues = await deps.localTweakSettings(challenge);
     const localPathNormalizationVersion = getPathNormalizationVersion(thisTweakValues);
     const peerPathNormalizationVersion = getPathNormalizationVersion(tweakValues);
     if (localPathNormalizationVersion !== peerPathNormalizationVersion) {
         Logger("Replication cancelled: The path identity mode does not match this peer.", logLevel);
+        return false;
+    }
+    if (
+        currentGCPosition.kind === "applying" ||
+        !peerGCPositionMatches(requestedGCPosition, toGCWirePosition(currentGCPosition)) ||
+        !peerGCPositionMatches(requestedGCPosition, tweakValues.gcPosition)
+    ) {
+        Logger(GC_P2P_COMPATIBILITY_MESSAGE, logLevel);
         return false;
     }
     if (deps.platform() === "pseudo-replicator" || peerPlatform === "pseudo-replicator") {

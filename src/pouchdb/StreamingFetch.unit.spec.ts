@@ -1367,7 +1367,14 @@ describe("checkRemoteFeaturesForInitialSync", () => {
     ])("allows %s", async (_label, response) => {
         fetchMock.mockResolvedValueOnce(response);
 
-        await expect(checkRemoteFeaturesForInitialSync(remoteDbUrl, "Basic test")).resolves.toBeUndefined();
+        await expect(checkRemoteFeaturesForInitialSync(remoteDbUrl, "Basic test")).resolves.toBe(false);
+    });
+
+    it("reports a declared Coordinated GC requirement from the same version query", async () => {
+        fetchMock.mockResolvedValueOnce(remoteFeatureResponse(versionInfo(13, ["couchdb-gc-generation-locks-v1"])));
+
+        await expect(checkRemoteFeaturesForInitialSync(remoteDbUrl, "Basic test")).resolves.toBe(true);
+        expect(fetchMock).toHaveBeenCalledOnce();
     });
 
     it("sends the version query with authentication and custom headers", async () => {

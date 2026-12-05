@@ -2,8 +2,13 @@ import { _fetch } from "@lib/common/coreEnvFunctions";
 import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import type { EntryDoc } from "@lib/common/models/db.definition";
 import { VERSIONING_DOCID } from "@lib/common/types";
-import { assessRemoteFeatureDocument, describeRemoteFeatureRejection } from "./remoteFeatureCompatibility";
+import {
+    assessRemoteFeatureDocument,
+    COUCHDB_GC_GENERATION_LOCKS_FEATURE,
+    describeRemoteFeatureRejection,
+} from "./remoteFeatureCompatibility";
 import { assertMatchingPathIdentityFeature } from "./pathIdentityCompatibility";
+import { matchesRevisionIdentity, parseRevisionIdentifier, readRevisionAncestry } from "./revisionIdentity.ts";
 
 interface CouchChangeLine {
     seq: number | string;
@@ -32,19 +37,8 @@ function revisionRefKey(ref: RevisionRef): string {
     return `${ref.id}\u0000${ref.rev}`;
 }
 
-function parseRevisionIdentifier(rev: string): { generation: number; hash: string } | undefined {
-    const separator = rev.indexOf("-");
-    if (separator <= 0) return undefined;
-    const generationText = rev.slice(0, separator);
-    const hash = rev.slice(separator + 1);
-    if (!/^[1-9]\d*$/.test(generationText) || hash.length === 0 || hash.trim() !== hash) return undefined;
-    const generation = Number(generationText);
-    if (!Number.isSafeInteger(generation)) return undefined;
-    return { generation, hash };
-}
-
 function ensureRevisionIdentity(value: unknown, ref: RevisionRef): Record<string, unknown> {
-    if (!isObject(value) || value._id !== ref.id || value._rev !== ref.rev) {
+    if (!matchesRevisionIdentity(value, ref)) {
         throw new StreamingFetchFailure(
             "protocol",
             `Fast Fetch received an invalid body for revision ${ref.id}@${ref.rev}.`,
@@ -61,27 +55,10 @@ function ensureRevisionIdentity(value: unknown, ref: RevisionRef): Record<string
     return value;
 }
 
-function hasValidRevisionAncestry(value: Record<string, unknown>, revision: { generation: number; hash: string }): boolean {
-    const revisions = value._revisions;
-    return (
-        isObject(revisions) &&
-        Number.isSafeInteger(revisions.start) &&
-        revisions.start === revision.generation &&
-        Array.isArray(revisions.ids) &&
-        revisions.ids.length > 0 &&
-        revisions.ids.length <= revision.generation &&
-        revisions.ids[0] === revision.hash &&
-        revisions.ids.every((id) => typeof id === "string" && id.length > 0)
-    );
-}
-
 function ensureRevisionDocument(value: unknown, ref: RevisionRef): EntryDoc {
     const document = ensureRevisionIdentity(value, ref);
     const revision = parseRevisionIdentifier(ref.rev);
-    if (
-        revision === undefined ||
-        !hasValidRevisionAncestry(document, revision)
-    ) {
+    if (revision === undefined || !readRevisionAncestry(document._revisions, revision)) {
         throw new StreamingFetchFailure(
             "protocol",
             `Fast Fetch received revision ${ref.id}@${ref.rev} without valid revision ancestry.`,
@@ -277,7 +254,7 @@ export async function checkRemoteFeaturesForInitialSync(
     authHeader: string,
     customHeaders?: Record<string, string>,
     settings: { pathNormalizationVersion?: number } = {}
-): Promise<void> {
+): Promise<boolean> {
     const headers = new Headers(customHeaders);
     headers.set("Accept", "application/json");
     headers.set("Authorization", authHeader);
@@ -299,11 +276,14 @@ export async function checkRemoteFeaturesForInitialSync(
     const row = result.rows[0];
     // An empty remote is initialised by the existing completion path. A missing
     // version document in a populated remote must not erase the local database.
-    if (result.total_rows === 0 && row.error === "not_found") return;
+    if (result.total_rows === 0 && row.error === "not_found") return false;
     const assessment = assessRemoteFeatureDocument(row.doc);
     assertMatchingPathIdentityFeature(row.doc, settings);
     // Keep legacy migration in the existing Replicator completion path.
-    if (assessment.status === "supported" || assessment.status === "older-generation") return;
+    if (assessment.status === "older-generation") return false;
+    if (assessment.status === "supported") {
+        return assessment.usedFeatures.includes(COUCHDB_GC_GENERATION_LOCKS_FEATURE);
+    }
     throw new StreamingFetchFailure("protocol", describeRemoteFeatureRejection(assessment), false);
 }
 
@@ -1137,7 +1117,7 @@ export async function fetchChangesForInitialSync(
                         includedRef
                     );
                     includedDocument = await batchWriter.prepare(revisionDocument);
-                } else if (hasValidRevisionAncestry(includedBody, revision)) {
+                } else if (readRevisionAncestry(includedBody._revisions, revision)) {
                     const revisionDocument = ensureRevisionDocument(includedBody, includedRef);
                     includedDocument = await batchWriter.prepare(revisionDocument);
                 }

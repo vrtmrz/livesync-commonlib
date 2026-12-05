@@ -1,3 +1,4 @@
+import { isRecord } from "../common/utils.type.ts";
 import {
     RpcError,
     serialiseRpcError,
@@ -56,9 +57,7 @@ const STREAM_ERROR_CODES = new Set<RpcErrorCode>([
     "remote-error",
 ]);
 
-export function isRecord(value: unknown): value is Record<string, unknown> {
-    return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+export { isRecord } from "../common/utils.type.ts";
 
 export function isWireError(value: unknown): value is RpcSerializedError {
     return (

@@ -1,5 +1,6 @@
 import type { RemoteDBSettings } from "@lib/common/types.ts";
 import type { ContinuousReplicationStartResult } from "./ReplicatorProvider.ts";
+import type { CouchDBGCProviderCapabilities } from "./GC/management.types.ts";
 
 /**
  * Minimal lifecycle contract shared by active Replicator instances.
@@ -8,6 +9,9 @@ import type { ContinuousReplicationStartResult } from "./ReplicatorProvider.ts";
  * this contract contains only the lifecycle operations required by the host.
  */
 export interface ReplicatorInstance {
+    /** Provider-declared, instance-bound coordinated GC operations. */
+    readonly couchDBGC?: CouchDBGCProviderCapabilities;
+
     /** Initialise local database state required by replication before publication. */
     initializeDatabaseForReplication(): Promise<boolean>;
 

@@ -1,3 +1,10 @@
+export type FetchCompletionOptions = {
+    /** Result of the host reconciliation, if the host reconciled the Vault before finalisation. */
+    reconciled?: boolean;
+    /** Runs after finalisation, before the recovery receipt can be cleared. */
+    onCompleted?: () => Promise<void>;
+};
+
 // `$` prefix is no longer meaningful, will be removed in the future.
 export interface Rebuilder {
     $performRebuildDB(
@@ -5,7 +12,11 @@ export interface Rebuilder {
     ): Promise<void>;
     $rebuildRemote(): Promise<void>;
     $rebuildEverything(): Promise<void>;
-    $fetchLocal(makeLocalChunkBeforeSync?: boolean, preventMakeLocalFilesBeforeSync?: boolean): Promise<void>;
+    $fetchLocal(
+        makeLocalChunkBeforeSync?: boolean,
+        preventMakeLocalFilesBeforeSync?: boolean,
+        onCompleted?: () => Promise<void>
+    ): Promise<void>;
     $fetchLocalDBFast(autoResume: boolean): Promise<void>;
 
     /**
@@ -25,5 +36,5 @@ export interface Rebuilder {
      *
      * @returns `true` when every required completion phase succeeded; otherwise, `false`.
      */
-    finishRebuild(): Promise<boolean>;
+    finishRebuild(ignoreMinIO?: boolean, options?: FetchCompletionOptions): Promise<boolean>;
 }

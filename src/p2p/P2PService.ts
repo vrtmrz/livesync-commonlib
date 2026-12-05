@@ -182,6 +182,7 @@ export interface P2PServiceLifecycle {
     requestStatus(): void;
     openAfterDatabaseRebuild(): Promise<void>;
     closeForLifecycle(): Promise<void>;
+    pauseForCouchDBGC(): Promise<() => void>;
     /** Reconcile the automatic room demand; the room owner also reapplies current room-local policy. */
     reconcileAutoStart(settings: Pick<ObsidianLiveSyncSettings, "P2P_Enabled" | "P2P_AutoStart">): Promise<void>;
     scheduleAutoStart(delayMs?: number): void;
@@ -450,6 +451,7 @@ function createServiceLifecycle(context: P2PServiceContext): P2PServiceLifecycle
         requestStatus: () => context.compatibilityReplicator.requestStatus(),
         openAfterDatabaseRebuild: () => openAfterDatabaseRebuild(context.roomSessionOwner, context.state),
         closeForLifecycle: () => closeForLifecycle(context.roomSessionOwner, context.state),
+        pauseForCouchDBGC: () => context.roomSessionOwner.pauseForCouchDBGC(),
         reconcileAutoStart: (settings) => reconcileAutoStart(context, settings),
         scheduleAutoStart: (delayMs) => scheduleAutoStart(context, delayMs),
     };

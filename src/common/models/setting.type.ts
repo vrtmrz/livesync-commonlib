@@ -849,6 +849,21 @@ interface EdenSettings {
 }
 
 /**
+ * Settings for optional, per-device file history Pins used by GC.
+ */
+interface HistoryPinSettings {
+    /**
+     * The interval, in minutes, for recording file history Pins. Supported values are 10 and 60.
+     */
+    gcHistoryPinIntervalMinutes: 10 | 60;
+
+    /**
+     * The maximum number of file history Pins to keep on this device. A non-negative safe integer is required; 0 disables Pins.
+     */
+    gcHistoryPinMaxCount: number;
+}
+
+/**
  * Interface representing obsolete settings for an remote database.
  */
 interface ObsoleteRemoteDBSettings {
@@ -1127,6 +1142,7 @@ interface ObsidianLiveSyncSettings_PluginSetting
         MergeBehaviourSettings,
         EncryptedUserSettings,
         PeriodicReplicationSettings,
+        HistoryPinSettings,
         InternalFileSettings,
         PluginSyncSettings,
         ModeSettings,

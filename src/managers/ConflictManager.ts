@@ -10,16 +10,13 @@ import {
     NOT_CONFLICTED,
     type DIFF_CHECK_RESULT_AUTO,
 } from "@lib/common/types.ts";
-import {
-    getDocData,
-    tryParseJSON,
-    generatePatchObj,
-    flattenObject,
-    applyPatch,
-    isSensibleMargeApplicable,
-    isObjectMargeApplicable,
-} from "@lib/common/utils.ts";
+import { getDocData, tryParseJSON, generatePatchObj, flattenObject, applyPatch } from "@lib/common/utils.ts";
 import { tryGetFilePath } from "@lib/common/utils.doc.ts";
+import {
+    automaticMergeKind,
+    compareConflictCandidates,
+    findAvailableCommonRevision,
+} from "@lib/conflicts/automaticMerge.ts";
 import { haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict.ts";
 import type { EntryManager } from "@lib/managers/EntryManager/EntryManager.ts";
 import type { IPathService, ISettingService } from "@lib/services/base/IService.ts";
@@ -45,31 +42,6 @@ type ConflictCandidate = {
     revision: string;
     leaf: diff_result_leaf | false;
 };
-
-function revisionGeneration(revision: string): number {
-    const generation = Number(revision.split("-", 1)[0]);
-    return Number.isFinite(generation) ? generation : Number.MAX_SAFE_INTEGER;
-}
-
-function compareConflictCandidates(left: ConflictCandidate, right: ConflictCandidate): number {
-    const generationDifference = revisionGeneration(left.revision) - revisionGeneration(right.revision);
-    if (generationDifference !== 0) return generationDifference;
-
-    // A missing modification time is reviewed first. It must not acquire
-    // accidental priority from PouchDB's internal leaf enumeration order.
-    const leftMtime =
-        left.leaf === false || !Number.isFinite(left.leaf.mtime) ? Number.NEGATIVE_INFINITY : left.leaf.mtime;
-    const rightMtime =
-        right.leaf === false || !Number.isFinite(right.leaf.mtime) ? Number.NEGATIVE_INFINITY : right.leaf.mtime;
-    const mtimeDifference = leftMtime - rightMtime;
-    if (mtimeDifference !== 0) return mtimeDifference;
-
-    // Compare the complete revision IDs by code unit so the final tie-breaker
-    // is independent of the host locale.
-    if (left.revision < right.revision) return -1;
-    if (left.revision > right.revision) return 1;
-    return 0;
-}
 
 function describeRevisionPathMismatch(currentPath: string | undefined, conflictedPath: string | undefined): string {
     const reason = currentPath && conflictedPath ? "the recorded paths differ" : "a recorded path is missing";
@@ -405,7 +377,7 @@ export class ConflictManager {
     }
     async tryAutoMergeSensibly(path: FilePathWithPrefix, test: LoadedEntry, conflicts: string[]) {
         const conflictedRev = conflicts[0];
-        let commonBase = "";
+        let commonBase: string | undefined;
         let mergePath: FilePathWithPrefix;
         const documentId = test._id;
         try {
@@ -427,16 +399,7 @@ export class ConflictManager {
                 return false;
             }
             mergePath = currentPath;
-            const currentAvailable = new Set(
-                (currentBranch._revs_info || [])
-                    .filter((revision) => revision.status === "available")
-                    .map((revision) => revision.rev)
-            );
-            commonBase =
-                (conflictedBranch._revs_info || [])
-                    .filter((revision) => revision.status === "available" && currentAvailable.has(revision.rev))
-                    .sort((left, right) => Number(right.rev.split("-")[0]) - Number(left.rev.split("-")[0]))[0]?.rev ??
-                "";
+            commonBase = findAvailableCommonRevision(currentBranch._revs_info, conflictedBranch._revs_info);
         } catch (ex) {
             Logger(`Could not determine the common revision for ${path}`, LOG_LEVEL_VERBOSE);
             Logger(ex, LOG_LEVEL_VERBOSE);
@@ -444,7 +407,8 @@ export class ConflictManager {
         }
         let p = undefined;
         if (commonBase) {
-            if (isSensibleMargeApplicable(path)) {
+            const mergeKind = automaticMergeKind(path);
+            if (mergeKind === "text") {
                 const result = await this.mergeSensibly(path, commonBase, test._rev!, conflictedRev);
                 if (result) {
                     p = result
@@ -456,7 +420,7 @@ export class ConflictManager {
                 } else {
                     Logger(`Sensible merge is not applicable.`, LOG_LEVEL_VERBOSE);
                 }
-            } else if (isObjectMargeApplicable(path)) {
+            } else if (mergeKind === "object") {
                 // can be merged.
                 const result = await this.mergeObject(path, commonBase, test._rev!, conflictedRev);
                 if (result) {
@@ -497,7 +461,12 @@ export class ConflictManager {
                 })
             )
         );
-        conflictCandidates.sort(compareConflictCandidates);
+        conflictCandidates.sort((left, right) =>
+            compareConflictCandidates(
+                { revision: left.revision, mtime: left.leaf === false ? undefined : left.leaf.mtime },
+                { revision: right.revision, mtime: right.leaf === false ? undefined : right.leaf.mtime }
+            )
+        );
         const conflicts = conflictCandidates.map(({ revision }) => revision);
         const leftLeaf = await this.getConflictedDoc(path, test._rev!);
         const rightLeaf = conflictCandidates[0].leaf;
@@ -511,13 +480,12 @@ export class ConflictManager {
             Logger(describeRevisionPathMismatch(leftLeaf.path, rightLeaf.path), LOG_LEVEL_VERBOSE);
             return conflict;
         }
-        const sameContentAndDeletionState =
-            leftLeaf.data === rightLeaf.data && leftLeaf.deleted === rightLeaf.deleted;
+        const sameContentAndDeletionState = leftLeaf.data === rightLeaf.data && leftLeaf.deleted === rightLeaf.deleted;
         if (sameContentAndDeletionState) {
             // Let the host collapse the duplicate.
             return conflict;
         }
-        if ((isSensibleMargeApplicable(path) || isObjectMargeApplicable(path)) && enableMarkdownAutoMerge) {
+        if (enableMarkdownAutoMerge && automaticMergeKind(path)) {
             const autoMergeResult = await this.tryAutoMergeSensibly(path, test, conflicts);
             if (autoMergeResult !== false) {
                 return autoMergeResult;

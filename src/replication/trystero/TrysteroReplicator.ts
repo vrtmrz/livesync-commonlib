@@ -23,6 +23,8 @@ import { reportP2PDiagnostic, type P2PDiagnosticInput } from "@lib/p2p/p2pDiagno
 import { parsePeerPatterns } from "./peerPatterns";
 import type PouchDB from "pouchdb-core";
 import { type EntryDoc, type ObsidianLiveSyncSettings } from "@lib/common/types";
+import { readPhysicalGCPosition } from "../GC/localGCPosition.ts";
+import type { AppliedGCPosition } from "../GC/localGCPosition.types.ts";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, Logger, type LOG_LEVEL } from "octagonal-wheels/common/logger";
 import { replicateShim, type ProgressInfo } from "@lib/pouchdb/ReplicatorShim";
 import type { Confirm } from "@lib/interfaces/Confirm";
@@ -175,11 +177,15 @@ export class TrysteroReplicator {
                                 timeoutMs,
                                 signal
                             ),
-                        requestTweakSettings: (challenge, timeoutMs, signal) =>
-                            connection.invokeRemoteObjectFunction<
+                        requestTweakSettings: (challenge, gcPosition, timeoutMs, signal) => {
+                            const args: [string, AppliedGCPosition?] = gcPosition
+                                ? [challenge, gcPosition]
+                                : [challenge];
+                            return connection.invokeRemoteObjectFunction<
                                 ReturnType<typeof this.getCommands>,
                                 "getTweakSettings"
-                            >("getTweakSettings", [challenge], timeoutMs, signal),
+                            >("getTweakSettings", args, timeoutMs, signal);
+                        },
                     };
                 },
             };
@@ -187,6 +193,7 @@ export class TrysteroReplicator {
         settings: () => this.settings,
         currentSettings: () => this.currentSettings,
         platform: () => this.platform,
+        readPhysicalGCPosition: () => readPhysicalGCPosition(this.db),
         assertPathIdentity: async (settings) => {
             await assertDatabasePathIdentity(this.db, settings, true);
         },
@@ -441,6 +448,11 @@ export class TrysteroReplicator {
         return await this.peerAgreement.getTweakSettings(fromPeerId);
     }
 
+    /** Validate the initiator's GC position before serving its existing tweak exchange. */
+    private async getTweakSettingsForPeer(fromPeerId: string, gcPosition?: unknown): Promise<PeerTweakSettings> {
+        return await this.peerAgreement.getTweakSettingsForPeer(fromPeerId, gcPosition);
+    }
+
     private async handleSynchronisationRequest(
         fromPeerId: string,
         signal?: AbortSignal
@@ -468,8 +480,8 @@ export class TrysteroReplicator {
             "!reqAuth": async (fromPeerId: string) => {
                 return await this.server?.isAcceptablePeer(fromPeerId);
             },
-            getTweakSettings: async (fromPeerId: string) => {
-                return await this.getTweakSettings(fromPeerId);
+            getTweakSettings: async (fromPeerId: string, gcPosition?: unknown) => {
+                return await this.getTweakSettingsForPeer(fromPeerId, gcPosition);
             },
             // Remote acquisition runs through the relay; notification send completion
             // at the caller does not wait for this handler's pull result.

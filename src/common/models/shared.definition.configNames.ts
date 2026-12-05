@@ -39,6 +39,15 @@ export const configurationNames: Partial<Record<keyof ObsidianLiveSyncSettings, 
         desc: "When E2EE is enabled, accept unencrypted content written by third-party tools which do not use the E2EE passphrase. Anyone with write access to the database can inject plaintext. Content sent by this plug-in remains encrypted.",
         isAdvanced: true,
     },
+    gcHistoryPinIntervalMinutes: {
+        name: "History Pin interval",
+        desc: "Keep a point in the file history when this device observes a change. Older points are kept further apart.",
+    },
+    gcHistoryPinMaxCount: {
+        name: "Maximum history Pins on this device",
+        desc: "Set to 0 to disable history Pins on this device.",
+        level: LEVEL_ADVANCED,
+    },
     enableCompression: {
         name: "Data Compression",
         level: LEVEL_ADVANCED,

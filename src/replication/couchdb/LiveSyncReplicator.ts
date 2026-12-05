@@ -1,3 +1,12 @@
+import { sameGcLocalBinding, type GcLocalBinding } from "../GC/localBinding.ts";
+import {
+    receivedGCControlChange,
+    stopForGCReadmission,
+    watchGCControlChanges,
+    type GCControlChangeNotification,
+    type GCControlChangeWatch,
+} from "./GC/controlChanges.ts";
+import { isPositiveSafeInteger } from "@lib/common/utils.type.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import {
@@ -56,7 +65,11 @@ import { prepareInitialFetchFastForward } from "./fastForward.ts";
 import type { InitialFetchFastForwardResource } from "../RemoteResource.ts";
 import { ContentReadError, LiveSyncError, RemoteRequestError } from "@lib/common/LSError.ts";
 
-import { ensureDatabaseIsCompatible, getEffectiveTweakValues } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
+import {
+    ensureDatabaseIsCompatible,
+    ensureRemoteIsCompatible,
+    getEffectiveTweakValues,
+} from "@lib/pouchdb/LiveSyncDBFunctions.ts";
 import {
     LiveSyncAbstractReplicator,
     type LiveSyncReplicatorEnv,
@@ -103,6 +116,7 @@ import {
 import {
     getReplicationNetworkFailure,
     OneShotConnectivityPreflightTimeoutError,
+    ReplicationNetworkError,
 } from "@lib/replication/remoteTransportFailure.ts";
 import {
     forgetJoinedDevice as forgetJoinedDeviceFromStore,
@@ -111,6 +125,71 @@ import {
     type JoinedDevicesSnapshot,
     type JoinedDevicesStore,
 } from "@lib/replication/joinedDevices.ts";
+import { Sha256 } from "@aws-crypto/sha256-js";
+import { base64ToArrayBufferInternalBrowser, uint8ArrayToHexString } from "@lib/string_and_binary/convert.ts";
+import {
+    isMissingDeviceAgreementControl,
+    projectDeviceAgreementAuthority,
+    type DeviceAgreementProjectionMode,
+} from "./GC/deviceAgreementAuthority.ts";
+import {
+    cancelCouchDBGcBatch,
+    collectCouchDBGcBatch,
+    enrolCouchDBGc as enrolCouchDBGcControl,
+    releaseCouchDBGcRecovery,
+    rejoinCouchDBGcDevice,
+    removeCouchDBGcDevice,
+    requestCouchDBGcChunkRepair,
+    restoreCouchDBGcChunk,
+    resumeCouchDBGcBatch,
+    serviceCouchDBGcRepairs,
+    writeCouchDBGcControl,
+    type CouchDBGcCancelRequest,
+    type CouchDBGcChunkRestoreRequest,
+    type CouchDBGcCollectionRequest,
+    type CouchDBGcContext,
+    type CouchDBGcEnrolmentRequest,
+    type CouchDBGcEnrolmentResult,
+    type CouchDBGCProviderCapabilities,
+    type CouchDBGcManagement,
+    type CouchDBGcMembershipContext,
+    type CouchDBGcMembershipSnapshot,
+    type CouchDBGcRejoinDeviceRequest,
+    type CouchDBGcReleaseRequest,
+    type CouchDBGcRemoveDeviceRequest,
+    type CouchDBGcResumeRequest,
+} from "./GC/management.ts";
+import type { DeviceSyncSummarySession, DeviceSyncSummaryStore } from "./GC/deviceSyncSummary.ts";
+import { createGcChunkVerifier } from "./GC/chunkRepair.ts";
+import { createGcCollectorRecoveryStore } from "./GC/collectorRecovery.ts";
+import { createVaultRemoteLocalDocuments, type RemoteDocumentOptions } from "./remoteLocalDocument.ts";
+import {
+    initialiseGcFreshFetchPosition,
+    planGcGeneration,
+    readGcLocalState,
+    reserveGCGeneration,
+    writeGcLocalState,
+} from "./GC/generationState.ts";
+import { readPhysicalGCPosition } from "../GC/localGCPosition.ts";
+import { withP2PPausedForGC } from "../GC/peerPause.ts";
+import {
+    checkGcFreshFetchScope,
+    completeGcFreshFetch,
+    getGcFreshFetchState,
+    type CouchDBGcFreshFetchScope,
+    type CouchDBGcFreshFetchState,
+} from "./GC/freshFetch.ts";
+import {
+    CouchDBGCTransferBlockedError,
+    GcAdmissionChangedError,
+    excludesGCControl,
+    projectGcAuthority,
+    readGcControlRows,
+    requireCouchDBGCFullPull,
+    requireCouchDBGCPhysicalBinding,
+    requiresGCControlPushFilter,
+} from "./GC/transferAdmission.ts";
+import { prepareGcTransfer } from "./GC/outgoingReplication.ts";
 
 export type { OwnedCouchDBConnection, RemoteConnectionOpenOptions } from "@lib/services/base/RemoteConnection.ts";
 
@@ -123,6 +202,101 @@ const currentVersionRange: ChunkVersionRange = {
 const selectorOnDemandPull = { selector: { type: { $ne: "leaf" } } };
 const DEFAULT_ONE_SHOT_CONNECTIVITY_TIMEOUT_MS = 60_000;
 const ONE_SHOT_REPLICATION_ALREADY_RUNNING = Symbol("one-shot-replication-already-running");
+const SECURITY_SEED_BYTES = 32;
+
+type DeviceSyncSummaryDocument = DatabaseEntry & { payload: unknown };
+type IdentifiedDatabase = PouchDB.Database<EntryDoc> & { id(): Promise<string> };
+
+type GCConnectionAdmissionOptions = {
+    mode?: DeviceAgreementProjectionMode;
+    controlRows?: readonly unknown[];
+    compatibility?: { setting: RemoteDBSettings; gcOperation?: true };
+};
+type PreparedGcTransfer = {
+    target: PouchDB.Database<EntryDoc>;
+    remoteId?: string;
+    controlRevision?: string | null;
+    pullCompleted?: true;
+    checkFreshFetch?: () => Promise<string | null>;
+};
+
+function createDeviceSyncSummaryStore(
+    documents: ReturnType<typeof createVaultRemoteLocalDocuments>,
+    checkSnapshot: () => void,
+    checkCurrent: () => Promise<void>
+): DeviceSyncSummaryStore {
+    return {
+        read: async (id) => {
+            const doc = await documents.read<DeviceSyncSummaryDocument>(id);
+            if (!doc) {
+                return undefined;
+            }
+            if (!Object.hasOwn(doc, "payload")) {
+                throw new Error("The Device Sync Summary document has no payload.");
+            }
+            return { payload: doc.payload, rev: doc._rev };
+        },
+        prepare: async (id, payload, rev) => {
+            checkSnapshot();
+            const doc: DeviceSyncSummaryDocument = { _id: id as DocumentID, _rev: rev, payload };
+            const prepared = await documents.prepare(doc);
+            return {
+                bytes: prepared.bytes,
+                write: async () => {
+                    await checkCurrent();
+                    if (!(await prepared.write()).ok) {
+                        throw new Error("The remote Device Sync Summary document was not stored.");
+                    }
+                },
+            };
+        },
+        remove: async (id, rev) => {
+            await checkCurrent();
+            await documents.remove(id, rev);
+        },
+    };
+}
+
+function remoteSummaryInstanceId(databaseId: string, milestoneCreated: number): string {
+    const hash = new Sha256();
+    hash.update(JSON.stringify([databaseId, milestoneCreated]));
+    return uint8ArrayToHexString(hash.digestSync());
+}
+
+function assertSummaryWriteAdmission(milestone: EntryMilestoneInfo, deviceId: string): void {
+    const joined = projectJoinedDevices(milestone);
+    const participant = joined.devices.find(({ id }) => id === deviceId);
+    if (!participant || (joined.locked && !participant.accepted)) {
+        throw new Error("The local device is not admitted to write a Device Sync Summary.");
+    }
+}
+
+function assertSummaryReadmissionOpen(milestone: EntryMilestoneInfo): void {
+    if (milestone.locked !== false) {
+        throw new Error("The remote is locked for Device Sync Summary readmission.");
+    }
+}
+
+function agreementMilestoneDeviceIds(milestone: EntryMilestoneInfo): readonly string[] {
+    const { accepted_nodes, node_info, node_chunk_info, tweak_values } = milestone;
+    const rosterMaps = [node_info, node_chunk_info, tweak_values];
+    if (
+        milestone._id !== MILESTONE_DOCID ||
+        !Array.isArray(accepted_nodes) ||
+        !accepted_nodes.every((id) => typeof id === "string" && id.trim().length > 0) ||
+        !rosterMaps.every(
+            (map) =>
+                map === undefined ||
+                (typeof map === "object" &&
+                    map !== null &&
+                    !Array.isArray(map) &&
+                    Object.keys(map).every((id) => id.trim().length > 0))
+        )
+    ) {
+        throw new Error("The remote Milestone roster is unavailable.");
+    }
+    return projectJoinedDevices(milestone).devices.map(({ id }) => id);
+}
 
 type SyncProcessingResult =
     | "DONE"
@@ -135,7 +309,9 @@ type SyncTransferResult =
     | { readonly action: "DONE" | "NEED_RESURRECT" | "CANCELLED" }
     | { readonly action: "FAILED" | "NEED_RETRY"; readonly networkFailure?: ContinuousReplicationNetworkFailure }
     | UnsupportedEncryptedDocumentFormatError;
-type CouchDBReplicationFailure = Extract<ContinuousReplicationStartResult, { status: "failed" }>;
+type CouchDBReplicationFailure = Extract<ContinuousReplicationStartResult, { status: "failed" }> & {
+    blockedByGC?: CouchDBGCTransferBlockedError;
+};
 type OneShotReplicationExecution =
     | true
     | CouchDBReplicationFailure
@@ -149,6 +325,13 @@ type SettleContinuousStart = (result: ContinuousReplicationStartResult) => void;
 
 const COUCHDB_REPLICATION_FAILED = { status: "failed" } as const;
 
+/** Release the GC write gate and the connection before retrying the whole transfer. */
+class GCTransitionPullRetry extends Error {
+    constructor(readonly networkFailure?: ContinuousReplicationNetworkFailure) {
+        super("The Pull required to apply the Coordinated GC generation needs smaller batches.");
+    }
+}
+
 function couchDBReplicationFailure(
     networkFailure: ContinuousReplicationNetworkFailure | undefined
 ): CouchDBReplicationFailure {
@@ -156,6 +339,9 @@ function couchDBReplicationFailure(
 }
 
 function couchDBReplicationFailureFromError(error: unknown): CouchDBReplicationFailure {
+    if (error instanceof CouchDBGCTransferBlockedError) {
+        return { status: "failed", blockedByGC: error };
+    }
     return couchDBReplicationFailure(getReplicationNetworkFailure(error));
 }
 
@@ -169,23 +355,38 @@ type EventParamArray<T extends {}> =
     | ["error", unknown]
     | ["denied", unknown]
     | ["paused", unknown]
+    | ["reconnect", unknown]
+    | ["gc-control-watch-error", unknown]
     | ["finally"];
 
 async function* genReplication(
     s: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc>,
     signal: AbortSignal,
-    log: LogFunction
+    log: LogFunction,
+    managedGcSession = false,
+    gcControlChangeNotification?: Promise<GCControlChangeNotification>
 ) {
     const inbox = new StreamInbox<EventParamArray<EntryDoc>>({ capacity: 10000 });
     const push = function (e: EventParamArray<EntryDoc>) {
         if (signal.aborted || inbox.isClosed) return;
         if (inbox.post(e)) return;
         log(`Replication event queue is full: ${e[0]}`, LOG_LEVEL_VERBOSE);
-        if (e[0] === "error" || e[0] === "denied") {
+        if (
+            e[0] === "error" ||
+            e[0] === "denied" ||
+            e[0] === "reconnect" ||
+            e[0] === "gc-control-watch-error"
+        ) {
             inbox.error(e[1]);
         } else if (e[0] === "complete" || e[0] === "finally") {
             inbox.close();
         }
+    };
+    let reconnectRequested = false;
+    const requestManagedReconnect = (error: unknown) => {
+        if (!managedGcSession || error === undefined || reconnectRequested) return;
+        reconnectRequested = true;
+        push(["reconnect", error]);
     };
 
     //@ts-ignore
@@ -195,11 +396,26 @@ async function* genReplication(
     void s.on("active", () => push(["active"]));
     void s.on("denied", (err) => push(["denied", err]));
     void s.on("error", (err) => push(["error", err]));
-    void s.on("paused", (err) => push(["paused", err]));
+    void s.on("paused", (err) => {
+        push(["paused", err]);
+        requestManagedReconnect(err);
+    });
+    const childReplications = s as unknown as {
+        pull?: PouchDB.Replication.Replication<EntryDoc>;
+        push?: PouchDB.Replication.Replication<EntryDoc>;
+    };
+    const reconnectSources: PouchDB.Replication.Replication<EntryDoc>[] = [];
+    if (managedGcSession) {
+        for (const source of [childReplications.pull, childReplications.push]) {
+            if (!source || source === s) continue;
+            source.addListener("paused", requestManagedReconnect);
+            reconnectSources.push(source);
+        }
+    }
     // With retries enabled, PouchDB emits requestError before pausing. The
-    // combined Sync forwards the pause without the child error. Listen on the
-    // pull itself to settle a receive-policy rejection before PouchDB retries.
-    const requestSource = (s as { pull?: PouchDB.Replication.Replication<EntryDoc> }).pull ?? s;
+    // combined Sync may only forward the pause after both directions pause,
+    // so managed sessions also observe their public child pause events above.
+    const requestSource = childReplications.pull ?? s;
     let policyFailureReported = false;
     const onRequestError = (error: unknown) => {
         if (policyFailureReported) return;
@@ -208,6 +424,15 @@ async function* genReplication(
         push(["error", error]);
     };
     requestSource.addListener("requestError", onRequestError);
+    if (gcControlChangeNotification) {
+        void gcControlChangeNotification.then((notification) => {
+            if (notification.kind === "changed") {
+                push(["reconnect", new Error("The CouchDB garbage-collection control changed during push.")]);
+            } else {
+                push(["gc-control-watch-error", notification.error]);
+            }
+        });
+    }
     void s.then(() => push(["finally"])).catch(() => push(["finally"]));
     const onAbort = () => inbox.close();
     signal.addEventListener("abort", onAbort, { once: true });
@@ -228,6 +453,9 @@ async function* genReplication(
     } finally {
         signal.removeEventListener("abort", onAbort);
         requestSource.removeListener("requestError", onRequestError);
+        for (const source of reconnectSources) {
+            source.removeListener("paused", requestManagedReconnect);
+        }
         s.cancel();
         inbox.close();
     }
@@ -263,8 +491,15 @@ export interface CouchDBReplicationConnection extends OwnedCouchDBConnection<Ent
     readonly syncOption: PouchDB.Replication.SyncOptions;
 }
 
-export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
+export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implements CouchDBGcManagement {
     declare env: LiveSyncCouchDBReplicatorEnv;
+
+    readonly couchDBGC: CouchDBGCProviderCapabilities = {
+        management: this,
+        deviceManagement: this,
+        deviceSyncSummary: this,
+        freshFetch: this,
+    };
 
     /**
      * Keep Continuous ownership visible before CouchDB has created its live
@@ -518,6 +753,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             if (result instanceof UnsupportedEncryptedDocumentFormatError) {
                 return replicationFailed(result);
             }
+            if (result !== true && result.blockedByGC) {
+                return replicationFailed(result.blockedByGC);
+            }
             return outcomeFromFiniteOpenReplication(result === true, centralCompatibilityRecoveryHint(decision));
         } catch (error) {
             return replicationFailed(error, centralCompatibilityRecoveryHint(decision));
@@ -657,7 +895,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        gcControlRevision?: string | null,
+        gcControlChangeNotification?: Promise<GCControlChangeNotification>
     ): Promise<SyncProcessingResult> {
         const outcome = await this.runSyncTransfer(
             syncHandler,
@@ -666,7 +906,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             docArrivedOnStart,
             syncMode,
             retrying,
-            reportCancelledAsDone
+            reportCancelledAsDone,
+            gcControlRevision,
+            gcControlChangeNotification
         );
         return outcome instanceof UnsupportedEncryptedDocumentFormatError ? outcome : outcome.action;
     }
@@ -688,7 +930,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        gcControlRevision?: string | null,
+        gcControlChangeNotification?: Promise<GCControlChangeNotification>
     ): Promise<SyncTransferResult> {
         const databaseOwner = this.env.services.database?.localDatabaseDirect;
         const controller = new AbortController();
@@ -707,7 +951,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 this.updateInfo();
             }
         );
-        const gen = genReplication(syncHandler, controller.signal, this.log.bind(this));
+        const gen = genReplication(
+            syncHandler,
+            controller.signal,
+            this.log.bind(this),
+            typeof gcControlRevision === "string",
+            gcControlChangeNotification
+        );
+        let pauseReported = false;
         try {
             for await (const [type, e] of gen) {
                 // Pacing replication.
@@ -723,6 +974,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         if ("direction" in e) {
                             if (e.direction == "pull") {
                                 this.lastSyncPullSeq = Number(`${e.change.last_seq}`.split("-")[0]);
+                                if (receivedGCControlChange(gcControlRevision, e.change.docs)) {
+                                    return await stopForGCReadmission(syncHandler);
+                                }
                             } else {
                                 this.lastSyncPushSeq = Number(`${e.change.last_seq}`.split("-")[0]);
                             }
@@ -730,6 +984,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         } else {
                             if (syncMode == "pullOnly") {
                                 this.lastSyncPullSeq = Number(`${e.last_seq}`.split("-")[0]);
+                                if (receivedGCControlChange(gcControlRevision, e.docs)) {
+                                    return await stopForGCReadmission(syncHandler);
+                                }
                                 await this.replicationChangeDetected(
                                     { direction: "pull", change: e },
                                     showResult,
@@ -765,7 +1022,24 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     case "denied":
                         this.replicationDenied(e);
                         return { action: "FAILED" };
+                    case "gc-control-watch-error": {
+                        syncHandler.cancel();
+                        await syncHandler;
+                        this.syncStatus = "ERRORED";
+                        this.updateInfo();
+                        this.log(
+                            "The CouchDB garbage-collection control could not be monitored during push.",
+                            LOG_LEVEL_NOTICE,
+                            "sync"
+                        );
+                        this.log(e, LOG_LEVEL_VERBOSE);
+                        return { action: "FAILED", networkFailure: getReplicationNetworkFailure(e) };
+                    }
                     case "error": {
+                        const gc = this.settleChangedGcAdmission(e);
+                        if (gc) {
+                            return gc;
+                        }
                         const unsupportedFormat = UnsupportedEncryptedDocumentFormatError.findIn(e);
                         this.replicationErrored(unsupportedFormat ?? e, databaseOwner);
                         // The host needs the format rejection to guide recovery.
@@ -791,8 +1065,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         return { action: "FAILED", networkFailure };
                     }
                     case "paused":
-                        this.replicationPaused();
+                        if (!pauseReported) {
+                            this.replicationPaused();
+                            pauseReported = true;
+                        }
                         break;
+                    case "reconnect":
+                        // Stop before PouchDB's scheduled retry issues another request; the outer retry re-admits GC.
+                        if (!pauseReported) {
+                            this.replicationPaused();
+                            pauseReported = true;
+                        }
+                        return await stopForGCReadmission(syncHandler);
                     case "finally":
                         break;
                     default:
@@ -806,6 +1090,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             }
             return { action: "CANCELLED" };
         } catch (ex) {
+            const gc = this.settleChangedGcAdmission(ex);
+            if (gc) {
+                return gc;
+            }
             const unsupportedFormat = UnsupportedEncryptedDocumentFormatError.findIn(ex);
             if (unsupportedFormat || isUnencryptedContentRejectedError(ex)) {
                 this.replicationErrored(unsupportedFormat ?? ex, databaseOwner);
@@ -820,6 +1108,16 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             controller.abort();
             if (this.controller === controller) this.controller = undefined;
         }
+    }
+
+    private settleChangedGcAdmission(error: unknown): SyncTransferResult | undefined {
+        if (!(error instanceof Error && error.cause instanceof GcAdmissionChangedError)) {
+            return undefined;
+        }
+        this.syncStatus = "ERRORED";
+        this.updateInfo();
+        this.log(error.cause.message, LOG_LEVEL_INFO, "sync");
+        return { action: this.continuousPhase === "continuous" ? "NEED_RESURRECT" : "FAILED" };
     }
 
     getEmptyMaxEntry(remoteID: number) {
@@ -919,6 +1217,78 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         const remoteID = (remoteMilestone as { created?: number })?.created ?? 0;
         const localOwner = this.env.services.database.localDatabase;
         const localDB = localOwner.localDatabase;
+        const gcRemote = remoteDB as IdentifiedDatabase & { type?: () => string };
+        type ManualGcChunkSendAdmission = {
+            binding: GcLocalBinding;
+            controlRevision: string | null;
+            deviceIds: readonly string[];
+            completedGeneration: number | undefined;
+            deferredChunkIds: ReadonlySet<string>;
+        };
+        let gcChunkSendAdmission: ManualGcChunkSendAdmission | undefined;
+        if (gcRemote.type?.() === "http") {
+            const options = {
+                mode: "knownEnrolments",
+                compatibility: { setting },
+            } satisfies GCConnectionAdmissionOptions;
+            let admission = await this.readGcAdmission(localOwner, localDB, gcRemote, options);
+            let state = await this.readLocalDatabase(localOwner, (pouch) =>
+                readGcLocalState(pouch, admission.binding)
+            );
+            const plan = planGcGeneration(admission.authority, admission.binding, state);
+            if (plan.kind === "catch-up") {
+                throw new Error(
+                    "The local CouchDB garbage collection position must catch up before manual Chunk sending."
+                );
+            }
+            if (admission.authority.gc !== undefined && plan.kind === "baseline") {
+                state = await this.readLocalDatabase(localOwner, (pouch) =>
+                    writeGcLocalState(pouch, admission.binding, state, { lastAppliedGC: 0, rechecks: new Map() })
+                );
+                const confirmed = await this.readGcAdmission(localOwner, localDB, gcRemote, options);
+                if (
+                    !sameGcLocalBinding(confirmed.binding, admission.binding) ||
+                    confirmed.authority.revision !== admission.authority.revision ||
+                    confirmed.authority.gc?.state !== "open" ||
+                    confirmed.authority.gc.completedGeneration !== 0 ||
+                    JSON.stringify([...confirmed.authority.deviceIds].sort()) !==
+                        JSON.stringify([...admission.authority.deviceIds].sort())
+                ) {
+                    throw new Error(
+                        "The CouchDB garbage collection control changed while establishing the manual Chunk baseline."
+                    );
+                }
+                admission = confirmed;
+            }
+            gcChunkSendAdmission = {
+                binding: admission.binding,
+                controlRevision: admission.authority.revision,
+                deviceIds: [...admission.authority.deviceIds].sort(),
+                completedGeneration: admission.authority.gc?.completedGeneration,
+                deferredChunkIds: new Set(state ? state.rechecks.keys() : []),
+            };
+        }
+        const checkManualGcChunkSendBoundary = async () => {
+            if (!gcChunkSendAdmission) {
+                return;
+            }
+            const current = await this.readGcAdmission(localOwner, localDB, gcRemote, {
+                mode: "knownEnrolments",
+                compatibility: { setting },
+            });
+            if (
+                !sameGcLocalBinding(current.binding, gcChunkSendAdmission.binding) ||
+                current.authority.revision !== gcChunkSendAdmission.controlRevision ||
+                JSON.stringify([...current.authority.deviceIds].sort()) !==
+                    JSON.stringify(gcChunkSendAdmission.deviceIds) ||
+                (gcChunkSendAdmission.completedGeneration === undefined
+                    ? current.authority.gc !== undefined
+                    : current.authority.gc?.state !== "open" ||
+                      current.authority.gc.completedGeneration !== gcChunkSendAdmission.completedGeneration)
+            ) {
+                throw new Error("The CouchDB garbage collection control changed during manual Chunk sending.");
+            }
+        };
         const te = new TextEncoder();
         this.log(
             this.translate("liveSyncReplicator.checkingLastSyncPoint"),
@@ -959,8 +1329,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             const remoteDocMap = Object.fromEntries(
                 remoteDocs.rows.map((e) => [e.key, "error" in e ? e.error : e.value])
             );
-            const sendDocs = checkDocs.filter((e) => remoteDocMap[e.id] == "not_found");
+            const missingDocs = checkDocs.filter((e) => remoteDocMap[e.id] == "not_found");
+            const deferredDocs = missingDocs.filter((e) => gcChunkSendAdmission?.deferredChunkIds.has(e.id));
+            const sendDocs = missingDocs.filter((e) => !gcChunkSendAdmission?.deferredChunkIds.has(e.id));
             const sentDocs = checkDocs.filter((e) => remoteDocMap[e.id] != "not_found");
+            deferredDocs.forEach((e) => (sentMap[e.seq] = false));
             sendDocs.forEach((e) => (sentMap[e.seq] = false));
             sentDocs.forEach((e) => (sentMap[e.seq] = true));
             const sendDocsMap = Object.fromEntries(sendDocs.map((e) => [e.id, e.seq]));
@@ -996,6 +1369,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 "send"
             );
             try {
+                await checkManualGcChunkSendBoundary();
                 const uploadBulkDocTasks = bulkDocs.map((e) => preprocessOutgoing(e));
                 const uploadBulkDocs = (await Promise.all(uploadBulkDocTasks)) as EntryLeaf[];
                 await remoteDB.bulkDocs(uploadBulkDocs, { new_edits: false });
@@ -1112,11 +1486,29 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         syncMode: "sync" | "pullOnly" | "pushOnly",
         ignoreCleanLock = false,
         recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder,
-        cancellationRequested: () => boolean = () => false
+        cancellationRequested: () => boolean = () => false,
+        freshFetch?: CouchDBGcFreshFetchScope
     ): Promise<OneShotReplicationExecution> {
-        if (cancellationRequested()) {
+        if (cancellationRequested() || (freshFetch && syncMode !== "pullOnly")) {
             return COUCHDB_REPLICATION_FAILED;
         }
+        const retryWithSmallerBatches = (failure?: ContinuousReplicationNetworkFailure): OneShotReplicationStep => {
+            const reducedSetting = this.reducedBatchSettings(setting, showResult);
+            if (!reducedSetting) {
+                return couchDBReplicationFailure(failure);
+            }
+            return () =>
+                this.runOneShotReplication(
+                    reducedSetting,
+                    showResult,
+                    true,
+                    syncMode,
+                    ignoreCleanLock,
+                    recordCompatibilityDecision,
+                    cancellationRequested,
+                    freshFetch
+                );
+        };
         let ownsSharedAttempt = false;
         let next: OneShotReplicationStep;
         try {
@@ -1148,7 +1540,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     false,
                     showResult,
                     ignoreCleanLock,
-                    recordCompatibilityDecision
+                    recordCompatibilityDecision,
+                    freshFetch
                 );
                 if ("status" in ret) {
                     if (!cancellationRequested()) {
@@ -1161,9 +1554,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     return ret;
                 }
                 const { db, syncOptionBase } = ret;
+                const gcSession = new AbortController();
+                let gcControlWatch: GCControlChangeWatch | undefined;
                 try {
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (!retrying) {
+                        this.originalSetting = setting;
                     }
                     this.maxPullSeq = Number(`${ret.info.update_seq}`.split("-")[0]);
                     this.maxPushSeq = Number(
@@ -1174,6 +1572,46 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
+                    const gc = freshFetch
+                        ? await this.prepareCouchDBGcFreshFetch(
+                              setting, localOwner, localDB, db, freshFetch, gcSession.signal
+                          )
+                        : await this.prepareGcTransfer(
+                              setting,
+                              localOwner,
+                              localDB,
+                              db,
+                              {
+                                  signal: gcSession.signal,
+                                  cancellationRequested,
+                                  pullForGC:
+                                      syncMode === "pushOnly"
+                                          ? undefined
+                                          : (controlRevision) =>
+                                                this.pullForGCTransition(
+                                                    localDB,
+                                                    db,
+                                                    syncOptionBase,
+                                                    showResult && syncMode === "pullOnly",
+                                                    controlRevision
+                                                ),
+                              }
+                          );
+                    if ("status" in gc) {
+                        return gc;
+                    }
+                    if (cancellationRequested()) {
+                        return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (syncMode === "pullOnly" && gc.pullCompleted) {
+                        await this.notifyFiniteReplicationCompleted();
+                        return true;
+                    }
+                    const push = syncMode === "pullOnly" ? {} : await this.readGCPushOptions(localOwner, gc.remoteId);
+                    if (syncMode === "pushOnly" && typeof gc.controlRevision === "string") {
+                        // Seed before GC admission above, then observe only later control revisions on this connection.
+                        gcControlWatch = watchGCControlChanges(db, ret.info.update_seq, gc.controlRevision);
+                    }
                     if (showResult) {
                         this.log(this.translate("liveSyncReplicator.checkingLastSyncPoint"), LOG_LEVEL_NOTICE, "sync");
                     }
@@ -1181,24 +1619,20 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
-                    if (!retrying) {
-                        // If initial replication, save setting to rollback
-                        this.originalSetting = setting;
-                    }
                     this.abortController();
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
                     const syncHandler: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc> =
                         syncMode == "sync"
-                            ? localDB.sync(db, { ...syncOptionBase })
+                            ? localDB.sync(gc.target, { ...syncOptionBase, push: { ...syncOptionBase.push, ...push } })
                             : syncMode == "pullOnly"
-                              ? localDB.replicate.from(db, {
+                              ? localDB.replicate.from(gc.target, {
                                     ...syncOptionBase,
                                     ...(setting.readChunksOnline ? selectorOnDemandPull : {}),
                                 })
                               : syncMode == "pushOnly"
-                                ? localDB.replicate.to(db, { ...syncOptionBase })
+                                ? localDB.replicate.to(gc.target, { ...syncOptionBase, ...push })
                                 : (undefined as never);
                     const syncResult = await this.processSyncWithOutcome(
                         syncHandler,
@@ -1207,7 +1641,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         docArrivedOnStart,
                         syncMode,
                         retrying,
-                        false
+                        false,
+                        gc.controlRevision,
+                        gcControlWatch?.notification
                     );
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
@@ -1216,6 +1652,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         return syncResult;
                     }
                     if (syncResult.action === "DONE") {
+                        await gc.checkFreshFetch?.();
                         if (syncMode !== "pushOnly") {
                             await this.notifyFiniteReplicationCompleted();
                         }
@@ -1237,41 +1674,19 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                                 syncMode,
                                 ignoreCleanLock,
                                 recordCompatibilityDecision,
-                                cancellationRequested
+                                cancellationRequested,
+                                freshFetch
                             );
                     }
                     if (syncResult.action === "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return couchDBReplicationFailure(syncResult.networkFailure);
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () =>
-                                await this.runOneShotReplication(
-                                    tempSetting,
-                                    showResult,
-                                    true,
-                                    syncMode,
-                                    ignoreCleanLock,
-                                    recordCompatibilityDecision,
-                                    cancellationRequested
-                                );
-                        }
+                        return retryWithSmallerBatches(syncResult.networkFailure);
                     }
                     return COUCHDB_REPLICATION_FAILED;
                 } finally {
+                    if (gcControlWatch) {
+                        await gcControlWatch.close();
+                    }
+                    gcSession.abort();
                     await this.closeRemoteConnection(ret);
                 }
             });
@@ -1279,12 +1694,41 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             if (!ownsSharedAttempt) {
                 return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
             }
-            throw error;
+            if (error instanceof GCTransitionPullRetry) {
+                next = retryWithSmallerBatches(error.networkFailure);
+            } else if (error instanceof UnsupportedEncryptedDocumentFormatError) {
+                return error;
+            } else if (error instanceof CouchDBGCTransferBlockedError) {
+                this.log(error.message, LOG_LEVEL_NOTICE, "sync");
+                return couchDBReplicationFailureFromError(error);
+            } else {
+                throw error;
+            }
         }
         if (!ownsSharedAttempt) {
             return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
         }
         return typeof next === "function" ? await next() : next;
+    }
+
+    /** Use the same batch reduction for ordinary transfers and Pulls that apply a GC generation. */
+    private reducedBatchSettings(setting: RemoteDBSettings, showResult: boolean): RemoteDBSettings | undefined {
+        const reduced: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
+        reduced.batch_size = Math.ceil(reduced.batch_size / 2) + 2;
+        reduced.batches_limit = Math.ceil(reduced.batches_limit / 2) + 2;
+        const level = showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO;
+        if (reduced.batch_size <= 5 && reduced.batches_limit <= 5) {
+            this.log(this.translate("liveSyncReplicator.cantReplicateLowerValue"), level);
+            return undefined;
+        }
+        this.log(
+            this.translate("liveSyncReplicator.retryLowerBatchSize", {
+                batch_size: reduced.batch_size.toString(),
+                batches_limit: reduced.batches_limit.toString(),
+            }),
+            level
+        );
+        return reduced;
     }
 
     private async prepareOneShotSecuritySeed(
@@ -1303,21 +1747,23 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         skipCheck: boolean,
         showResult: boolean,
         ignoreCleanLock: boolean,
-        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder
+        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder,
+        freshFetch?: CouchDBGcFreshFetchScope
     ) {
+        const connect = (...args: Parameters<LiveSyncCouchDBReplicator["checkReplicationConnectivity"]>) => {
+            if (!freshFetch) {
+                return this.checkReplicationConnectivityWithOutcome(...args);
+            }
+            const [config, keepAlive, skip, show, ignore, options, record] = args;
+            return this.openReplicationConnection(config, keepAlive, skip, show, ignore, options, record, freshFetch);
+        };
         // The native request adapter does not expose transport cancellation.
         // Keep its existing behaviour until the host can honour AbortSignal.
         if (setting.useRequestAPI) {
             if (!recordCompatibilityDecision) {
-                return await this.checkReplicationConnectivityWithOutcome(
-                    setting,
-                    false,
-                    skipCheck,
-                    showResult,
-                    ignoreCleanLock
-                );
+                return await connect(setting, false, skipCheck, showResult, ignoreCleanLock);
             }
-            return await this.checkReplicationConnectivityWithOutcome(
+            return await connect(
                 setting,
                 false,
                 skipCheck,
@@ -1335,7 +1781,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             timeoutMs
         );
         try {
-            return await this.checkReplicationConnectivityWithOutcome(
+            return await connect(
                 setting,
                 false,
                 skipCheck,
@@ -1457,7 +1903,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         showResult: boolean,
         ignoreCleanLock = false,
         connectionOptions?: RemoteConnectionOpenOptions,
-        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder
+        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder,
+        freshFetch?: CouchDBGcFreshFetchScope
     ): Promise<CouchDBReplicationConnection | CouchDBReplicationFailure> {
         recordCompatibilityDecision?.(CENTRAL_COMPATIBILITY_NOT_ASSESSED);
         if (setting.versionUpFlash != "") {
@@ -1553,16 +2000,46 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 } satisfies DeviceInfo;
 
                 let tweakAssessment: TweakAssessment | undefined;
-                const ensure = await ensureDatabaseIsCompatible(
-                    dbRet.db,
-                    setting,
-                    this.nodeid,
-                    currentVersionRange,
-                    info,
-                    (assessment) => {
-                        tweakAssessment = assessment;
+                const recordAssessment = (assessment: TweakAssessment) => {
+                    tweakAssessment = assessment;
+                };
+                let ensure;
+                if (freshFetch) {
+                    const localOwner = this.database;
+                    const remote = dbRet.db as IdentifiedDatabase;
+                    await this.checkCouchDBGcFreshFetch(
+                        setting, localOwner, localOwner.localDatabase, remote, freshFetch
+                    );
+                    ensure = await ensureRemoteIsCompatible(
+                        await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID),
+                        setting,
+                        freshFetch.binding.deviceId,
+                        currentVersionRange,
+                        info,
+                        async () => {},
+                        recordAssessment
+                    );
+                } else {
+                    const deviceId = this.nodeid;
+                    try {
+                        ensure = await ensureDatabaseIsCompatible(
+                            dbRet.db,
+                            setting,
+                            deviceId,
+                            currentVersionRange,
+                            info,
+                            recordAssessment,
+                            (registeringDevice) =>
+                                this.checkCouchDBGCBeforeMilestoneWrite(setting, dbRet.db, deviceId, registeringDevice)
+                        );
+                    } catch (error) {
+                        if (error instanceof GcAdmissionChangedError || error instanceof CouchDBGCTransferBlockedError) {
+                            this.log(error, LOG_LEVEL_NOTICE, "sync");
+                            return couchDBReplicationFailureFromError(error);
+                        }
+                        throw error;
                     }
-                );
+                }
                 if (ensure == "INCOMPATIBLE") {
                     recordCompatibilityDecision?.(
                         centralCompatibilityRejected(CENTRAL_COMPATIBILITY_REJECTION_REASONS.INCOMPATIBLE_VERSION)
@@ -1756,6 +2233,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         retrying: boolean,
         settleStart?: SettleContinuousStart
     ): Promise<ContinuousExecution> {
+        const retryWithSmallerBatches = (failure?: ContinuousReplicationNetworkFailure): ContinuousStep => {
+            const reducedSetting = this.reducedBatchSettings(setting, showResult);
+            if (!reducedSetting) {
+                return couchDBReplicationFailure(failure);
+            }
+            return async () => {
+                if (this.continuousStopRequested) {
+                    return COUCHDB_REPLICATION_FAILED;
+                }
+                return await this.runContinuousReplication(reducedSetting, showResult, true, settleStart);
+            };
+        };
         let ownsSharedAttempt = false;
         const shared = shareRunningResult("continuousReplication", async (): Promise<ContinuousStep> => {
             ownsSharedAttempt = true;
@@ -1787,8 +2276,31 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     }
                     return ret;
                 }
-                const { db, syncOption } = ret;
+                const { db, syncOption, syncOptionBase } = ret;
+                const gcSession = new AbortController();
                 try {
+                    if (this.continuousStopRequested) {
+                        return COUCHDB_REPLICATION_FAILED;
+                    }
+                    if (!retrying) {
+                        this.originalSetting = setting;
+                    }
+                    const gc = await this.prepareGcTransfer(
+                        setting,
+                        localOwner,
+                        localDB,
+                        db,
+                        {
+                            signal: gcSession.signal,
+                            cancellationRequested: () => this.continuousStopRequested,
+                            pullForGC: (controlRevision) =>
+                                this.pullForGCTransition(localDB, db, syncOptionBase, false, controlRevision),
+                        }
+                    );
+                    if ("status" in gc) {
+                        return gc;
+                    }
+                    const push = await this.readGCPushOptions(localOwner, gc.remoteId);
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
@@ -1808,16 +2320,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
-                    if (!retrying) {
-                        //TODO if successfully saved, roll back org setting.
-                        this.originalSetting = setting;
-                    }
                     this.abortController();
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
-                    const syncHandler = localDB.sync<EntryDoc>(db, {
+                    const syncHandler = localDB.sync<EntryDoc>(gc.target, {
                         ...syncOption,
+                        push: { ...syncOption.push, ...push },
                     });
                     settleStart?.({ status: "started" });
                     const syncMode = "sync";
@@ -1827,7 +2336,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         docSentOnStart,
                         docArrivedOnStart,
                         syncMode,
-                        retrying
+                        retrying,
+                        true,
+                        gc.controlRevision
                     );
 
                     if (this.continuousStopRequested) {
@@ -1849,32 +2360,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         };
                     }
                     if (syncResult == "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return COUCHDB_REPLICATION_FAILED;
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () => {
-                                if (this.continuousStopRequested) {
-                                    return COUCHDB_REPLICATION_FAILED;
-                                }
-                                return await this.runContinuousReplication(tempSetting, showResult, true);
-                            };
-                        }
+                        return retryWithSmallerBatches();
                     }
                 } finally {
+                    gcSession.abort();
                     await this.closeRemoteConnection(ret);
                 }
             }
@@ -1889,7 +2378,15 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         if (!ownsSharedAttempt) {
             return COUCHDB_REPLICATION_FAILED;
         }
-        const next = await shared;
+        let next: ContinuousStep;
+        try {
+            next = await shared;
+        } catch (error) {
+            if (!(error instanceof GCTransitionPullRetry)) {
+                throw error;
+            }
+            next = retryWithSmallerBatches(error.networkFailure);
+        }
         return typeof next === "function" ? await next() : next;
     }
 
@@ -2141,25 +2638,45 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         return (await this.openOwnedConnection<T>(settings, performSetup)).db;
     }
 
+    private createVaultRemoteLocalDocuments(settings: RemoteDBSettings, db: PouchDB.Database<DatabaseEntry>) {
+        return createVaultRemoteLocalDocuments(db, settings, async () => {
+            // The default local-document format bootstraps encryption. This read never provisions a Seed.
+            const parameters = await this.fetchRemoteDocument(settings, DOCID_SYNC_PARAMETERS, db);
+            if (!parameters || !("pbkdf2salt" in parameters) || typeof parameters.pbkdf2salt !== "string") {
+                throw new Error("The Security Seed is unavailable for remote local documents.");
+            }
+            const seed = base64ToArrayBufferInternalBrowser(parameters.pbkdf2salt);
+            if (seed.byteLength !== SECURITY_SEED_BYTES) {
+                throw new Error("The Security Seed is invalid for remote local documents.");
+            }
+            return new Uint8Array(seed);
+        });
+    }
+
     /**
      * Fetch a document from the remote database directly.
      * @param settings RemoteDBSettings for the connection.
      * @param id Document ID to fetch.
-     * @param db Optional PouchDB instance to use. If provided, it will use this instance instead of creating a new connection (then settings will be ignored).
+     * @param db Optional PouchDB instance to use instead of opening a connection.
+     * @param options Follow the Vault's encryption settings for local documents when requested.
      * @returns The fetched document or false if the document does not exist.
      * @throws {Error} Other errors that may occur during the fetch operation.
      */
     async fetchRemoteDocument<T extends DatabaseEntry>(
         settings: RemoteDBSettings,
         id: string,
-        db?: PouchDB.Database<T>
+        db?: PouchDB.Database<T>,
+        options?: RemoteDocumentOptions
     ): Promise<T | false> {
         const connection = db === undefined ? await this.openOwnedConnection<T>(settings) : undefined;
         const connDB = db ?? connection!.db;
         try {
+            if (options?.followVaultEncryption) {
+                return (await this.createVaultRemoteLocalDocuments(settings, connDB).read<T>(id)) ?? false;
+            }
             return await connDB.get(id);
         } catch (ex: unknown) {
-            if (ex && (ex as { status?: number }).status == 404) {
+            if (!options?.followVaultEncryption && isErrorOfMissingDoc(ex)) {
                 return false;
             }
             throw ex;
@@ -2170,23 +2687,29 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         }
     }
     /**
-     * Puts a document to the remote database directly
+     * Put a document to the remote database directly.
      * @param settings RemoteDBSettings for the connection.
      * @param doc Document to put.
-     * @param db Optional PouchDB instance to use. If provided, it will use this instance instead of creating a new connection (then settings will be ignored).
-     * @returns Response from the remote database or false if an error occurred.
+     * @param db Optional PouchDB instance to use instead of opening a connection.
+     * @param options Follow the Vault's encryption settings for local documents when requested.
+     * @returns Response from the remote database.
      * @throws {Error} If the document could not be put.
      */
     async putRemoteDocument<T extends DatabaseEntry>(
         settings: RemoteDBSettings,
         doc: T,
-        db?: PouchDB.Database<T>
+        db?: PouchDB.Database<T>,
+        options?: RemoteDocumentOptions
     ): Promise<PouchDB.Core.Response> {
-        // The `putRemoteDocument` function may be called to update the salt,
-        // so we cannot skip the setup phase.
-        const connection = db === undefined ? await this.openOwnedConnection<T>(settings, true) : undefined;
+        // The default path also writes synchronisation parameters during remote setup.
+        const connection =
+            db === undefined ? await this.openOwnedConnection<T>(settings, !options?.followVaultEncryption) : undefined;
         const connDB = db ?? connection!.db;
         try {
+            if (options?.followVaultEncryption) {
+                const prepared = await this.createVaultRemoteLocalDocuments(settings, connDB).prepare(doc);
+                return await prepared.write();
+            }
             return await connDB.put(doc);
         } finally {
             if (connection) {
@@ -2453,6 +2976,699 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             throw new Error("The local node identity is unavailable.");
         }
         return nodeId;
+    }
+
+    private async readGcAdmission(
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        remote: IdentifiedDatabase,
+        { mode = "strict", controlRows, compatibility }: GCConnectionAdmissionOptions = {}
+    ) {
+        const [milestone, remoteDatabaseId, databaseId, node, rows] = await Promise.all([
+            remote.get<EntryMilestoneInfo>(MILESTONE_DOCID),
+            remote.id(),
+            this.readLocalDatabase(localOwner, (pouch) => (pouch as IdentifiedDatabase).id()),
+            this.readLocalDatabase(localOwner, (pouch) => pouch.get<EntryNodeInfo>(NODEINFO_DOCID)),
+            controlRows ?? readGcControlRows(remote),
+        ]);
+        if (
+            this.rawDatabase !== local ||
+            !isPositiveSafeInteger(milestone.created) ||
+            !databaseId ||
+            !remoteDatabaseId ||
+            !node.nodeid
+        ) {
+            throw new Error("The CouchDB garbage collection binding could not be verified.");
+        }
+        const binding: GcLocalBinding = {
+            remoteId: remoteSummaryInstanceId(remoteDatabaseId, milestone.created),
+            deviceId: node.nodeid,
+            databaseId,
+        };
+        const deviceIds = agreementMilestoneDeviceIds(milestone);
+        const authority = projectGcAuthority(rows, binding, deviceIds, mode);
+        if (compatibility) {
+            requireCouchDBGCFullPull(
+                compatibility.setting,
+                compatibility.gcOperation === true || authority.gc !== undefined
+            );
+            if (mode !== "freshFetchDiscovery") {
+                requireCouchDBGCPhysicalBinding(
+                    await this.readLocalDatabase(localOwner, readPhysicalGCPosition),
+                    binding.remoteId
+                );
+            }
+        }
+        const forFreshFetch = mode === "freshFetch" || mode === "freshFetchDiscovery";
+        if (forFreshFetch && authority.gc && milestone.locked !== false) {
+            throw new Error("The CouchDB database is locked for Fetch.");
+        }
+        return { binding, authority, deviceIds };
+    }
+
+    private async checkCouchDBGCBeforeMilestoneWrite(
+        setting: RemoteDBSettings,
+        db: PouchDB.Database<EntryDoc>,
+        deviceId: string,
+        registeringDevice: boolean
+    ): Promise<void> {
+        const remote = db as IdentifiedDatabase & { type?: () => string };
+        if (remote.type?.() !== "http") {
+            return;
+        }
+        try {
+            const localOwner = this.database;
+            const rows = await readGcControlRows(remote);
+            if (isMissingDeviceAgreementControl(rows)) {
+                requireCouchDBGCPhysicalBinding(await this.readLocalDatabase(localOwner, readPhysicalGCPosition));
+                return;
+            }
+            const { authority, binding } = await this.readGcAdmission(
+                localOwner,
+                localOwner.localDatabase,
+                remote,
+                { mode: "knownEnrolments", controlRows: rows, compatibility: { setting } }
+            );
+            if (
+                registeringDevice &&
+                (binding.deviceId !== deviceId ||
+                    !authority.members?.some(
+                        (member) => member.deviceId === deviceId && member.databaseId === binding.databaseId
+                    ))
+            ) {
+                throw new Error("The local CouchDB garbage collection enrolment could not be verified.");
+            }
+        } catch (cause) {
+            if (cause instanceof CouchDBGCTransferBlockedError) {
+                throw cause;
+            }
+            throw new GcAdmissionChangedError(
+                "The CouchDB garbage collection device registration could not be verified.",
+                {
+                    cause,
+                }
+            );
+        }
+    }
+
+    private async readGCPushOptions(
+        localOwner: LiveSyncLocalDB,
+        remoteId?: string
+    ): Promise<Pick<PouchDB.Replication.ReplicateOptions, "filter">> {
+        if (!remoteId) {
+            return {};
+        }
+        const rows = await this.readLocalDatabase(localOwner, readGcControlRows);
+        return requiresGCControlPushFilter(rows, remoteId) ? { filter: excludesGCControl } : {};
+    }
+
+    private async checkCouchDBGcFreshFetch(
+        setting: RemoteDBSettings,
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        remote: IdentifiedDatabase,
+        scope: CouchDBGcFreshFetchScope
+    ): Promise<string | null> {
+        try {
+            const { authority, binding } = await this.readGcAdmission(localOwner, local, remote, {
+                mode: "freshFetch",
+                compatibility: { setting },
+            });
+            const state = checkGcFreshFetchScope(getGcFreshFetchState(binding, authority), scope);
+            if (state.membership !== "new") {
+                throw new Error("An explicit CouchDB Fetch requires a new local database and node ID.");
+            }
+            return authority.revision;
+        } catch (cause) {
+            if (cause instanceof CouchDBGCTransferBlockedError) {
+                throw cause;
+            }
+            throw new GcAdmissionChangedError("The CouchDB garbage collection Fetch admission could not be verified.", {
+                cause,
+            });
+        }
+    }
+
+    private async prepareCouchDBGcFreshFetch(
+        setting: RemoteDBSettings,
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        remote: PouchDB.Database<EntryDoc>,
+        scope: CouchDBGcFreshFetchScope,
+        signal: AbortSignal
+    ): Promise<PreparedGcTransfer> {
+        const checkFreshFetch = async () => {
+            signal.throwIfAborted();
+            const revision = await this.checkCouchDBGcFreshFetch(
+                setting,
+                localOwner,
+                local,
+                remote as IdentifiedDatabase,
+                scope
+            );
+            signal.throwIfAborted();
+            return revision;
+        };
+        const controlRevision = await checkFreshFetch();
+        await this.reserveFreshGCPosition(localOwner, local, scope);
+        return { controlRevision, target: remote, checkFreshFetch };
+    }
+
+    private async reserveFreshGCPosition(
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        { binding, completedGeneration }: CouchDBGcFreshFetchScope
+    ): Promise<void> {
+        if (completedGeneration === 0) {
+            return;
+        }
+        await localOwner.managers.entryManager.withGCTransition(async () => {
+            const [databaseId, node] = await this.readLocalDatabase(localOwner, (pouch) =>
+                Promise.all([(pouch as IdentifiedDatabase).id(), pouch.get<EntryNodeInfo>(NODEINFO_DOCID)])
+            );
+            if (this.rawDatabase !== local || databaseId !== binding.databaseId || node.nodeid !== binding.deviceId) {
+                throw new GcAdmissionChangedError("The local database changed before Coordinated GC Fetch.");
+            }
+            const existing = await this.readLocalDatabase(localOwner, (pouch) => readGcLocalState(pouch, binding));
+            await reserveGCGeneration(local, binding, existing, completedGeneration);
+        });
+    }
+
+    private async prepareGcTransfer(
+        setting: RemoteDBSettings,
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        db: PouchDB.Database<EntryDoc>,
+        {
+            signal,
+            cancellationRequested,
+            pullForGC,
+        }: {
+            signal: AbortSignal;
+            cancellationRequested: () => boolean;
+            pullForGC?: (controlRevision: string | null) => Promise<void>;
+        }
+    ): Promise<PreparedGcTransfer | CouchDBReplicationFailure> {
+        const remote = db as IdentifiedDatabase & { type?: () => string };
+        if (remote.type?.() !== "http") {
+            return { target: db };
+        }
+        const checkActive = () => {
+            if (signal.aborted || cancellationRequested() || this.rawDatabase !== local) {
+                throw new Error("The CouchDB garbage collection transfer has stopped.");
+            }
+        };
+        try {
+            const resultPages = this.createVaultRemoteLocalDocuments(setting, remote);
+            const withSameManagementBinding = <T>(binding: GcLocalBinding, use: (context: CouchDBGcContext) => Promise<T>) =>
+                this.withCouchDBGcManagement(setting, signal, (context) => {
+                    checkActive();
+                    if (!sameGcLocalBinding(context.binding, binding)) {
+                        throw new GcAdmissionChangedError("The CouchDB garbage collection binding has changed.");
+                    }
+                    return use({
+                        ...context,
+                        checkActive: () => {
+                            checkActive();
+                            context.checkActive();
+                        },
+                    });
+                });
+            const prepared = await prepareGcTransfer(
+                setting,
+                {
+                    db: local,
+                    read: (operation) => this.readLocalDatabase(localOwner, operation),
+                    get managers() {
+                        return localOwner.managers;
+                    },
+                },
+                remote,
+                {
+                    readLocalMergeSettings: () => this.env.services.setting?.currentSettings() ?? setting,
+                    readAdmission: () =>
+                        this.readGcAdmission(localOwner, local, remote, {
+                            mode: "knownEnrolments",
+                            compatibility: { setting },
+                        }),
+                    resultPages,
+                    serviceRepairs: async (binding) => {
+                        const retained = await this.readLocalDatabase(localOwner, (pouch) =>
+                            createGcCollectorRecoveryStore(
+                                pouch,
+                                binding,
+                                createGcChunkVerifier(setting, localOwner.managers.hashManager)
+                            ).read()
+                        );
+                        if (!retained) {
+                            return false;
+                        }
+                        await withSameManagementBinding(binding, (context) => serviceCouchDBGcRepairs(context));
+                        return true;
+                    },
+                    requestRepair: (binding, deletion) =>
+                        withSameManagementBinding(binding, (context) => requestCouchDBGcChunkRepair(context, deletion)),
+                    checkActive,
+                    withP2PPausedForGC: (operation) => withP2PPausedForGC(this.env.services.replication, operation),
+                    withLocalGCTransition: (operation) =>
+                        localOwner.managers.entryManager.withGCTransition(operation),
+                    pullForGC,
+                }
+            );
+            if (prepared.applied) {
+                this.notifyCouchDBGcApplied(prepared.applied);
+            }
+            return prepared;
+        } catch (error) {
+            if (error instanceof UnsupportedEncryptedDocumentFormatError || error instanceof GCTransitionPullRetry) {
+                throw error;
+            }
+            if (!signal.aborted && !cancellationRequested()) {
+                this.log(error, LOG_LEVEL_NOTICE, "sync");
+            }
+            return couchDBReplicationFailureFromError(error);
+        }
+    }
+
+    /** Route the GC Pull through the same receive queue and checkpoint as ordinary replication. */
+    private async pullForGCTransition(
+        local: PouchDB.Database<EntryDoc>,
+        remote: PouchDB.Database<EntryDoc>,
+        syncOptions: PouchDB.Replication.SyncOptions,
+        showResult: boolean,
+        controlRevision: string | null
+    ): Promise<void> {
+        const pull = local.replicate.from(remote, syncOptions);
+        const result = await this.processSyncWithOutcome(
+            pull,
+            showResult,
+            this.docSent,
+            this.docArrived,
+            "pullOnly",
+            false,
+            false,
+            controlRevision
+        );
+        if (result instanceof UnsupportedEncryptedDocumentFormatError) {
+            throw result;
+        }
+        if (result.action === "NEED_RETRY") {
+            throw new GCTransitionPullRetry(result.networkFailure);
+        }
+        if (result.action === "DONE") {
+            const completion = await pull;
+            if (completion.status === "complete" && completion.doc_write_failures === 0) {
+                return;
+            }
+        }
+        const message = "The Pull required to apply the Coordinated GC generation did not complete.";
+        if ("networkFailure" in result && result.networkFailure) {
+            throw new ReplicationNetworkError(message, result.networkFailure);
+        }
+        throw new Error(message);
+    }
+
+    private notifyCouchDBGcApplied(position: GcLocalBinding & { lastAppliedGC: number }): void {
+        const notify = this.env.services.replication?.onCouchDBGcApplied;
+        if (notify) {
+            void Promise.resolve()
+                .then(() => notify(position))
+                .catch((error: unknown) => this.log(error, LOG_LEVEL_VERBOSE, "sync"));
+        }
+    }
+
+    private async withCouchDBGcManagement<T>(
+        setting: RemoteDBSettings,
+        signal: AbortSignal | undefined,
+        use: (context: CouchDBGcMembershipContext) => Promise<T>,
+        mode: Exclude<DeviceAgreementProjectionMode, "freshFetchDiscovery"> = "strict",
+        intent: "participate" | "inspect" = "participate"
+    ): Promise<T> {
+        const settings = { ...setting, acceptUnencryptedContent: false };
+        const options: GCConnectionAdmissionOptions = { mode };
+        if (intent !== "inspect") {
+            options.compatibility = { setting: settings, gcOperation: true };
+        }
+        const localOwner = this.database;
+        const local = localOwner.localDatabase;
+        const checkActive = () => {
+            signal?.throwIfAborted();
+            if (this.rawDatabase !== local) {
+                throw new Error("The collector's local database changed during CouchDB garbage collection.");
+            }
+        };
+        checkActive();
+        const connection = await this.openOwnedConnection<EntryDoc>(settings);
+        return await this.withRemoteConnection(connection, async (db) => {
+            const remote = db as IdentifiedDatabase & { type?: () => string };
+            if (remote.type?.() !== "http") {
+                throw new Error("CouchDB garbage collection requires a CouchDB connection.");
+            }
+            const { binding } = await this.readGcAdmission(localOwner, local, remote, options);
+            const readAuthority = async () => {
+                checkActive();
+                const current = await this.readGcAdmission(localOwner, local, remote, options);
+                if (!sameGcLocalBinding(current.binding, binding)) {
+                    throw new Error("The collector's database enrolment changed during CouchDB garbage collection.");
+                }
+                checkActive();
+                return current.authority;
+            };
+            const documents = this.createVaultRemoteLocalDocuments(settings, remote);
+            return await use({
+                binding,
+                local,
+                remote,
+                documents,
+                summaries: createDeviceSyncSummaryStore(documents, checkActive, async () => {
+                    await readAuthority();
+                }),
+                readAuthority,
+                readAppliedPosition: async () => {
+                    checkActive();
+                    const state = await this.readLocalDatabase(localOwner, (pouch) => readGcLocalState(pouch, binding));
+                    checkActive();
+                    return state?.lastAppliedGC ?? null;
+                },
+                ensureOwnMilestoneRecord: async () => {
+                    const milestone = await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+                    assertSummaryReadmissionOpen(milestone);
+                    if (agreementMilestoneDeviceIds(milestone).includes(binding.deviceId)) {
+                        return;
+                    }
+                    const status = await ensureRemoteIsCompatible(
+                        milestone,
+                        settings,
+                        binding.deviceId,
+                        currentVersionRange,
+                        {
+                            app_version: this.env.services.API.getAppVersion(),
+                            plugin_version: this.env.services.API.getPluginVersion(),
+                            vault_name: this.env.services.vault.vaultName(),
+                            device_name: this.env.services.vault.getVaultName(),
+                            progress: "",
+                            platform: this.env.services.API.getPlatform(),
+                        },
+                        async (updated) => {
+                            await readAuthority();
+                            await remote.put(updated);
+                        }
+                    );
+                    if (
+                        status !== "OK" ||
+                        !agreementMilestoneDeviceIds(await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID)).includes(
+                            binding.deviceId
+                        )
+                    ) {
+                        throw new Error("The local device could not restore its remote Milestone record.");
+                    }
+                },
+                verifyChunk: createGcChunkVerifier(settings, localOwner.managers.hashManager),
+                checkActive,
+            });
+        });
+    }
+
+    /** Execute one explicitly confirmed, bounded collection on the configured remote. */
+    async enrolCouchDBGc(
+        setting: RemoteDBSettings,
+        request: CouchDBGcEnrolmentRequest = {}
+    ): Promise<CouchDBGcEnrolmentResult> {
+        return this.withCouchDBGcManagement(setting, request.signal, enrolCouchDBGcControl);
+    }
+
+    async getCouchDBGcFreshFetchState(setting: RemoteDBSettings): Promise<CouchDBGcFreshFetchState | undefined> {
+        const localOwner = this.database;
+        const local = localOwner.localDatabase;
+        const connection = await this.openOwnedConnection<EntryDoc>({ ...setting, acceptUnencryptedContent: false });
+        return await this.withRemoteConnection(connection, async (db) => {
+            const remote = db as IdentifiedDatabase;
+            const rows = await readGcControlRows(remote);
+            if (isMissingDeviceAgreementControl(rows)) {
+                return undefined;
+            }
+            const { binding, authority } = await this.readGcAdmission(
+                localOwner,
+                local,
+                remote,
+                { mode: "freshFetchDiscovery", controlRows: rows, compatibility: { setting } }
+            );
+            return getGcFreshFetchState(binding, authority);
+        });
+    }
+
+    async pullCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<boolean> {
+        const result = await this.runOneShotReplication(
+            setting,
+            true,
+            false,
+            "pullOnly",
+            false,
+            undefined,
+            undefined,
+            scope
+        );
+        return result === true;
+    }
+
+    /** Reserve the verified scope on the fresh database before the streaming Fetch begins. */
+    async reserveCouchDBGcFreshPull(scope: CouchDBGcFreshFetchScope): Promise<void> {
+        const localOwner = this.database;
+        await this.reserveFreshGCPosition(localOwner, localOwner.localDatabase, scope);
+    }
+
+    async completeCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<void> {
+        const localOwner = this.database;
+        await this.withCouchDBGcManagement(
+            setting,
+            undefined,
+            async (context) => {
+                await completeGcFreshFetch(
+                    {
+                        ...context,
+                        initialiseFreshPosition: (generation, allowCreate) =>
+                            this.readLocalDatabase(localOwner, (pouch) => {
+                                context.checkActive();
+                                return initialiseGcFreshFetchPosition(pouch, context.binding, generation, allowCreate);
+                            }),
+                        compareAndSwap: (revision, members, gc) =>
+                            writeCouchDBGcControl(context, revision, members, gc),
+                    },
+                    scope
+                );
+                context.checkActive();
+                this.notifyCouchDBGcApplied({ ...context.binding, lastAppliedGC: scope.completedGeneration });
+            },
+            "freshFetch"
+        );
+    }
+
+    getCouchDBGcMembership(setting: RemoteDBSettings, signal?: AbortSignal): Promise<CouchDBGcMembershipSnapshot> {
+        return this.withCouchDBGcManagement(
+            setting,
+            signal,
+            async (context) => {
+                const authority = await context.readAuthority();
+                const lastAppliedGC = await context.readAppliedPosition().catch((): null => null);
+                context.checkActive();
+                return { binding: context.binding, authority, lastAppliedGC };
+            },
+            "knownEnrolments",
+            "inspect"
+        );
+    }
+
+    removeCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRemoveDeviceRequest): Promise<void> {
+        return this.withCouchDBGcManagement(
+            setting,
+            request.signal,
+            (context) => removeCouchDBGcDevice(context, request),
+            "knownEnrolments"
+        );
+    }
+
+    async rejoinCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRejoinDeviceRequest): Promise<void> {
+        return this.withCouchDBGcManagement(
+            setting,
+            request.signal,
+            (context) => rejoinCouchDBGcDevice(context, request),
+            "knownEnrolments"
+        );
+    }
+
+    async collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) =>
+            withP2PPausedForGC(this.env.services.replication, () => collectCouchDBGcBatch(context, request))
+        );
+    }
+
+    async resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) =>
+            withP2PPausedForGC(this.env.services.replication, () => resumeCouchDBGcBatch(context, request))
+        );
+    }
+
+    cancelCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCancelRequest) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => cancelCouchDBGcBatch(context, request));
+    }
+
+    /** Restore an exact retained deletion from this collector's private recovery source. */
+    restoreCouchDBGcChunk(setting: RemoteDBSettings, request: CouchDBGcChunkRestoreRequest): Promise<void> {
+        return this.withCouchDBGcManagement(setting, undefined, (context) => restoreCouchDBGcChunk(context, request));
+    }
+
+    serviceCouchDBGcRepairs(setting: RemoteDBSettings, signal?: AbortSignal) {
+        return this.withCouchDBGcManagement(setting, signal, (context) => serviceCouchDBGcRepairs(context));
+    }
+
+    releaseCouchDBGcRecovery(setting: RemoteDBSettings, request: CouchDBGcReleaseRequest = {}) {
+        return this.withCouchDBGcManagement(setting, request.signal, (context) => releaseCouchDBGcRecovery(context, request));
+    }
+
+    /** Use the existing remote Milestone without creating a remote or updating membership. */
+    async withDeviceSyncSummaryStore<T>(
+        setting: RemoteDBSettings,
+        use: (session: DeviceSyncSummarySession) => Promise<T>
+    ): Promise<T> {
+        const settings = { ...setting };
+        const localOwner = this.database;
+        const local = localOwner.localDatabase;
+        const deviceId = await this.getOwnJoinedDeviceId();
+        const connection = await this.connectForJoinedDevices(settings);
+        return await this.withRemoteConnection(connection, async (db) => {
+            const readMilestone = () => db.get<EntryMilestoneInfo>(MILESTONE_DOCID);
+            const milestone = await readMilestone();
+            if (!isPositiveSafeInteger(milestone.created)) {
+                throw new Error("The remote Milestone does not identify a database instance.");
+            }
+            const remote = db as PouchDB.Database<EntryDoc> & { id(): Promise<string> };
+            const remoteId = remoteSummaryInstanceId(await remote.id(), milestone.created);
+            const documents = this.createVaultRemoteLocalDocuments(settings, db);
+
+            const checkCurrentDatabase = async () => {
+                const current = await readMilestone();
+                if (this.rawDatabase !== local || current.created !== milestone.created) {
+                    throw new Error("The local or remote database changed during Device Sync Summary publication.");
+                }
+                return current;
+            };
+            const boundLocal = local as typeof local & { id?: () => Promise<string> };
+            let authorityLocalDatabaseId: string | undefined;
+            const readAgreementState = async () => {
+                const databaseId = await boundLocal.id?.();
+                if (
+                    typeof databaseId !== "string" ||
+                    databaseId.length === 0 ||
+                    (authorityLocalDatabaseId !== undefined && authorityLocalDatabaseId !== databaseId) ||
+                    this.rawDatabase !== local
+                ) {
+                    throw new Error("The local agreement membership binding changed.");
+                }
+                authorityLocalDatabaseId = databaseId;
+                const rows = await readGcControlRows(remote);
+                const [current, remoteDatabaseId, localDatabaseId, localDeviceId] = await Promise.all([
+                    readMilestone(),
+                    remote.id(),
+                    boundLocal.id?.(),
+                    this.getOwnJoinedDeviceId(),
+                ]);
+                if (
+                    this.rawDatabase !== local ||
+                    localDatabaseId !== databaseId ||
+                    localDeviceId !== deviceId ||
+                    remoteSummaryInstanceId(remoteDatabaseId, current.created) !== remoteId
+                ) {
+                    throw new Error("The local or remote agreement membership binding changed.");
+                }
+                const authority = projectDeviceAgreementAuthority(
+                    rows,
+                    remoteId,
+                    agreementMilestoneDeviceIds(current),
+                    {
+                        deviceId,
+                        databaseId,
+                    }
+                );
+                return { current, authority };
+            };
+            const readAgreementAuthority = async () => (await readAgreementState()).authority;
+            const authority = await readAgreementAuthority().catch((): undefined => undefined);
+            const deviceIds = authority?.deviceIds ?? [];
+            const assertSummaryMembership = (ids: readonly string[]) => {
+                if (!ids.includes(deviceId)) {
+                    throw new Error("The local device is not admitted to write a Device Sync Summary.");
+                }
+            };
+            const requireCurrentPhysicalBinding = async () => {
+                requireCouchDBGCPhysicalBinding(
+                    await this.readLocalDatabase(localOwner, readPhysicalGCPosition),
+                    remoteId
+                );
+            };
+            const store = createDeviceSyncSummaryStore(
+                documents,
+                () => {
+                    assertSummaryWriteAdmission(milestone, deviceId);
+                    assertSummaryMembership(deviceIds);
+                },
+                async () => {
+                    const { current, authority } = await readAgreementState();
+                    assertSummaryWriteAdmission(current, deviceId);
+                    assertSummaryMembership(authority.deviceIds);
+                    await requireCurrentPhysicalBinding();
+                }
+            );
+            return await use({
+                remoteId,
+                deviceId,
+                deviceIds,
+                store,
+                readAppliedGC: async () => {
+                    const { binding, authority } = await this.readGcAdmission(localOwner, local, remote);
+                    if (binding.remoteId !== remoteId || binding.deviceId !== deviceId) {
+                        throw new Error("The Device Sync Summary garbage collection binding has changed.");
+                    }
+                    const state = await this.readLocalDatabase(localOwner, (pouch) => readGcLocalState(pouch, binding));
+                    return planGcGeneration(authority, binding, state).kind === "current"
+                        ? (state?.lastAppliedGC ?? null)
+                        : null;
+                },
+                readAgreementAuthority,
+                publishForReadmission: async (evidence, previous, check) => {
+                    const databaseId = evidence.databaseId;
+                    const checkBinding = async () => {
+                        check?.();
+                        const [localId, ownDeviceId, remoteDatabaseId] = await Promise.all([
+                            boundLocal.id?.(),
+                            this.getOwnJoinedDeviceId(),
+                            remote.id(),
+                        ]);
+                        const current = await checkCurrentDatabase();
+                        assertSummaryReadmissionOpen(current);
+                        if (
+                            localId !== databaseId ||
+                            ownDeviceId !== deviceId ||
+                            remoteSummaryInstanceId(remoteDatabaseId, current.created) !== remoteId
+                        ) {
+                            throw new Error("The Device Sync Summary readmission binding changed.");
+                        }
+                        await requireCurrentPhysicalBinding();
+                        check?.();
+                    };
+                    const checkSnapshot = () => assertSummaryReadmissionOpen(milestone);
+                    checkSnapshot();
+                    await checkBinding();
+                    const managementStore = createDeviceSyncSummaryStore(documents, checkSnapshot, checkBinding);
+                    const { publishOwnerSummaryForReadmission } = await import("./GC/deviceSyncSummary.ts");
+                    return await publishOwnerSummaryForReadmission(
+                        { remoteId, deviceId, store: managementStore },
+                        { ...evidence, databaseId },
+                        previous,
+                        { check, checkBinding }
+                    );
+                },
+            });
+        });
     }
 
     async getJoinedDevices(setting: RemoteDBSettings): Promise<JoinedDevicesSnapshot> {

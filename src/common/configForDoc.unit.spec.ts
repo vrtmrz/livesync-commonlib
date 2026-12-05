@@ -40,6 +40,17 @@ describe("Doctor translation boundary", () => {
         expect(configurationNames.acceptUnencryptedContent?.desc).toContain("write access to the database");
     });
 
+    it("exposes history Pin labels and marks the device limit as advanced", () => {
+        expect(configurationNames.gcHistoryPinIntervalMinutes).toMatchObject({
+            name: "History Pin interval",
+        });
+        expect(configurationNames.gcHistoryPinMaxCount).toMatchObject({
+            name: "Maximum history Pins on this device",
+            level: LEVEL_ADVANCED,
+        });
+        expect(configurationNames.gcHistoryPinMaxCount?.desc).toContain("0 to disable");
+    });
+
     it("accepts Data Compression as a supported opt-in setting", () => {
         const result = checkUnsuitableValues({
             ...DEFAULT_SETTINGS,

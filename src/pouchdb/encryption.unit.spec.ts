@@ -757,6 +757,57 @@ describe("Repeated encrypted content receipt", () => {
     });
 });
 
+describe("PouchDB bulkGet encryption transform", () => {
+    it.each([
+        { name: "V1", algorithm: E2EEAlgorithms.V1 },
+        { name: "ForceV1", algorithm: E2EEAlgorithms.ForceV1 },
+        { name: "V2", algorithm: E2EEAlgorithms.V2 },
+    ])(
+        "returns $name encrypted content through the bulkGet shim and still rejects a later plaintext revision",
+        async ({ algorithm }) => {
+            const name = `encrypted-bulk-get-${crypto.randomUUID()}`;
+            const raw = new PouchDB(name, { adapter: "memory" });
+            const transformed = new PouchDB(name, { adapter: "memory" });
+            const passphrase = `bulk-get-${algorithm}-secret`;
+            const salt = new Uint8Array(16).fill(11);
+            const source = {
+                _id: "h:+bulk-get-shared" as DocumentID,
+                type: "leaf",
+                data: "Encrypted content returned by PouchDB bulkGet.",
+            } as EntryLeaf;
+
+            try {
+                const writer = getConfiguredFunctionsForEncryption(
+                    passphrase,
+                    false,
+                    false,
+                    async () => salt,
+                    algorithm
+                );
+                await raw.put(await writer.incoming(source));
+                enableEncryption(transformed, passphrase, false, false, async () => salt, algorithm, false, false);
+
+                const response = await transformed.bulkGet({ docs: [{ id: source._id }] });
+                const returned = response.results[0].docs[0].ok as EntryLeaf;
+                expect(returned.data).toBe(source.data);
+                await expect(writer.outgoing(returned)).rejects.toMatchObject({
+                    code: "UNENCRYPTED_CONTENT_REJECTED",
+                    documentId: source._id,
+                });
+
+                const stored = await raw.get(source._id);
+                await raw.put({ ...source, _rev: stored._rev });
+                await expect(transformed.get(source._id)).rejects.toMatchObject({
+                    code: "UNENCRYPTED_CONTENT_REJECTED",
+                    documentId: source._id,
+                });
+            } finally {
+                await raw.destroy();
+            }
+        }
+    );
+});
+
 describe("ForceV1 encrypted entry shape", () => {
     const passphrase = "encrypted-entry-shape-secret";
     const salt = new Uint8Array(16).fill(9);

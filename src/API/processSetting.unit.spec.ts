@@ -65,6 +65,39 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
         expect(decoded.batchSaveInLiveSync).toBe(batchSaveInLiveSync);
     });
 
+    it("round-trips history Pin settings using appended QR indexes", () => {
+        const decoded = decodeSettingsFromQRCodeData(
+            encodeSettingsToQRCodeData({
+                ...DEFAULT_SETTINGS,
+                gcHistoryPinIntervalMinutes: 60,
+                gcHistoryPinMaxCount: 0,
+            })
+        );
+
+        expect(DEFAULT_SETTINGS.gcHistoryPinIntervalMinutes).toBe(10);
+        expect(DEFAULT_SETTINGS.gcHistoryPinMaxCount).toBe(32);
+        expect(KeyIndexOfSettings.acceptUnencryptedContent).toBe(171);
+        expect(KeyIndexOfSettings.gcHistoryPinIntervalMinutes).toBe(172);
+        expect(KeyIndexOfSettings.gcHistoryPinMaxCount).toBe(173);
+        expect(decoded.gcHistoryPinIntervalMinutes).toBe(60);
+        expect(decoded.gcHistoryPinMaxCount).toBe(0);
+    });
+
+    it("defaults history Pin settings when decoding a QR code created before them", () => {
+        const currentValues = decodeAnyArray(
+            encodeSettingsToQRCodeData({
+                ...DEFAULT_SETTINGS,
+                gcHistoryPinIntervalMinutes: 60,
+                gcHistoryPinMaxCount: 0,
+            })
+        );
+        const legacyValues = currentValues.slice(0, 172);
+        const decoded = decodeSettingsFromQRCodeData(encodeAnyArray(legacyValues));
+
+        expect(decoded.gcHistoryPinIntervalMinutes).toBe(10);
+        expect(decoded.gcHistoryPinMaxCount).toBe(32);
+    });
+
     it("omits the installation-local startup content-check preference from QR data", () => {
         const decoded = decodeSettingsFromQRCodeData(
             encodeSettingsToQRCodeData({ ...DEFAULT_SETTINGS, strictContentCheckOnStartup: true })
