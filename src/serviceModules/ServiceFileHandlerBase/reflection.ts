@@ -21,6 +21,7 @@ import {
     setProvenance,
 } from "./provenance";
 import { preserveUnsyncedStorageAsConflict, preserveUnobservedFilename, recheckIncomingStorage } from "./protection";
+import { forgetLastSeen } from "./lastSeen";
 
 import type { LoadedEntry, ObsidianLiveSyncSettings } from "@lib/common/types";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
@@ -568,6 +569,8 @@ async function applyIncomingDeletion(
         clearedKeys.add(key);
         await deleteProvenance(ctx, candidate);
     }
+    // A record left for the deleted file would make a later restoration look like a local deletion.
+    await forgetLastSeen(ctx, [observedPath, existDoc.path, path]);
     return FILE_REFLECTION_COMPLETED;
 }
 

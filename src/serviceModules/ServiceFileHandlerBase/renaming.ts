@@ -1,6 +1,7 @@
 import { withFileEventPaths, queueConflictCheckFor } from "./locking";
 import { storeFileToDBFromRevision } from "./saving";
 import { getProvenance, deleteProvenance } from "./provenance";
+import { forgetLastSeen } from "./lastSeen";
 
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
@@ -45,6 +46,24 @@ export async function renameFileInDBCore(
     info: UXFileInfoStub | UXFileInfo,
     oldPath: FilePath | FilePathWithPrefix,
     retryIfStorageChanges = false
+): Promise<boolean> {
+    const renamed = await renameStoredFile(ctx, info, oldPath, retryIfStorageChanges);
+    if (renamed) {
+        // The source no longer holds the file; a destination sharing its comparison key keeps its record.
+        await forgetLastSeen(ctx, [oldPath as FilePathWithPrefix], getStoragePathFromUXFileInfo(info));
+    }
+    return renamed;
+}
+
+/**
+ * Apply the database effects of a rename while the caller holds both document locks.
+ * @returns True after target/source handling or conservative source preservation; false on target collision or refused work.
+ */
+async function renameStoredFile(
+    ctx: FileHandlerContext,
+    info: UXFileInfoStub | UXFileInfo,
+    oldPath: FilePath | FilePathWithPrefix,
+    retryIfStorageChanges: boolean
 ): Promise<boolean> {
     const newPath = getStoragePathFromUXFileInfo(info);
     const [oldDocumentId, newDocumentId] = await Promise.all([ctx.path.path2id(oldPath), ctx.path.path2id(newPath)]);
