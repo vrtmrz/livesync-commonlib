@@ -1472,6 +1472,7 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
             state = { ...state, membership: "active" };
         });
         const pull = vi.fn(async () => true);
+        const reserve = vi.fn(async (_scope: typeof scope) => {});
         const read = vi.fn(async () => state);
         const context = {
             configurationIdentity: "configured",
@@ -1484,6 +1485,7 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
                 couchDBGC: {
                     freshFetch: {
                         getCouchDBGcFreshFetchState: read,
+                        reserveCouchDBGcFreshPull: reserve,
                         pullCouchDBGcFreshFetch: pull,
                         completeCouchDBGcFreshFetch: complete,
                     },
@@ -1504,6 +1506,7 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
             ...data,
             complete,
             pull,
+            reserve,
             read,
             scope,
             setGeneration: (generation: number) => {
@@ -1561,7 +1564,7 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
 
     it("discards an unbound checkpoint, resumes the same fresh database, and requires a successful host scan", async () => {
         const data = managedFetch("excluded", 9);
-        const { rebuilder, services, complete, scope, readCheckpoint } = data;
+        const { rebuilder, services, complete, reserve, scope, readCheckpoint } = data;
         const remote = "https://example.com/db";
         await services.setting.config.setValue(
             "fast-fetch-checkpoint",
@@ -1577,6 +1580,10 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
             .mockResolvedValueOnce(undefined);
 
         await expect(rebuilder.$fetchLocalDBFast(false)).rejects.toThrow("interrupted");
+        expect(reserve).toHaveBeenCalledExactlyOnceWith(scope);
+        expect(reserve.mock.invocationCallOrder[0]).toBeLessThan(
+            fetchChangesForInitialSyncMock.mock.invocationCallOrder[0]
+        );
         expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("0");
         expect(await readCheckpoint()).toMatchObject({ sequence: "fresh-position", gc: scope });
         expect(complete).not.toHaveBeenCalled();
@@ -1585,6 +1592,10 @@ describe("ServiceRebuilder Fetch into a remote with Coordinated GC", () => {
         await resumed.$fetchLocalDBFast(false);
         expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
         expect(services.database.openDatabase).toHaveBeenCalledOnce();
+        expect(reserve).toHaveBeenNthCalledWith(2, scope);
+        expect(reserve.mock.invocationCallOrder[1]).toBeLessThan(
+            fetchChangesForInitialSyncMock.mock.invocationCallOrder[1]
+        );
         expect(fetchChangesForInitialSyncMock.mock.calls[1][4]).toBe("fresh-position");
         expect(await readCheckpoint()).toMatchObject({ complete: true, gc: scope });
         expect(services.replication.markResolved).not.toHaveBeenCalled();

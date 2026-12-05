@@ -167,8 +167,10 @@ import {
     initialiseGcFreshFetchPosition,
     planGcGeneration,
     readGcLocalState,
+    reserveGCGeneration,
     writeGcLocalState,
 } from "./GC/generationState.ts";
+import { readPhysicalGCPosition } from "../GC/localGCPosition.ts";
 import {
     checkGcFreshFetchScope,
     completeGcFreshFetch,
@@ -179,9 +181,12 @@ import {
 import {
     CouchDBGCTransferBlockedError,
     GcAdmissionChangedError,
+    excludesGCControl,
     projectGcAuthority,
     readGcControlRows,
     requireCouchDBGCFullPull,
+    requireCouchDBGCPhysicalBinding,
+    requiresGCControlPushFilter,
 } from "./GC/transferAdmission.ts";
 import { prepareGcTransfer } from "./GC/outgoingReplication.ts";
 
@@ -200,8 +205,15 @@ const SECURITY_SEED_BYTES = 32;
 
 type DeviceSyncSummaryDocument = DatabaseEntry & { payload: unknown };
 type IdentifiedDatabase = PouchDB.Database<EntryDoc> & { id(): Promise<string> };
+
+type GCConnectionAdmissionOptions = {
+    mode?: DeviceAgreementProjectionMode;
+    controlRows?: readonly unknown[];
+    compatibility?: { setting: RemoteDBSettings; gcOperation?: true };
+};
 type PreparedGcTransfer = {
     target: PouchDB.Database<EntryDoc>;
+    remoteId?: string;
     controlRevision?: string | null;
     pullCompleted?: true;
     checkFreshFetch?: () => Promise<string | null>;
@@ -1214,7 +1226,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         };
         let gcChunkSendAdmission: ManualGcChunkSendAdmission | undefined;
         if (gcRemote.type?.() === "http") {
-            let admission = await this.readGcAdmission(localOwner, localDB, gcRemote, "knownEnrolments");
+            const options = {
+                mode: "knownEnrolments",
+                compatibility: { setting },
+            } satisfies GCConnectionAdmissionOptions;
+            let admission = await this.readGcAdmission(localOwner, localDB, gcRemote, options);
             let state = await this.readLocalDatabase(localOwner, (pouch) =>
                 readGcLocalState(pouch, admission.binding)
             );
@@ -1228,7 +1244,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 state = await this.readLocalDatabase(localOwner, (pouch) =>
                     writeGcLocalState(pouch, admission.binding, state, { lastAppliedGC: 0, rechecks: new Map() })
                 );
-                const confirmed = await this.readGcAdmission(localOwner, localDB, gcRemote, "knownEnrolments");
+                const confirmed = await this.readGcAdmission(localOwner, localDB, gcRemote, options);
                 if (
                     !sameGcLocalBinding(confirmed.binding, admission.binding) ||
                     confirmed.authority.revision !== admission.authority.revision ||
@@ -1255,7 +1271,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             if (!gcChunkSendAdmission) {
                 return;
             }
-            const current = await this.readGcAdmission(localOwner, localDB, gcRemote, "knownEnrolments");
+            const current = await this.readGcAdmission(localOwner, localDB, gcRemote, {
+                mode: "knownEnrolments",
+                compatibility: { setting },
+            });
             if (
                 !sameGcLocalBinding(current.binding, gcChunkSendAdmission.binding) ||
                 current.authority.revision !== gcChunkSendAdmission.controlRevision ||
@@ -1497,9 +1516,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 if (cancellationRequested()) {
                     return COUCHDB_REPLICATION_FAILED;
                 }
-                if (freshFetch) {
-                    requireCouchDBGCFullPull(setting);
-                }
                 const seed = await this.prepareOneShotSecuritySeed(setting, showResult);
                 if (cancellationRequested()) {
                     return COUCHDB_REPLICATION_FAILED;
@@ -1556,7 +1572,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         return COUCHDB_REPLICATION_FAILED;
                     }
                     const gc = freshFetch
-                        ? await this.prepareCouchDBGcFreshFetch(localOwner, localDB, db, freshFetch, gcSession.signal)
+                        ? await this.prepareCouchDBGcFreshFetch(
+                              setting, localOwner, localDB, db, freshFetch, gcSession.signal
+                          )
                         : await this.prepareGcTransfer(
                               setting,
                               localOwner,
@@ -1588,6 +1606,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         await this.notifyFiniteReplicationCompleted();
                         return true;
                     }
+                    const push = syncMode === "pullOnly" ? {} : await this.readGCPushOptions(localOwner, gc.remoteId);
                     if (syncMode === "pushOnly" && typeof gc.controlRevision === "string") {
                         // Seed before GC admission above, then observe only later control revisions on this connection.
                         gcControlWatch = watchGCControlChanges(db, ret.info.update_seq, gc.controlRevision);
@@ -1605,14 +1624,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     }
                     const syncHandler: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc> =
                         syncMode == "sync"
-                            ? localDB.sync(gc.target, { ...syncOptionBase })
+                            ? localDB.sync(gc.target, { ...syncOptionBase, push: { ...syncOptionBase.push, ...push } })
                             : syncMode == "pullOnly"
                               ? localDB.replicate.from(gc.target, {
                                     ...syncOptionBase,
                                     ...(setting.readChunksOnline ? selectorOnDemandPull : {}),
                                 })
                               : syncMode == "pushOnly"
-                                ? localDB.replicate.to(gc.target, { ...syncOptionBase })
+                                ? localDB.replicate.to(gc.target, { ...syncOptionBase, ...push })
                                 : (undefined as never);
                     const syncResult = await this.processSyncWithOutcome(
                         syncHandler,
@@ -1987,7 +2006,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 if (freshFetch) {
                     const localOwner = this.database;
                     const remote = dbRet.db as IdentifiedDatabase;
-                    await this.checkCouchDBGcFreshFetch(localOwner, localOwner.localDatabase, remote, freshFetch);
+                    await this.checkCouchDBGcFreshFetch(
+                        setting, localOwner, localOwner.localDatabase, remote, freshFetch
+                    );
                     ensure = await ensureRemoteIsCompatible(
                         await remote.get<EntryMilestoneInfo>(MILESTONE_DOCID),
                         setting,
@@ -2007,10 +2028,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                             currentVersionRange,
                             info,
                             recordAssessment,
-                            () => this.checkCouchDBGcDeviceRegistration(dbRet.db, deviceId)
+                            (registeringDevice) =>
+                                this.checkCouchDBGCBeforeMilestoneWrite(setting, dbRet.db, deviceId, registeringDevice)
                         );
                     } catch (error) {
-                        if (error instanceof GcAdmissionChangedError) {
+                        if (error instanceof GcAdmissionChangedError || error instanceof CouchDBGCTransferBlockedError) {
                             this.log(error, LOG_LEVEL_NOTICE, "sync");
                             return couchDBReplicationFailureFromError(error);
                         }
@@ -2277,6 +2299,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     if ("status" in gc) {
                         return gc;
                     }
+                    const push = await this.readGCPushOptions(localOwner, gc.remoteId);
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
@@ -2302,6 +2325,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     }
                     const syncHandler = localDB.sync<EntryDoc>(gc.target, {
                         ...syncOption,
+                        push: { ...syncOption.push, ...push },
                     });
                     settleStart?.({ status: "started" });
                     const syncMode = "sync";
@@ -2957,8 +2981,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         localOwner: LiveSyncLocalDB,
         local: PouchDB.Database<EntryDoc>,
         remote: IdentifiedDatabase,
-        mode: DeviceAgreementProjectionMode = "strict",
-        controlRows?: readonly unknown[]
+        { mode = "strict", controlRows, compatibility }: GCConnectionAdmissionOptions = {}
     ) {
         const [milestone, remoteDatabaseId, databaseId, node, rows] = await Promise.all([
             remote.get<EntryMilestoneInfo>(MILESTONE_DOCID),
@@ -2983,6 +3006,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         };
         const deviceIds = agreementMilestoneDeviceIds(milestone);
         const authority = projectGcAuthority(rows, binding, deviceIds, mode);
+        if (compatibility) {
+            requireCouchDBGCFullPull(
+                compatibility.setting,
+                compatibility.gcOperation === true || authority.gc !== undefined
+            );
+            if (mode !== "freshFetchDiscovery") {
+                requireCouchDBGCPhysicalBinding(
+                    await this.readLocalDatabase(localOwner, readPhysicalGCPosition),
+                    binding.remoteId
+                );
+            }
+        }
         const forFreshFetch = mode === "freshFetch" || mode === "freshFetchDiscovery";
         if (forFreshFetch && authority.gc && milestone.locked !== false) {
             throw new Error("The CouchDB database is locked for Fetch.");
@@ -2990,33 +3025,42 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         return { binding, authority, deviceIds };
     }
 
-    private async checkCouchDBGcDeviceRegistration(db: PouchDB.Database<EntryDoc>, deviceId: string): Promise<void> {
+    private async checkCouchDBGCBeforeMilestoneWrite(
+        setting: RemoteDBSettings,
+        db: PouchDB.Database<EntryDoc>,
+        deviceId: string,
+        registeringDevice: boolean
+    ): Promise<void> {
         const remote = db as IdentifiedDatabase & { type?: () => string };
         if (remote.type?.() !== "http") {
             return;
         }
         try {
+            const localOwner = this.database;
             const rows = await readGcControlRows(remote);
             if (isMissingDeviceAgreementControl(rows)) {
+                requireCouchDBGCPhysicalBinding(await this.readLocalDatabase(localOwner, readPhysicalGCPosition));
                 return;
             }
-            const localOwner = this.database;
             const { authority, binding } = await this.readGcAdmission(
                 localOwner,
                 localOwner.localDatabase,
                 remote,
-                "knownEnrolments",
-                rows
+                { mode: "knownEnrolments", controlRows: rows, compatibility: { setting } }
             );
             if (
-                binding.deviceId !== deviceId ||
-                !authority.members?.some(
-                    (member) => member.deviceId === deviceId && member.databaseId === binding.databaseId
-                )
+                registeringDevice &&
+                (binding.deviceId !== deviceId ||
+                    !authority.members?.some(
+                        (member) => member.deviceId === deviceId && member.databaseId === binding.databaseId
+                    ))
             ) {
                 throw new Error("The local CouchDB garbage collection enrolment could not be verified.");
             }
         } catch (cause) {
+            if (cause instanceof CouchDBGCTransferBlockedError) {
+                throw cause;
+            }
             throw new GcAdmissionChangedError(
                 "The CouchDB garbage collection device registration could not be verified.",
                 {
@@ -3026,20 +3070,38 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         }
     }
 
+    private async readGCPushOptions(
+        localOwner: LiveSyncLocalDB,
+        remoteId?: string
+    ): Promise<Pick<PouchDB.Replication.ReplicateOptions, "filter">> {
+        if (!remoteId) {
+            return {};
+        }
+        const rows = await this.readLocalDatabase(localOwner, readGcControlRows);
+        return requiresGCControlPushFilter(rows, remoteId) ? { filter: excludesGCControl } : {};
+    }
+
     private async checkCouchDBGcFreshFetch(
+        setting: RemoteDBSettings,
         localOwner: LiveSyncLocalDB,
         local: PouchDB.Database<EntryDoc>,
         remote: IdentifiedDatabase,
         scope: CouchDBGcFreshFetchScope
     ): Promise<string | null> {
         try {
-            const { authority, binding } = await this.readGcAdmission(localOwner, local, remote, "freshFetch");
+            const { authority, binding } = await this.readGcAdmission(localOwner, local, remote, {
+                mode: "freshFetch",
+                compatibility: { setting },
+            });
             const state = checkGcFreshFetchScope(getGcFreshFetchState(binding, authority), scope);
             if (state.membership !== "new") {
                 throw new Error("An explicit CouchDB Fetch requires a new local database and node ID.");
             }
             return authority.revision;
         } catch (cause) {
+            if (cause instanceof CouchDBGCTransferBlockedError) {
+                throw cause;
+            }
             throw new GcAdmissionChangedError("The CouchDB garbage collection Fetch admission could not be verified.", {
                 cause,
             });
@@ -3047,6 +3109,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     private async prepareCouchDBGcFreshFetch(
+        setting: RemoteDBSettings,
         localOwner: LiveSyncLocalDB,
         local: PouchDB.Database<EntryDoc>,
         remote: PouchDB.Database<EntryDoc>,
@@ -3056,6 +3119,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         const checkFreshFetch = async () => {
             signal.throwIfAborted();
             const revision = await this.checkCouchDBGcFreshFetch(
+                setting,
                 localOwner,
                 local,
                 remote as IdentifiedDatabase,
@@ -3065,7 +3129,28 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             return revision;
         };
         const controlRevision = await checkFreshFetch();
+        await this.reserveFreshGCPosition(localOwner, local, scope);
         return { controlRevision, target: remote, checkFreshFetch };
+    }
+
+    private async reserveFreshGCPosition(
+        localOwner: LiveSyncLocalDB,
+        local: PouchDB.Database<EntryDoc>,
+        { binding, completedGeneration }: CouchDBGcFreshFetchScope
+    ): Promise<void> {
+        if (completedGeneration === 0) {
+            return;
+        }
+        await localOwner.managers.entryManager.withGCTransition(async () => {
+            const [databaseId, node] = await this.readLocalDatabase(localOwner, (pouch) =>
+                Promise.all([(pouch as IdentifiedDatabase).id(), pouch.get<EntryNodeInfo>(NODEINFO_DOCID)])
+            );
+            if (this.rawDatabase !== local || databaseId !== binding.databaseId || node.nodeid !== binding.deviceId) {
+                throw new GcAdmissionChangedError("The local database changed before Coordinated GC Fetch.");
+            }
+            const existing = await this.readLocalDatabase(localOwner, (pouch) => readGcLocalState(pouch, binding));
+            await reserveGCGeneration(local, binding, existing, completedGeneration);
+        });
     }
 
     private async prepareGcTransfer(
@@ -3120,7 +3205,11 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 remote,
                 {
                     readLocalMergeSettings: () => this.env.services.setting?.currentSettings() ?? setting,
-                    readAdmission: () => this.readGcAdmission(localOwner, local, remote, "knownEnrolments"),
+                    readAdmission: () =>
+                        this.readGcAdmission(localOwner, local, remote, {
+                            mode: "knownEnrolments",
+                            compatibility: { setting },
+                        }),
                     resultPages,
                     serviceRepairs: async (binding) => {
                         const retained = await this.readLocalDatabase(localOwner, (pouch) =>
@@ -3210,9 +3299,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         setting: RemoteDBSettings,
         signal: AbortSignal | undefined,
         use: (context: CouchDBGcMembershipContext) => Promise<T>,
-        mode: Exclude<DeviceAgreementProjectionMode, "freshFetchDiscovery"> = "strict"
+        mode: Exclude<DeviceAgreementProjectionMode, "freshFetchDiscovery"> = "strict",
+        intent: "participate" | "inspect" = "participate"
     ): Promise<T> {
         const settings = { ...setting, acceptUnencryptedContent: false };
+        const options: GCConnectionAdmissionOptions = { mode };
+        if (intent !== "inspect") {
+            options.compatibility = { setting: settings, gcOperation: true };
+        }
         const localOwner = this.database;
         const local = localOwner.localDatabase;
         const checkActive = () => {
@@ -3228,10 +3322,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
             if (remote.type?.() !== "http") {
                 throw new Error("CouchDB garbage collection requires a CouchDB connection.");
             }
-            const { binding } = await this.readGcAdmission(localOwner, local, remote, mode);
+            const { binding } = await this.readGcAdmission(localOwner, local, remote, options);
             const readAuthority = async () => {
                 checkActive();
-                const current = await this.readGcAdmission(localOwner, local, remote, mode);
+                const current = await this.readGcAdmission(localOwner, local, remote, options);
                 if (!sameGcLocalBinding(current.binding, binding)) {
                     throw new Error("The collector's database enrolment changed during CouchDB garbage collection.");
                 }
@@ -3298,8 +3392,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         setting: RemoteDBSettings,
         request: CouchDBGcEnrolmentRequest = {}
     ): Promise<CouchDBGcEnrolmentResult> {
-        requireCouchDBGCFullPull(setting);
-        return this.withCouchDBGcManagement(setting, request.signal, (context) => enrolCouchDBGcControl(context));
+        return this.withCouchDBGcManagement(setting, request.signal, enrolCouchDBGcControl);
     }
 
     async getCouchDBGcFreshFetchState(setting: RemoteDBSettings): Promise<CouchDBGcFreshFetchState | undefined> {
@@ -3316,12 +3409,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 localOwner,
                 local,
                 remote,
-                "freshFetchDiscovery",
-                rows
+                { mode: "freshFetchDiscovery", controlRows: rows, compatibility: { setting } }
             );
-            if (authority.gc) {
-                requireCouchDBGCFullPull(setting);
-            }
             return getGcFreshFetchState(binding, authority);
         });
     }
@@ -3340,8 +3429,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
         return result === true;
     }
 
+    /** Reserve the verified scope on the fresh database before the streaming Fetch begins. */
+    async reserveCouchDBGcFreshPull(scope: CouchDBGcFreshFetchScope): Promise<void> {
+        const localOwner = this.database;
+        await this.reserveFreshGCPosition(localOwner, localOwner.localDatabase, scope);
+    }
+
     async completeCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<void> {
-        requireCouchDBGCFullPull(setting);
         const localOwner = this.database;
         await this.withCouchDBGcManagement(
             setting,
@@ -3377,7 +3471,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                 context.checkActive();
                 return { binding: context.binding, authority, lastAppliedGC };
             },
-            "knownEnrolments"
+            "knownEnrolments",
+            "inspect"
         );
     }
 
@@ -3391,7 +3486,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     async rejoinCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRejoinDeviceRequest): Promise<void> {
-        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(
             setting,
             request.signal,
@@ -3401,14 +3495,12 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
     }
 
     async collectCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcCollectionRequest) {
-        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(setting, request.signal, (context) =>
             collectCouchDBGcBatch(context, request)
         );
     }
 
     async resumeCouchDBGcBatch(setting: RemoteDBSettings, request: CouchDBGcResumeRequest) {
-        requireCouchDBGCFullPull(setting);
         return this.withCouchDBGcManagement(setting, request.signal, (context) => resumeCouchDBGcBatch(context, request));
     }
 

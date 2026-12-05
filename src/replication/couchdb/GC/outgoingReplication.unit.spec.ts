@@ -342,10 +342,7 @@ async function createConflictCatchUp({
         }
     };
     const readLocalMergeSettings = vi.fn(() => localMergeSettings);
-    const prepareWithPull = (
-        includePull: boolean,
-        setting: Parameters<typeof prepareGcTransfer>[0] = gcSettings
-    ) => {
+    const prepareWithPull = (includePull: boolean) => {
         const options: Parameters<typeof prepareGcTransfer>[3] = {
             readLocalMergeSettings,
             readAdmission: async () => ({ binding, authority, deviceIds: [binding.deviceId] }),
@@ -359,7 +356,7 @@ async function createConflictCatchUp({
             options.pullForGC = pullForGC;
         }
         return prepareGcTransfer(
-            setting,
+            gcSettings,
             {
                 db: local,
                 read: async (operation) => await operation(local),
@@ -377,7 +374,6 @@ async function createConflictCatchUp({
     };
     const prepare = () => prepareWithPull(true);
     const preparePushOnly = () => prepareWithPull(false);
-    const prepareWithOnDemandFetch = () => prepareWithPull(true, { ...gcSettings, readChunksOnline: true });
     return {
         local,
         remote,
@@ -387,7 +383,6 @@ async function createConflictCatchUp({
         deletion,
         prepare,
         preparePushOnly,
-        prepareWithOnDemandFetch,
         pullForGC,
         pullCompleted,
         pullCancelled,
@@ -402,19 +397,6 @@ async function createConflictCatchUp({
 }
 
 describe("CouchDB GC catch-up through ordinary Pull", () => {
-    it("requires on-demand Fetch to be disabled for an active GC authority", async () => {
-        const { prepareWithOnDemandFetch, pullForGC, transitionEntered } = await createConflictCatchUp();
-        const outcome = await prepareWithOnDemandFetch().then(
-            () => undefined,
-            (error: unknown) => error
-        );
-
-        expect(outcome).toBeInstanceOf(CouchDBGCTransferBlockedError);
-        expect(outcome).toMatchObject({ reason: "on-demand-fetch-enabled" });
-        expect(pullForGC).not.toHaveBeenCalled();
-        expect(transitionEntered).not.toHaveBeenCalled();
-    });
-
     it("refuses Push-only catch-up with the typed pull-required reason", async () => {
         const { local, binding, preparePushOnly, pullForGC, transitionEntered, transitionExited } =
             await createConflictCatchUp();
@@ -443,16 +425,23 @@ describe("CouchDB GC catch-up through ordinary Pull", () => {
                 typeof document === "object" &&
                 document !== null &&
                 "_id" in document &&
-                document._id === state?.documentId
+                document._id === state?.documentId &&
+                "lastAppliedGC" in document &&
+                document.lastAppliedGC === 1
+        );
+        const reservationIndex = writePosition.mock.calls.findIndex(
+            ([document]) => typeof document === "object" && document !== null && "applyingGeneration" in document
         );
 
         expect(result).toMatchObject({ pullCompleted: true, applied: { ...binding, lastAppliedGC: 1 } });
         expect(positionWriteIndex).toBeGreaterThanOrEqual(0);
+        expect(reservationIndex).toBeGreaterThanOrEqual(0);
         expect(pullForGC).toHaveBeenCalledExactlyOnceWith(authority.revision);
         expect(pullCompleted).toHaveBeenCalledExactlyOnceWith(authority.revision);
         await expect(remote.get(deletion.id, { rev: deletion.rev })).resolves.toMatchObject({ _deleted: true });
         await expect(local.get(chunk._id)).rejects.toMatchObject({ status: 404 });
-        expect(transitionEntered.mock.invocationCallOrder[0]).toBeLessThan(pullForGC.mock.invocationCallOrder[0]);
+        expect(transitionEntered.mock.invocationCallOrder[0]).toBeLessThan(writePosition.mock.invocationCallOrder[reservationIndex]);
+        expect(writePosition.mock.invocationCallOrder[reservationIndex]).toBeLessThan(pullForGC.mock.invocationCallOrder[0]);
         expect(pullForGC.mock.invocationCallOrder[0]).toBeLessThan(pullCompleted.mock.invocationCallOrder[0]);
         expect(pullCompleted.mock.invocationCallOrder[0]).toBeLessThan(clearCaches.mock.invocationCallOrder[0]);
         expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(writePosition.mock.invocationCallOrder[positionWriteIndex]);
@@ -472,7 +461,10 @@ describe("CouchDB GC catch-up through ordinary Pull", () => {
         expect(pullCancelled).toHaveBeenCalledOnce();
         expect(clearCaches).toHaveBeenCalledOnce();
         expect(clearCaches.mock.invocationCallOrder[0]).toBeLessThan(transitionExited.mock.invocationCallOrder[0]);
-        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+        await expect(readGcLocalState(local, binding)).resolves.toMatchObject({
+            lastAppliedGC: 0,
+            applyingGeneration: 1,
+        });
         await expect(local.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
         await expect(remote.get(chunk._id)).resolves.toMatchObject({ data: chunk.data });
 
@@ -645,7 +637,9 @@ describe("CouchDB GC catch-up for local conflicts", () => {
                 typeof document === "object" &&
                 document !== null &&
                 "_id" in document &&
-                document._id === state?.documentId
+                document._id === state?.documentId &&
+                "lastAppliedGC" in document &&
+                document.lastAppliedGC === 1
         );
 
         await expect(remote.get(baseChunkId)).resolves.toMatchObject({ data: chunk.data });

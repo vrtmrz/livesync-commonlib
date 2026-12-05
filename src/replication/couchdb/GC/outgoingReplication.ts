@@ -27,12 +27,18 @@ import {
     CouchDBGCTransferBlockedError,
     GcAdmissionChangedError,
     isSameGCAdmission,
-    requireCouchDBGCFullPull,
     type GCTransferAdmission,
 } from "./transferAdmission.ts";
 import { createGcChunkVerifier, reconcileGcChunks } from "./chunkRepair.ts";
 import { readGcGenerationResult, type GcDeletion } from "./generation.ts";
-import { planGcGeneration, readGcLocalState, writeGcLocalState, type GcLocalState } from "./generationState.ts";
+import { LOCAL_GC_POSITION_ID } from "../../GC/localGCPosition.ts";
+import {
+    planGcGeneration,
+    readGcLocalState,
+    reserveGCGeneration,
+    writeGcLocalState,
+    type GcLocalState,
+} from "./generationState.ts";
 import type { createVaultRemoteLocalDocuments } from "../remoteLocalDocument.ts";
 
 type Db = PouchDB.Database<EntryDoc>;
@@ -343,17 +349,23 @@ async function applyGCPositionTransition(
     };
     return await withLocalGCTransition(async () => {
         await assertCurrent();
-        const previous = await readLocal((pouch) => readGcLocalState(pouch, binding));
+        let previous = await readLocal((pouch) => readGcLocalState(pouch, binding));
         checkActive();
         const transition = planGcGeneration(authority, binding, previous);
-        if (transition.kind === "current" && previous?.rechecks.size === 0) {
+        const pendingPull = previous?.applyingGeneration !== undefined;
+        if (
+            transition.kind === "current" &&
+            previous?.rechecks.size === 0 &&
+            !pendingPull &&
+            previous.documentId === LOCAL_GC_POSITION_ID
+        ) {
             return { state: previous, pulled: false };
         }
         if (transition.kind === "unconfigured") {
             throw new GcAdmissionChangedError("CouchDB garbage collection admission has changed.");
         }
 
-        const needsPull = transition.kind === "catch-up" || Boolean(previous?.rechecks.size);
+        const needsPull = transition.kind === "catch-up" || pendingPull || Boolean(previous?.rechecks.size);
         if (needsPull && !pullForGC) {
             throw new CouchDBGCTransferBlockedError("pull-required");
         }
@@ -396,6 +408,7 @@ async function applyGCPositionTransition(
             });
         }
         if (needsPull && pullForGC) {
+            previous = await reserveGCGeneration(local.db, binding, previous, lastAppliedGC);
             try {
                 await pullForGC(authority.revision);
             } finally {
@@ -418,6 +431,7 @@ export async function prepareGcTransfer(
     options: GcTransferOptions
 ): Promise<{
     target: Db;
+    remoteId: string;
     controlRevision: string | null;
     pullCompleted?: true;
     applied?: GcLocalBinding & { lastAppliedGC: number };
@@ -428,9 +442,6 @@ export async function prepareGcTransfer(
         const admission = await readAdmission();
         checkActive();
         assertGCTransferUnlocked(admission.authority.gc);
-        if (admission.authority.gc) {
-            requireCouchDBGCFullPull(setting);
-        }
         return admission;
     };
     let admission = await readOpenAdmission();
@@ -443,11 +454,14 @@ export async function prepareGcTransfer(
     checkActive();
     const plan = planGcGeneration(authority, binding, state);
     if (plan.kind === "unconfigured") {
-        return { target: remote, controlRevision: null };
+        return { target: remote, controlRevision: null, remoteId: binding.remoteId };
     }
 
     const transition =
-        plan.kind !== "current" || state?.rechecks.size
+        plan.kind !== "current" ||
+        state?.rechecks.size ||
+        state?.applyingGeneration !== undefined ||
+        state?.documentId !== LOCAL_GC_POSITION_ID
             ? await applyGCPositionTransition(setting, local, remote, admission, options)
             : undefined;
     state = transition?.state ?? state;
@@ -458,6 +472,7 @@ export async function prepareGcTransfer(
     const { lastAppliedGC } = state;
     return {
         target: remote,
+        remoteId: binding.remoteId,
         controlRevision: authority.revision,
         ...(transition?.pulled ? { pullCompleted: true } : {}),
         applied:

@@ -1,5 +1,6 @@
 import { readMetadataChunkReferences } from "../../../common/metadataChunkReferences.ts";
 import type { EntryDoc } from "../../../common/types.ts";
+import { DEVICE_AGREEMENT_CONTROL_ID } from "../../GC/localGCPosition.ts";
 import type { DeviceAgreementAuthority, DeviceAgreementMember } from "../../GC/membership.types.ts";
 import { parseRevisionIdentifier } from "../../../pouchdb/revisionIdentity.ts";
 import { decodeGcGenerationControl } from "./generation.ts";
@@ -17,7 +18,7 @@ import {
 
 export type { DeviceAgreementAuthority, DeviceAgreementMember } from "../../GC/membership.types.ts";
 
-export const DEVICE_AGREEMENT_CONTROL_ID = "livesync-gc-control-v1";
+export { DEVICE_AGREEMENT_CONTROL_ID } from "../../GC/localGCPosition.ts";
 
 const CONTROL_FIELDS = [
     "_id",

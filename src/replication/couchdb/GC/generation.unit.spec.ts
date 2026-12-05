@@ -16,7 +16,9 @@ import {
     type GcDeletion,
     type GcOpenGenerationControl,
 } from "./generation.ts";
-import { planGcGeneration, readGcLocalState, writeGcLocalState } from "./generationState.ts";
+import { LOCAL_GC_POSITION_ID, readPhysicalGCPosition } from "../../GC/localGCPosition.ts";
+import { digestEntries } from "../../GC/protocolDigest.ts";
+import { planGcGeneration, readGcLocalState, reserveGCGeneration, writeGcLocalState } from "./generationState.ts";
 import { createVaultRemoteLocalDocuments } from "../remoteLocalDocument.ts";
 
 const remoteId = "a".repeat(64);
@@ -292,5 +294,40 @@ describe("CouchDB GC local applied generation", () => {
             lastAppliedGC: 1,
             rechecks: new Map([["h:x", "2-delete-x"]]),
         });
+    });
+
+    it("reserves the physical database before G1 is applied and prevents replacing it with another remote's G0", async () => {
+        const db = database();
+        const baseline = await writeGcLocalState(db, binding, undefined, { lastAppliedGC: 0, rechecks: new Map() });
+        await expect(readPhysicalGCPosition(db)).resolves.toEqual({ kind: "unbound" });
+        const reservation = await reserveGCGeneration(db, binding, baseline, 1);
+
+        await db.close();
+        const reopened = new MemoryPouch(db.name);
+        databases.splice(databases.indexOf(db), 1, reopened);
+        await expect(readPhysicalGCPosition(reopened)).resolves.toEqual({ kind: "applying", remoteId });
+        await expect(readGcLocalState(reopened, binding)).resolves.toMatchObject({ lastAppliedGC: 0 });
+        await expect(writeGcLocalState(reopened, { ...binding, remoteId: "b".repeat(64) }, undefined, {
+            lastAppliedGC: 0, rechecks: new Map(),
+        })).rejects.toThrow("position could not be verified");
+
+        await writeGcLocalState(reopened, binding, reservation, { lastAppliedGC: 1, rechecks: new Map() });
+        await expect(readPhysicalGCPosition(reopened)).resolves.toEqual({ kind: "applied", remoteId, lastAppliedGC: 1 });
+    });
+
+    it("treats an earlier preview control as affiliation until the local checkpoint is verified", async () => {
+        const db = database();
+        const protocol = "livesync-gc-applied-v1";
+        const legacyId = `_local/${protocol}-${digestEntries([protocol, remoteId, binding.deviceId, binding.databaseId], [])}`;
+        await db.put({ _id: DEVICE_AGREEMENT_CONTROL_ID, gc: open(), remoteId, version: 1, members });
+        await db.put({ _id: legacyId, ...binding, lastAppliedGC: 1, rechecks: [], version: 1 });
+
+        await expect(readPhysicalGCPosition(db)).resolves.toEqual({ kind: "applying", remoteId });
+        const existing = await readGcLocalState(db, binding);
+        expect(existing).toMatchObject({ documentId: legacyId, lastAppliedGC: 1 });
+        await writeGcLocalState(db, binding, existing, { lastAppliedGC: 1, rechecks: new Map() });
+
+        await expect(readGcLocalState(db, binding)).resolves.toMatchObject({ documentId: LOCAL_GC_POSITION_ID });
+        await expect(readPhysicalGCPosition(db)).resolves.toEqual({ kind: "applied", remoteId, lastAppliedGC: 1 });
     });
 });

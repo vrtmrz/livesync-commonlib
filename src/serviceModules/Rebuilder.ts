@@ -755,6 +755,12 @@ Are you sure you wish to proceed?`;
             await delay(1000);
         }
 
+        if (scope) {
+            await withGcFreshFetchProvider(this.replicator, settings, (provider) =>
+                provider.reserveCouchDBGcFreshPull(scope)
+            );
+        }
+
         let localDB = this.database.localDatabase.localDatabase;
         if (checkpoint && !scope && (await localDB.info()).doc_count == 0) {
             this._log(

@@ -181,7 +181,7 @@ export async function ensureDatabaseIsCompatible(
     currentVersionRange: ChunkVersionRange,
     nodeDeviceInfo: DeviceInfo,
     recordTweakAssessment?: (assessment: TweakAssessment) => void,
-    beforeRegisteringDevice?: () => Promise<void>
+    beforeWritingMilestone?: (registeringDevice: boolean) => Promise<void>
 ): Promise<ENSURE_DB_RESULT> {
     const remoteMilestone = await resolveWithIgnoreKnownError<EntryMilestoneInfo | false>(
         db.get(MILESTONE_DOC_ID),
@@ -195,9 +195,7 @@ export async function ensureDatabaseIsCompatible(
         currentVersionRange,
         nodeDeviceInfo,
         async (info) => {
-            if (registeringDevice) {
-                await beforeRegisteringDevice?.();
-            }
+            await beforeWritingMilestone?.(registeringDevice);
             await db.put(info);
         },
         recordTweakAssessment

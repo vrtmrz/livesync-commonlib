@@ -76,6 +76,7 @@ export interface CouchDBGcManagement {
     enrolCouchDBGc(setting: RemoteDBSettings, request?: CouchDBGcEnrolmentRequest): Promise<CouchDBGcEnrolmentResult>;
     getCouchDBGcMembership(setting: RemoteDBSettings, signal?: AbortSignal): Promise<CouchDBGcMembershipSnapshot>;
     getCouchDBGcFreshFetchState(setting: RemoteDBSettings): Promise<CouchDBGcFreshFetchState | undefined>;
+    reserveCouchDBGcFreshPull(scope: CouchDBGcFreshFetchScope): Promise<void>;
     pullCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<boolean>;
     completeCouchDBGcFreshFetch(setting: RemoteDBSettings, scope: CouchDBGcFreshFetchScope): Promise<void>;
     removeCouchDBGcDevice(setting: RemoteDBSettings, request: CouchDBGcRemoveDeviceRequest): Promise<void>;
@@ -107,7 +108,10 @@ export type CouchDBGCDeviceManagement = Pick<
 /** Fresh Fetch operations bound to the active CouchDB Replicator instance. */
 export type CouchDBGCFreshFetchManagement = Pick<
     CouchDBGcManagement,
-    "getCouchDBGcFreshFetchState" | "pullCouchDBGcFreshFetch" | "completeCouchDBGcFreshFetch"
+    | "getCouchDBGcFreshFetchState"
+    | "reserveCouchDBGcFreshPull"
+    | "pullCouchDBGcFreshFetch"
+    | "completeCouchDBGcFreshFetch"
 >;
 
 /** Device Sync Summary session operations bound to the active CouchDB Replicator instance. */
