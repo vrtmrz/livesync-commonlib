@@ -7,7 +7,7 @@ import { isVaultScanCompleted, type VaultScanOptions, type VaultScanResult } fro
 import { collectDeletedFilesWithRunner } from "./offlineScanner/metadata";
 import { runOfflineScan, type ScanAttemptContext } from "./offlineScanner/database";
 import { synchroniseFilePairs } from "./offlineScanner/scan";
-import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
+import { FullScanModes, OfflineDeletionDecisions, type FullScanOptions } from "./offlineScanner/types";
 
 export { isVaultScanCompleted, VaultScanResults } from "@lib/services/base/VaultScanResult";
 export type { VaultScanResult } from "@lib/services/base/VaultScanResult";
@@ -20,8 +20,10 @@ export {
     FullScanModes,
     ExtraOnRemote,
     ExtraOnLocal,
+    OfflineDeletionDecisions,
 } from "./offlineScanner/types";
 export type {
+    OfflineDeletionDecision,
     FilePairProcessResult,
     MetadataDocumentNamespace,
     OfflineScanUnresolvedDiagnostic,
@@ -49,8 +51,56 @@ export {
     updateToStorage,
     syncStorageAndDatabase,
 } from "./offlineScanner/files";
-export { getFilePairState, resolveFilePairAction, processFilePair } from "./offlineScanner/scan.filePair";
+export {
+    getFilePairState,
+    resolveFilePairAction,
+    processFilePair,
+    isOfflineLocalDeletion,
+    getOfflineDeletionLimit,
+} from "./offlineScanner/scan.filePair";
 export { synchroniseAllFilesBetweenDBandStorage } from "./offlineScanner/scan";
+
+/** The number of paths listed when confirming offline deletions. */
+const OFFLINE_DELETION_PREVIEW_COUNT = 10;
+
+/**
+ * Create the confirmation used when a scan finds more offline local deletions than its limit.
+ * @param host - Borrowed confirmation and translation capabilities.
+ * @returns A question whose default, dismissal, and unrecognised answers keep the files for a later scan.
+ * @remarks Headless hosts answer with the default action without asking, so the default must never delete.
+ */
+export function createOfflineDeletionConfirmation(
+    host: NecessaryServices<"API", never>
+): NonNullable<FullScanOptions["confirmOfflineDeletions"]> {
+    return async (paths, limit) => {
+        const translate = host.services.context.translate;
+        const DELETE = translate("offlineScanner.optionDeleteEverywhere");
+        const RESTORE = translate("offlineScanner.optionRestore");
+        const LATER = translate("offlineScanner.optionLater");
+        const listed = paths.slice(0, OFFLINE_DELETION_PREVIEW_COUNT).map((path) => `- \`${path}\``);
+        if (paths.length > listed.length) {
+            listed.push(
+                translate("offlineScanner.msgMoreOfflineDeletions", { count: `${paths.length - listed.length}` })
+            );
+        }
+        const message = translate("offlineScanner.msgConfirmOfflineDeletions", {
+            count: `${paths.length}`,
+            limit: `${limit}`,
+            paths: listed.join("\n"),
+        });
+        const answer = await host.services.API.confirm.askSelectStringDialogue(message, [DELETE, RESTORE, LATER], {
+            title: translate("offlineScanner.titleConfirmOfflineDeletions"),
+            defaultAction: LATER,
+        });
+        if (answer === DELETE) {
+            return OfflineDeletionDecisions.DELETE;
+        }
+        if (answer === RESTORE) {
+            return OfflineDeletionDecisions.RESTORE;
+        }
+        return OfflineDeletionDecisions.LATER;
+    };
+}
 
 /**
  * Check configuration, suspension, and remediation policy before a full scan.
@@ -220,6 +270,7 @@ export function useOfflineScanner(
 ) {
     const log = createInstanceLogFunction("SF:OfflineScanner", host.services.API);
     const errorManager = new UnresolvedErrorManager(host.services.appLifecycle, host.services.context.events);
+    const confirmOfflineDeletions = createOfflineDeletionConfirmation(host);
 
     // Handler for vault scanning
     const handleScanVault = async (
@@ -235,6 +286,7 @@ export function useOfflineScanner(
             strictContentCheck: scanOptions?.strictContentCheck,
             onReflectionFailed: scanOptions?.onReflectionFailed,
             reflectionOperation: scanOptions?.reflectionOperation,
+            confirmOfflineDeletions,
         });
     };
     // Bind handlers to lifecycle events

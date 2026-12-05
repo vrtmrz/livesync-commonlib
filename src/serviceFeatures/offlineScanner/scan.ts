@@ -5,6 +5,7 @@ import {
     LOG_LEVEL_INFO,
     LOG_LEVEL_NOTICE,
     LOG_LEVEL_VERBOSE,
+    type FilePathWithPrefix,
     type FilePathWithPrefixLC,
     type ObsidianLiveSyncSettings,
 } from "@lib/common/types";
@@ -27,8 +28,16 @@ import {
     type DeletionRecoveryContext,
     type DeletionRecoveryProgress,
 } from "./scan.deletionRecovery";
-import { processFilePairWithContext } from "./scan.filePair";
-import { FilePairProcessResults, type FullScanOptions, type FilePair, type FilePairProcessResult } from "./types";
+import { collectOfflineLocalDeletions, getOfflineDeletionLimit, processFilePairWithContext } from "./scan.filePair";
+import { getPathFromEntry } from "./paths";
+import {
+    FilePairProcessResults,
+    OfflineDeletionDecisions,
+    type FullScanOptions,
+    type FilePair,
+    type FilePairProcessResult,
+    type OfflineDeletionDecision,
+} from "./types";
 
 /**
  * Run one scan at a time for each backing-store owner.
@@ -245,6 +254,66 @@ function reportScanResult(
 }
 
 /**
+ * Ask the host about offline deletions above the limit.
+ * @returns The host's decision. A missing or failing confirmation, or an unrecognised answer, keeps the files for a later scan.
+ */
+async function askOfflineDeletions(
+    options: FullScanOptions,
+    paths: FilePathWithPrefix[],
+    limit: number,
+    log: LogFunction
+): Promise<OfflineDeletionDecision> {
+    if (!options.confirmOfflineDeletions) {
+        return OfflineDeletionDecisions.LATER;
+    }
+    try {
+        const answer = await options.confirmOfflineDeletions(paths, limit);
+        return Object.values(OfflineDeletionDecisions).includes(answer) ? answer : OfflineDeletionDecisions.LATER;
+    } catch (error) {
+        log("Offline deletions could not be confirmed; they are kept for a later scan.", LOG_LEVEL_VERBOSE);
+        log(error, LOG_LEVEL_VERBOSE);
+        return OfflineDeletionDecisions.LATER;
+    }
+}
+
+/**
+ * Count offline local deletions before any pair is processed and decide how to handle them.
+ * @param pairs - Pairs which ordinary pair processing will handle.
+ * @param pairCount - The number of pairs compared by the scan, which sets the limit.
+ * @returns The decision for each counted pair.
+ * @remarks Up to the limit, the deletions are recorded without asking. Above it, the host decides for every
+ * candidate. Candidates kept for later retain their last-seen records, so the next scan decides again.
+ */
+async function decideOfflineDeletions(
+    host: NecessaryServices<"setting" | "path", never>,
+    pairs: readonly FilePair[],
+    pairCount: number,
+    fileStatus: FileStatusContext,
+    options: FullScanOptions,
+    log: LogFunction
+): Promise<Map<FilePair, OfflineDeletionDecision>> {
+    const candidates = collectOfflineLocalDeletions(host, pairs, fileStatus, options);
+    const limit = getOfflineDeletionLimit(pairCount);
+    let decision: OfflineDeletionDecision = OfflineDeletionDecisions.DELETE;
+    if (candidates.length > limit) {
+        const paths = candidates.map((pair) => getPathFromEntry(host, pair.doc!));
+        decision = await askOfflineDeletions(options, paths, limit, log);
+        if (decision === OfflineDeletionDecisions.LATER) {
+            log(
+                `${paths.length} files missing from storage exceed the limit of ${limit} offline deletions; they are kept for a later scan.`,
+                LOG_LEVEL_NOTICE
+            );
+            for (const path of paths) {
+                log(`Offline deletion kept for a later scan: ${path}`, LOG_LEVEL_VERBOSE);
+            }
+        } else {
+            log(`Offline deletions above the limit of ${limit}: ${decision} ${paths.length} files`, LOG_LEVEL_INFO);
+        }
+    }
+    return new Map(candidates.map((pair) => [pair, decision]));
+}
+
+/**
  * Finish interrupted cleanup before reconciling the remaining collected pairs.
  * @param options - File reconciliation policy and handling of partial failures.
  * @returns The aggregate result and a deferred report, which the caller emits after confirming readiness.
@@ -282,6 +351,14 @@ export async function synchroniseFilePairs(
         log,
         progress: { applied: 0, deferred: 0, pending: 0 },
     };
+    const offlineDeletions = await decideOfflineDeletions(
+        host,
+        pairs.filter((pair) => !cleanup.has(pair) && !recoveries.has(pair)),
+        pairs.length,
+        fileStatus,
+        options,
+        log
+    );
     const iteration: ScanIterationContext = {
         runFile,
         progress,
@@ -291,7 +368,9 @@ export async function synchroniseFilePairs(
             if (cleanupOnly || recoveries.has(pair)) {
                 return processDeletionRecoveryPair(recovery, pair, cleanupOnly, scan);
             }
-            return processFilePairWithContext(host, pair, { options, log, fileStatus, scan });
+            // A deletion which the plan did not count is never recorded without confirmation.
+            const offlineDeletion = offlineDeletions.get(pair) ?? OfflineDeletionDecisions.LATER;
+            return processFilePairWithContext(host, pair, { options, log, fileStatus, scan, offlineDeletion });
         },
     };
     await synchroniseScanPhases(iteration, [cleanup, pairs.filter((pair) => !cleanup.has(pair))]);
