@@ -15,7 +15,7 @@ import {
     synchroniseAllFilesBetweenDBandStorage,
     type FullScanOptions,
 } from "./offlineScanner";
-import { captureFileStatus, loadFileStatus } from "./offlineScanner/fileStatus";
+import { captureFileStatus, loadFileStatus, rememberFileMTime } from "./offlineScanner/fileStatus";
 import { collectOfflineLocalDeletions } from "./offlineScanner/scan.filePair";
 
 const TOTAL_PAIRS = 155;
@@ -46,17 +46,18 @@ function makeDoc(path: string, options: { deleted?: boolean; mtime?: number; con
 }
 
 /**
- * Build a scan of 155 pairs: `candidates` database-only entries whose files were seen on an earlier run,
- * padded with deleted database-only entries, which the scan skips without I/O.
+ * Build a scan of 155 pairs: `candidates` database-only entries whose files were seen on an earlier run and
+ * `unseen` database-only entries without a last-seen record, padded with deleted database-only entries, which
+ * the scan skips without I/O.
  */
-function createScan(candidates: number) {
+function createScan(candidates: number, unseen = 0) {
     const docs: MetaEntry[] = [];
     let persisted: Record<string, number> = {};
     for (let i = 0; i < TOTAL_PAIRS; i++) {
-        const missing = i < candidates;
-        const path = `${missing ? "missing" : "deleted"}-${String(i).padStart(3, "0")}.md`;
-        docs.push(makeDoc(path, { deleted: !missing }));
-        if (missing) persisted[path] = LAST_SEEN;
+        const kind = i < candidates ? "missing" : i < candidates + unseen ? "unseen" : "deleted";
+        const path = `${kind}-${String(i).padStart(3, "0")}.md`;
+        docs.push(makeDoc(path, { deleted: kind === "deleted" }));
+        if (kind === "missing") persisted[path] = LAST_SEEN;
     }
     const kvDB = {
         get: vi.fn(async () => ({ ...persisted })),
@@ -95,7 +96,9 @@ function createScan(candidates: number) {
         serviceModules: { storageAccess: { getFiles: vi.fn(async () => []) }, fileHandler },
     } as any;
     const log = vi.fn<LogFunction>();
-    const candidatePaths = docs.filter((doc) => !doc.deleted).map((doc) => doc.path);
+    const pathsOf = (kind: string) => docs.filter((doc) => doc.path.startsWith(`${kind}-`)).map((doc) => doc.path);
+    const candidatePaths = pathsOf("missing");
+    const unseenPaths = pathsOf("unseen");
     const scan = async (options: Partial<FullScanOptions> = {}) => {
         const result = await synchroniseAllFilesBetweenDBandStorage(host, log, {} as any, {
             mode: FullScanModes.NEWER_WINS,
@@ -104,7 +107,7 @@ function createScan(candidates: number) {
         await vi.runAllTimersAsync();
         return result;
     };
-    return { host, fileHandler, confirm, log, candidatePaths, scan, persisted: () => persisted };
+    return { host, fileHandler, confirm, log, candidatePaths, unseenPaths, scan, persisted: () => persisted };
 }
 
 describe("offline deletion limit", () => {
@@ -146,6 +149,23 @@ describe("offline deletion limit", () => {
         expect(f.fileHandler.deleteFileFromDB.mock.calls.map(([path]) => path).sort()).toEqual(f.candidatePaths);
         expect(f.fileHandler.reflectDatabaseEntry).not.toHaveBeenCalled();
         expect(f.persisted()).toEqual({});
+    });
+
+    it("keeps a deletion which appears after the candidates were counted", async () => {
+        const f = createScan(17, 1);
+        const [uncounted] = f.unseenPaths;
+        const confirmOfflineDeletions = vi.fn(async () => {
+            // A record written while the host is asking turns this entry into a deletion which the plan did not count.
+            rememberFileMTime(captureFileStatus(f.host.services.keyValueDB), uncounted, LAST_SEEN);
+            return OfflineDeletionDecisions.DELETE;
+        });
+
+        await f.scan({ confirmOfflineDeletions });
+
+        expect(confirmOfflineDeletions).toHaveBeenCalledExactlyOnceWith(f.candidatePaths, 16);
+        expect(f.fileHandler.deleteFileFromDB.mock.calls.map(([path]) => path).sort()).toEqual(f.candidatePaths);
+        expect(f.fileHandler.reflectDatabaseEntry).not.toHaveBeenCalled();
+        expect(f.persisted()).toEqual({ [uncounted]: LAST_SEEN });
     });
 
     it("restores the files and records the database times when asked to restore", async () => {
