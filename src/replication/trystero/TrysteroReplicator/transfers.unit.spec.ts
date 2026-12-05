@@ -190,6 +190,22 @@ describe("transfer state and orchestration", () => {
         }
     );
 
+    it("does not register an active transfer when GC peer agreement fails", async () => {
+        const h = harness();
+        h.checkTweakValues.mockImplementation(async () => {
+            h.trace.push("gc-mismatch");
+            return false;
+        });
+
+        const result = await h.transfers.replicateFrom("peer", false, false, false);
+
+        expect(result).toMatchObject({ status: "failed" });
+        expect(h.transfers.replicateFromPeers.size).toBe(0);
+        expect(h.progress).not.toHaveBeenCalled();
+        expect(h.replicate).not.toHaveBeenCalled();
+        expect(h.trace).toEqual(["auth", "gc-mismatch"]);
+    });
+
     it("cancels an already-aborted pull before requesting peer agreement", async () => {
         const h = harness();
         const controller = new AbortController();
