@@ -994,8 +994,13 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 const holderTransfer = vi
                     .spyOn(operations(collector.replicator), "runSyncTransfer")
                     .mockImplementation(async (...args) => {
-                        expect((await remote.get<EntryLeaf>(chunkId)).data).toBe(data);
-                        return await enableHolderTransfer(...args);
+                        // Start listening for transfer events while checking the restored Chunk.
+                        const [chunk, result] = await Promise.all([
+                            remote.get<EntryLeaf>(chunkId),
+                            enableHolderTransfer(...args),
+                        ]);
+                        expect(chunk.data).toBe(data);
+                        return result;
                     });
                 await expect(
                     collector.replicator.openOneShotReplication(settings, false, false, transferMode)
