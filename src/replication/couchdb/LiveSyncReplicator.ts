@@ -3599,6 +3599,12 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     throw new Error("The local device is not admitted to write a Device Sync Summary.");
                 }
             };
+            const requireCurrentPhysicalBinding = async () => {
+                requireCouchDBGCPhysicalBinding(
+                    await this.readLocalDatabase(localOwner, readPhysicalGCPosition),
+                    remoteId
+                );
+            };
             const store = createDeviceSyncSummaryStore(
                 documents,
                 () => {
@@ -3609,6 +3615,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                     const { current, authority } = await readAgreementState();
                     assertSummaryWriteAdmission(current, deviceId);
                     assertSummaryMembership(authority.deviceIds);
+                    await requireCurrentPhysicalBinding();
                 }
             );
             return await use({
@@ -3645,6 +3652,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator implem
                         ) {
                             throw new Error("The Device Sync Summary readmission binding changed.");
                         }
+                        await requireCurrentPhysicalBinding();
                         check?.();
                     };
                     const checkSnapshot = () => assertSummaryReadmissionOpen(milestone);

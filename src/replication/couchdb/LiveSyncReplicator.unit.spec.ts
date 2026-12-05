@@ -230,6 +230,48 @@ describe("LiveSyncCouchDBReplicator local GC binding", () => {
         }
     });
 
+    it("refuses to publish a summary when an applied database switches back to a remote at G0", async () => {
+        const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const deviceId = "switching-summary-device";
+        const settings = continuousSettings({ readChunksOnline: false });
+        const replicator = createOneShotReplicator(remote);
+        Object.assign(replicator.env.services.database, { localDatabase: localDatabaseOwner(local) });
+        connectContinuousTestReplicator(replicator, remote);
+
+        try {
+            await local.put({ _id: NODEINFO_DOCID, type: "nodeinfo", nodeid: deviceId });
+            const databaseId = await local.id();
+            const remoteId = createHash("sha256").update(JSON.stringify([await remote.id(), 1])).digest("hex");
+            await remote.put(gcMilestone(deviceId, 1));
+            await (remote as PouchDB.Database).put({
+                _id: DEVICE_AGREEMENT_CONTROL_ID,
+                version: 1,
+                remoteId,
+                members: [{ deviceId, databaseId }],
+                gc: { state: "open", completedGeneration: 0 },
+            });
+            const boundRemote = { remoteId: "a".repeat(64), deviceId, databaseId };
+            await initialiseGcFreshFetchPosition(local, boundRemote, 1, true);
+            const writes = vi.spyOn(remote, "put");
+
+            await expect(
+                replicator.withDeviceSyncSummaryStore(settings, async (session) => {
+                    expect(session.deviceIds).toEqual([deviceId]);
+                    return await publishDeviceSyncSummary(session, {
+                        databaseId,
+                        through: "1",
+                        lastAppliedGC: (await session.readAppliedGC?.()) ?? null,
+                        anchors: [{ id: "local-only.md", rev: "1-local" }],
+                    });
+                })
+            ).resolves.toBeUndefined();
+            expect(writes).not.toHaveBeenCalled();
+        } finally {
+            await Promise.all([local.destroy(), remote.destroy()]);
+        }
+    });
+
     it("requires full Pull before a legacy G0 control can start collection", async () => {
         const local = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remote = new HttpPouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });

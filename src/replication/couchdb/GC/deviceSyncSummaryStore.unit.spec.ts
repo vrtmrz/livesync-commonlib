@@ -16,6 +16,7 @@ import {
 import { Logger } from "@lib/common/logger.ts";
 import { enableEncryption } from "@lib/pouchdb/encryption.ts";
 import { PouchDB } from "@lib/pouchdb/pouchdb-http.ts";
+import { LOCAL_GC_POSITION_ID } from "../../GC/localGCPosition.ts";
 import {
     DEVICE_AGREEMENT_CONTROL_ID,
     publishDeviceSyncSummary,
@@ -152,14 +153,21 @@ function createRemote(overrides: Partial<RemoteDBSettings> = {}, hostname = "pri
         );
     }
     const localDatabase = {
-        get: vi.fn(async () => ({ _id: NODEINFO_DOCID, nodeid: DEVICE })),
+        get: vi.fn(async (id: string): Promise<unknown> => {
+            if (id === NODEINFO_DOCID) return { _id: NODEINFO_DOCID, nodeid: DEVICE };
+            throw Object.assign(new Error("missing"), { name: "not_found", status: 404 });
+        }),
         id: vi.fn(async () => DATABASE),
+    };
+    const localOwner = {
+        localDatabase,
+        readFromDatabase: <T>(read: (db: typeof localDatabase) => Promise<T>) => read(localDatabase),
     };
     const close = vi.fn(() => db.close());
     const replicator = new LiveSyncCouchDBReplicator({
         services: {
             API: { isMobile: () => false, addLog: Logger },
-            database: { localDatabase: { localDatabase } },
+            database: { localDatabase: localOwner },
         },
     } as never);
     const connect = vi.spyOn(replicator, "connectRemoteCouchDBWithSetting").mockResolvedValue({ db, close } as never);
@@ -338,6 +346,32 @@ describe("CouchDB Device Sync Summary transport", () => {
             )
         ).resolves.toBeUndefined();
         expect(requests.every(({ method, path }) => method === "GET" || path === "/vault/_all_docs")).toBe(true);
+    });
+
+    it("rejects owner readmission once the database starts applying a GC generation from another remote", async () => {
+        const { localDatabase, milestone, replicator, requests, setting } = createRemote({ encrypt: false });
+        milestone.accepted_nodes = [];
+        const get = localDatabase.get.getMockImplementation()!;
+        localDatabase.get.mockImplementation(async (id) => {
+            if (id !== LOCAL_GC_POSITION_ID) return await get(id);
+            return {
+                _id: LOCAL_GC_POSITION_ID,
+                _rev: "0-1",
+                version: 2,
+                deviceId: DEVICE,
+                databaseId: DATABASE,
+                remoteId: "b".repeat(64),
+                lastAppliedGC: 0,
+                applyingGeneration: 1,
+            };
+        });
+
+        await expect(
+            replicator.withDeviceSyncSummaryStore(setting, (session) =>
+                publishDeviceSyncSummaryForReadmission(session, READMISSION)
+            )
+        ).resolves.toBeUndefined();
+        expect(requests.some(({ method }) => method === "PUT")).toBe(false);
     });
 
     it("checks retirement after binding reads and before issuing a management PUT", async () => {
