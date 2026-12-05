@@ -7,6 +7,7 @@ import {
     type LoadedEntry,
     type MetaEntry,
 } from "@lib/common/types";
+import { ICHeader } from "@lib/common/models/fileaccess.const";
 import { createServiceContext } from "@lib/services/base/ServiceBase";
 import { FullScanModes, processFilePair } from "@lib/serviceFeatures/offlineScanner";
 import { captureFileStatus, flushFileStatus, loadFileStatus } from "@lib/serviceFeatures/offlineScanner/fileStatus";
@@ -18,6 +19,7 @@ import {
 } from "../../../_tools/fixtures/file-handler-context";
 import { createFileHandlerContext, type FileHandlerContext, type ServiceFileHandlerDependencies } from "./context";
 import { deleteFileFromDB, deleteFileFromDBIfPresent } from "./deletion";
+import { forgetLastSeen } from "./lastSeen";
 import { applyDatabaseEntryToStorage } from "./reflection";
 import { renameFileInDBCore } from "./renaming";
 import { storeFileToDB } from "./saving";
@@ -102,19 +104,21 @@ describe("last-seen records during ordinary file handling", () => {
         expect(await nextStartAction(f.persisted(), restored)).toBe("update-storage");
     });
 
+    // The retained record in the cases below is what makes them fail without the change: a map which was never
+    // loaded is empty, so flushing it would write an empty object whether or not the path was forgotten.
     it("forgets a path whose deletion the database already represents", async () => {
-        const f = fixtureWithStore({ [path]: SEEN });
+        const f = fixtureWithStore({ [path]: SEEN, "keep.md": 300 });
         f.db.fetchEntryMeta.mockResolvedValue(makeMetaEntry(path, "2-deleted", { deleted: true }));
 
         await expect(deleteFileFromDBIfPresent(f.ctx, path)).resolves.toBe(true);
 
-        expect(await f.persist()).toEqual({});
+        expect(await f.persist()).toEqual({ "keep.md": 300 });
     });
 
     it("forgets the source of a completed rename without recording the destination", async () => {
         const sourcePath = "old.md" as FilePathWithPrefix;
         const targetPath = "new.md" as FilePathWithPrefix;
-        const f = fixtureWithStore({ [sourcePath]: SEEN });
+        const f = fixtureWithStore({ [sourcePath]: SEEN, "keep.md": 300 });
         f.files.set(targetPath, makeFile(targetPath, "renamed content", { mtime: SEEN }));
         f.db.fetchEntryMeta.mockImplementation(async (target) =>
             (typeof target === "string" ? target : target.path) === sourcePath
@@ -125,14 +129,14 @@ describe("last-seen records during ordinary file handling", () => {
         await expect(renameFileInDBCore(f.ctx, makeFileStub(targetPath), sourcePath)).resolves.toBe(true);
 
         expect(f.db.delete).toHaveBeenCalledExactlyOnceWith(sourcePath);
-        expect(await f.persist()).toEqual({});
+        expect(await f.persist()).toEqual({ "keep.md": 300 });
         expect(await nextStartAction(f.persisted(), makeMetaEntry(sourcePath, "3-restored", { mtime: RESTORED }))).toBe(
             "update-storage"
         );
     });
 
     it("forgets a path after applying another device's deletion to storage", async () => {
-        const f = fixtureWithStore({ [path]: SEEN });
+        const f = fixtureWithStore({ [path]: SEEN, "keep.md": 300 });
         f.files.set(path, makeFile(path, "stale body\n", { mtime: SEEN }));
         const deletion = makeMetaEntry(path, "2-deleted", { deleted: true });
 
@@ -141,10 +145,46 @@ describe("last-seen records during ordinary file handling", () => {
         });
 
         expect(f.storage.deleteVaultItem).toHaveBeenCalledExactlyOnceWith(path);
-        expect(await f.persist()).toEqual({});
+        expect(await f.persist()).toEqual({ "keep.md": 300 });
         expect(await nextStartAction(f.persisted(), makeMetaEntry(path, "3-restored", { mtime: RESTORED }))).toBe(
             "update-storage"
         );
+    });
+
+    it("writes the remaining records itself, without waiting for a scan to flush them", async () => {
+        vi.useFakeTimers();
+        try {
+            const f = fixtureWithStore({ [path]: SEEN, "keep.md": 300 });
+            const file = makeFile(path, "displayed bytes", { mtime: SEEN });
+            f.files.set(path, file);
+            f.db.fetchEntry.mockResolvedValue(loaded(path, "2-current"));
+
+            await expect(deleteFileFromDB(f.ctx, file)).resolves.toBe(true);
+            await vi.runAllTimersAsync();
+
+            expect(f.persisted()).toEqual({ "keep.md": 300 });
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it("keeps the record when a rename destination shares the comparison key", async () => {
+        const f = fixtureWithStore({ "note.md": SEEN });
+
+        await forgetLastSeen(f.ctx, ["Note.md" as FilePathWithPrefix], "note.md" as FilePathWithPrefix);
+
+        expect(f.kvDB.get).not.toHaveBeenCalled();
+        expect(f.kvDB.set).not.toHaveBeenCalled();
+    });
+
+    it("leaves internal file paths to their own features", async () => {
+        const internalPath = `${ICHeader}.obsidian/app.json` as FilePathWithPrefix;
+        const f = fixtureWithStore({ [internalPath]: SEEN });
+
+        await forgetLastSeen(f.ctx, [internalPath]);
+
+        expect(f.kvDB.get).not.toHaveBeenCalled();
+        expect(f.kvDB.set).not.toHaveBeenCalled();
     });
 
     it("neither creates nor advances a record when saving, so an offline deletion is still restored", async () => {
