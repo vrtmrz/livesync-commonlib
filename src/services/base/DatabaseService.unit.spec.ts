@@ -1,9 +1,13 @@
+import { PouchDB } from "@lib/pouchdb/pouchdb-test.ts";
+import type { DatabaseServiceDependencies } from "./DatabaseService.ts";
+import { GCRemoteMismatchError } from "@lib/replication/GC/errors.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
 import { LiveSyncLocalDB as LiveSyncLocalDBClass } from "@lib/pouchdb/LiveSyncLocalDB";
 import { ServiceContext } from "./ServiceBase";
 import { DatabaseService } from "./DatabaseService";
-import { SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
+import { ExtraSuffixIndexedDB, SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
 import type { openDatabaseParameters } from "./IService";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 
@@ -70,6 +74,58 @@ describe("DatabaseService active database ownership", () => {
     });
 });
 
+it.each([
+    { vaultName: undefined, inspectionFails: true, closeFails: false },
+    { vaultName: "vault-target", inspectionFails: true, closeFails: false },
+    { vaultName: "vault-target", inspectionFails: true, closeFails: true },
+    { vaultName: "vault-target", inspectionFails: false, closeFails: true },
+])("closes the DB probe for $vaultName (inspection fails: $inspectionFails, close fails: $closeFails)", async ({
+    vaultName, inspectionFails, closeFails,
+}) => {
+    const probe = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    await probe.info();
+    const close = probe.close.bind(probe);
+    const closeProbe = vi.spyOn(probe, "close");
+    const closeFailure = new Error("Probe close failed");
+    if (closeFails) {
+        closeProbe.mockImplementationOnce(async () => {
+            await close();
+            throw closeFailure;
+        });
+    }
+    const createProbe = vi.fn((_name: string, _options: PouchDB.Configuration.DatabaseConfiguration) => probe);
+    const pouchDB = Object.assign(function (name: string, options: PouchDB.Configuration.DatabaseConfiguration) {
+        return createProbe(name, options);
+    }, PouchDB);
+    const dependencies = {
+        pouchDB,
+        path: {},
+        vault: { getVaultName: () => "vault-selected" },
+        setting: { currentSettings: () => ({ useIndexedDBAdapter: true }) },
+        API: { addLog: vi.fn() },
+    } as unknown as DatabaseServiceDependencies;
+    const service = new TestDatabaseService(new ServiceContext(), dependencies);
+    const otherOwner = localDatabase("vault-open");
+    service.setActiveDatabase(otherOwner);
+    const refused = new GCRemoteMismatchError("Fast Fetch refused");
+    const inspect = vi.fn(async () => {
+        if (inspectionFails) throw refused;
+    });
+
+    await expect(service.withSelectedDatabaseForRead(inspect, vaultName)).rejects.toBe(
+        inspectionFails ? refused : closeFailure
+    );
+    expect(createProbe).toHaveBeenCalledOnce();
+    expect(createProbe).toHaveBeenCalledWith(
+        (vaultName ?? "vault-selected") + SuffixDatabaseName + ExtraSuffixIndexedDB,
+        expect.objectContaining({ adapter: "indexeddb" })
+    );
+    expect(inspect).toHaveBeenCalledExactlyOnceWith(probe);
+    expect(closeProbe).toHaveBeenCalledOnce();
+    expect(otherOwner.close).not.toHaveBeenCalled();
+    expect(service.localDatabaseDirect).toBe(otherOwner);
+});
+
 describe("DatabaseService reset ownership", () => {
     it("does not reset a replacement selected while the reset waits for the lifecycle lock", async () => {
         const service = createDatabaseService();
@@ -97,30 +153,60 @@ describe("DatabaseService reset ownership", () => {
     it("selects the settings-derived database before resetting it", async () => {
         const service = createDatabaseService("vault-current");
         const previous = localDatabase("vault-previous");
-        const selected = localDatabase("vault-current");
         service.setActiveDatabase(previous);
-        const open = vi.spyOn(service, "openDatabase").mockImplementation(async () => {
-            service.setActiveDatabase(selected);
-            return true;
-        });
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockResolvedValue(true);
+        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
+        const open = vi.spyOn(service, "openDatabase");
 
         await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(true);
 
         expect(open).toHaveBeenCalledWith(openParameters);
         expect(previous.resetDatabase).not.toHaveBeenCalled();
-        expect(selected.resetDatabase).toHaveBeenCalledOnce();
+        expect(service.localDatabase.dbname).toBe("vault-current");
+        expect(reset.mock.contexts).toEqual([service.localDatabase]);
     });
 
     it("does not reopen an already selected active database", async () => {
         const service = createDatabaseService("vault-current");
-        const selected = localDatabase("vault-current");
-        service.setActiveDatabase(selected);
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockResolvedValue(true);
+        await service.openDatabase(openParameters);
+        const reset = vi.spyOn(service.localDatabase, "resetDatabase").mockResolvedValue(true);
         const open = vi.spyOn(service, "openDatabase");
 
         await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(true);
 
         expect(open).not.toHaveBeenCalled();
-        expect(selected.resetDatabase).toHaveBeenCalledOnce();
+        expect(reset).toHaveBeenCalledOnce();
+    });
+
+    it("reopens the selected adapter before resetting the same Vault name", async () => {
+        let adapter = "idb";
+        class AdapterDatabaseService extends TestDatabaseService {
+            protected override modifyDatabaseOptions(_settings: unknown, name: string) {
+                return { name, options: { adapter } };
+            }
+        }
+        const service = new AdapterDatabaseService(new ServiceContext(), {
+            pouchDB: vi.fn() as never,
+            path: {} as never,
+            vault: { getVaultName: () => "vault-current" } as never,
+            setting: { currentSettings: () => ({}) } as never,
+            API: { addLog: vi.fn() } as never,
+        });
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockResolvedValue(true);
+        const close = vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue(undefined);
+        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
+        await service.openDatabase(openParameters);
+        const previous = service.localDatabase;
+
+        adapter = "indexeddb";
+        await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(true);
+
+        const selected = service.localDatabase;
+        expect(selected.dbname).toBe(previous.dbname);
+        expect(selected).not.toBe(previous);
+        expect(close.mock.contexts).toEqual([previous]);
+        expect(reset.mock.contexts).toEqual([selected]);
     });
 
     it("stops when the settings-derived database cannot be opened", async () => {
@@ -177,6 +263,20 @@ describe("DatabaseService reset ownership", () => {
 
         expect(reset.close).toHaveBeenCalledOnce();
         expect(service.localDatabaseDirect).toBeNull();
+    });
+
+    it("keeps the selected database healthy when reset is vetoed before teardown", async () => {
+        const service = createDatabaseService();
+        const owner = localDatabase("vault-current");
+        owner.isReady = true;
+        service.setActiveDatabase(owner);
+        const veto = new DatabaseResetVetoError("The database is still in use.");
+        vi.spyOn(owner, "resetDatabase").mockRejectedValueOnce(veto);
+
+        await expect(service.resetDatabase()).rejects.toBe(veto);
+        expect(service.localDatabaseDirect).toBe(owner);
+        expect(service.isDatabaseReady()).toBe(true);
+        expect(owner.close).not.toHaveBeenCalled();
     });
 
     it("discards the active database before propagating a reset error", async () => {
