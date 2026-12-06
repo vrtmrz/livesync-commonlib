@@ -5,7 +5,7 @@ import type { DatabaseUse, IDatabaseService } from "@lib/services/base/IService"
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import { VaultScanResults, type VaultScanResult } from "@lib/services/base/VaultScanResult";
 import { withLock } from "octagonal-wheels/concurrency/lock.scoped";
-import { captureFileStatus, type FileStatusContext } from "./fileStatus";
+import { captureFileStatus, noteForgottenDuringScan, type FileStatusContext } from "./fileStatus";
 import { FilePairProcessResults, type FilePairProcessResult } from "./types";
 
 type DatabaseOwner = IDatabaseService["localDatabase"];
@@ -215,6 +215,21 @@ async function processAdmittedFile(
 }
 
 /**
+ * Run one attempt while noting the paths which ordinary file handling empties meanwhile.
+ * @remarks The attempt processes its pairs from a storage listing which it took earlier. Its last-seen updates
+ * therefore ignore a path which was deleted or moved away after the attempt began, so a record cannot outlive
+ * its file.
+ */
+async function scanFromEarlierListing(scan: OfflineScan, attempt: ScanAttemptContext): Promise<VaultScanResult> {
+    const endNote = noteForgottenDuringScan(attempt.fileStatus);
+    try {
+        return await scan(attempt);
+    } finally {
+        endNote();
+    }
+}
+
+/**
  * Run one attempt under the backing-store scan lock.
  * @remarks Recheck unexpected failures after releasing the scan lock. If the connection was replaced,
  * the caller can repeat collection instead of reporting an error from the retired connection.
@@ -238,7 +253,7 @@ async function scanWithOwner(
     try {
         const fileStatus = captureFileStatus(host.services.keyValueDB);
         const attempt: ScanAttemptContext = { fileStatus, runOnDatabase: run, runFile };
-        return await withLock(fileStatus.state.scanLock, () => run(() => scan(attempt)));
+        return await withLock(fileStatus.state.scanLock, () => run(() => scanFromEarlierListing(scan, attempt)));
     } catch (error) {
         if (error instanceof ScanInterruptedError) {
             throw error;
