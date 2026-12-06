@@ -415,6 +415,15 @@ export const commonlibEnglishMessages = {
     "moduleCheckRemoteSize.titleDatabaseSizeNotify": "Setting up database size notification",
     "moduleLiveSyncMain.logUnloadingPlugin": "Unloading plugin...",
     "moduleLocalDatabase.logWaitingForReady": "Waiting for ready...",
+    "offlineScanner.msgConfirmDeferredOfflineDeletions":
+        "${count} files are in the local database but missing from storage. LiveSync is asking again because an earlier question about files which are still missing has not been settled.\n\nIf the vault folder is only partly available, for example just after restoring a backup, recording these deletions will delete the files on every device.\n\n${paths}\n\nIf you moved or renamed these files while LiveSync was not running, choose 'Delete on other devices too'. The files stay at their new paths.",
+    "offlineScanner.msgConfirmOfflineDeletions":
+        "${count} files are in the local database but missing from storage. They appear to have been deleted while LiveSync was not running. This is more than the ${limit} deletions which are recorded without confirmation.\n\nIf the vault folder is only partly available, for example just after restoring a backup, recording these deletions will delete the files on every device.\n\n${paths}\n\nIf you moved or renamed these files while LiveSync was not running, choose 'Delete on other devices too'. The files stay at their new paths.",
+    "offlineScanner.msgMoreOfflineDeletions": "…and ${count} more",
+    "offlineScanner.optionDeleteEverywhere": "Delete on other devices too",
+    "offlineScanner.optionLater": "Decide later",
+    "offlineScanner.optionRestore": "Restore the files",
+    "offlineScanner.titleConfirmOfflineDeletions": "Files deleted while LiveSync was not running",
     password: "password",
     username: "username",
     "xxhash64 is the current default.": "xxhash64 is the current default.",

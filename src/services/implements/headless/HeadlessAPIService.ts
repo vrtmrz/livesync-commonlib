@@ -16,6 +16,9 @@ declare const MANIFEST_VERSION: string | undefined;
  * service logs, and the default/conservative action is taken automatically.
  */
 export class HeadlessConfirm implements Confirm {
+    /** No person answers these questions, so a caller must not treat an answer as a person's decision. */
+    readonly unattended = true;
+
     askYesNo(message: string): Promise<"yes" | "no"> {
         console.error(`[Headless] ${message} → no`);
         return Promise.resolve("no");

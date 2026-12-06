@@ -255,18 +255,23 @@ async function scanWithOwner(
  * @param host - Owner of the database selection and backing-store scan lock.
  * @param log - Scan diagnostics, including the reason an attempt stopped.
  * @param scan - One attempt, including a fresh file collection and its reconciliation.
- * @returns The attempt's result, or a failed result when the selection is unavailable or the retry is exhausted.
- * @remarks A replacement connection for the same selection permits one retry. Explicit invalidation ends the request.
+ * @param mayRetryFurther - Whether a second replacement connection permits one further retry. It is consulted
+ * only once the first retry has been discarded.
+ * @returns The attempt's result, or a failed result when the selection is unavailable or the retries are exhausted.
+ * @remarks A replacement connection for the same selection permits one retry, and a second replacement permits one
+ * more when `mayRetryFurther` allows it. Every retry belongs to the selection captured for the request, so explicit
+ * invalidation ends the request whatever the caller allows.
  * @throws Unexpected preparation or collection failures on the current connection.
  */
 export async function runOfflineScan(
     host: NecessaryServices<"database" | "keyValueDB", never>,
     log: LogFunction,
-    scan: OfflineScan
+    scan: OfflineScan,
+    mayRetryFurther: () => boolean = () => false
 ): Promise<VaultScanResult> {
     const database = host.services.database;
     const use = database.readiness.capture();
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 2 || (attempt === 2 && mayRetryFurther()); attempt++) {
         try {
             return await runWhenScanDatabaseReady(use, () => scanWithOwner(host, log, use, database, scan));
         } catch (error) {
