@@ -20,11 +20,13 @@ import {
     ExtraOnRemote,
     FilePairProcessResults,
     FullScanModes,
+    OfflineDeletionDecisions,
     type FilePair,
     type FilePairAction,
     type FilePairProcessResult,
     type FilePairState,
     type FullScanOptions,
+    type OfflineDeletionDecision,
 } from "./types";
 
 /**
@@ -107,6 +109,94 @@ export function resolveFilePairAction(state: FilePairState, options: FullScanOpt
 }
 
 /**
+ * Decide whether a database-only pair is a local deletion made while the application was not running.
+ * @param pair - Selected observations from the shared scan collection.
+ * @param options - Scan mode and explicit extra-file policies.
+ * @param lastSeenMTime - The storage modification time last seen for the pair's comparison key.
+ * @returns True when newer-wins treats the missing file as deleted instead of restoring it.
+ * @remarks Full-scan planning and pair processing use this same decision, so the deletions which a scan
+ * applies are the deletions which its plan counted.
+ */
+export function isOfflineLocalDeletion(
+    pair: FilePair,
+    options: FullScanOptions,
+    lastSeenMTime: number | undefined
+): boolean {
+    const { doc } = pair;
+    if (options.mode !== FullScanModes.NEWER_WINS || !doc || lastSeenMTime === undefined) {
+        return false;
+    }
+    // Conflicted pairs are skipped before any action is selected.
+    if ((doc._conflicts?.length ?? 0) > 0 || getFilePairState(pair) !== "db-only") {
+        return false;
+    }
+    const recency = compareMTime(lastSeenMTime, doc.mtime);
+    return recency === BASE_IS_NEW || recency === EVEN;
+}
+
+/**
+ * Select the pairs which newer-wins would treat as offline local deletions.
+ * @param host - Borrowed settings and path services.
+ * @param pairs - Pairs which ordinary pair processing will handle.
+ * @param fileStatus - Last-seen observations loaded for this scan.
+ * @param options - Scan mode and explicit extra-file policies.
+ * @returns The candidates in collection order. No I/O is performed.
+ */
+export function collectOfflineLocalDeletions(
+    host: NecessaryServices<"setting" | "path", never>,
+    pairs: readonly FilePair[],
+    fileStatus: FileStatusContext,
+    options: FullScanOptions
+): FilePair[] {
+    const settings = host.services.setting.currentSettings();
+    return pairs.filter((pair) => {
+        if (!pair.doc) {
+            return false;
+        }
+        const key = convertCase(settings, getPathFromEntry(host, pair.doc));
+        return isOfflineLocalDeletion(pair, options, getFileMTimeFromMap(fileStatus, key));
+    });
+}
+
+/**
+ * Count the pairs which set the offline deletion limit.
+ * @param pairs - Every pair compared by the scan.
+ * @returns The number of pairs which hold a storage file or a live database entry.
+ * @remarks A retained logical deletion without a file is history rather than vault content. Counting it would
+ * raise the limit as deletions accumulate.
+ */
+export function countLiveFilePairs(pairs: readonly FilePair[]): number {
+    let count = 0;
+    for (const pair of pairs) {
+        if (getFilePairState(pair) !== "db-only-deleted") {
+            count++;
+        }
+    }
+    return count;
+}
+
+/**
+ * The largest number of offline local deletions which one scan records without asking.
+ * @param livePairCount - The number of compared pairs which hold a storage file or a live database entry.
+ * @returns Ten, or a tenth of those pairs rounded up when that is larger.
+ */
+export function getOfflineDeletionLimit(livePairCount: number): number {
+    return Math.max(10, Math.ceil(livePairCount * 0.1));
+}
+
+/**
+ * The handling which pair processing applies to an offline local deletion.
+ * @remarks A restoration is not applied here. The scan forgets the last-seen record instead, which leaves an
+ * ordinary database-only pair for the action matrix.
+ */
+export type OfflineDeletionHandling = Exclude<OfflineDeletionDecision, typeof OfflineDeletionDecisions.RESTORE>;
+
+const OFFLINE_DELETION_ACTIONS = {
+    [OfflineDeletionDecisions.DELETE]: "delete-db",
+    [OfflineDeletionDecisions.LATER]: "skip",
+} as const satisfies Record<OfflineDeletionHandling, FilePairAction>;
+
+/**
  * Process a single file pair based on the determined action from the file pair state and scan options.
  */
 export async function processFilePair(
@@ -131,6 +221,11 @@ export interface FilePairContext {
     readonly fileStatus: FileStatusContext;
     readonly log: LogFunction;
     readonly scan?: ScanFileOperations;
+    /**
+     * Handling of an offline local deletion, supplied by a full scan after counting its candidates.
+     * Standalone calls omit it and record the deletion without asking.
+     */
+    readonly offlineDeletion?: OfflineDeletionHandling;
 }
 
 function recordFileMTime({ fileStatus, log }: FilePairContext, key: string, mtime: number): void {
@@ -193,15 +288,9 @@ export async function processFilePairWithContext(
 
     // If the file existed locally on a previous run and is now missing while DB-only,
     // treat it as an offline local deletion when local mtime is not older than DB mtime.
-    if (options.mode === FullScanModes.NEWER_WINS && state === "db-only" && doc) {
-        const lastSeenMTime = getFileMTimeFromMap(fileStatus, fileMapKey);
-        if (lastSeenMTime !== undefined) {
-            const recency = compareMTime(lastSeenMTime, doc.mtime);
-            if (recency === BASE_IS_NEW || recency === EVEN) {
-                action = "delete-db";
-                log(`NEWER_WINS: Treating missing local file as deletion (${path})`, LOG_LEVEL_VERBOSE);
-            }
-        }
+    if (isOfflineLocalDeletion(pair, options, getFileMTimeFromMap(fileStatus, fileMapKey))) {
+        action = OFFLINE_DELETION_ACTIONS[context.offlineDeletion ?? OfflineDeletionDecisions.DELETE];
+        log(`NEWER_WINS: Treating missing local file as deletion (${path}); action: ${action}`, LOG_LEVEL_VERBOSE);
     }
 
     try {

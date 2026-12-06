@@ -75,21 +75,24 @@ export async function loadFileStatus(status: FileStatusContext): Promise<void> {
     await withLock(FILE_STATUS_MAP_LOCK, () => readFileStatus(status));
 }
 
-async function persistFileStatus(status: FileStatusContext): Promise<void> {
-    await withLock(FILE_STATUS_MAP_LOCK, async () => {
-        if (isCurrentFileStatus(status)) {
-            await writeFileStatus(status);
+async function persistFileStatus(status: FileStatusContext): Promise<boolean> {
+    return await withLock(FILE_STATUS_MAP_LOCK, async () => {
+        if (!isCurrentFileStatus(status)) {
+            return false;
         }
+        await writeFileStatus(status);
+        return true;
     });
 }
 
 /**
  * Cancel the scheduled callback and await an ordered write to the captured store when current.
+ * @returns Whether the captured store was still current, so that the observations were written.
  * @throws If persistence fails. Physical file effects remain committed.
  */
-export async function flushFileStatus(status: FileStatusContext): Promise<void> {
+export async function flushFileStatus(status: FileStatusContext): Promise<boolean> {
     cancelPendingSave(status.state);
-    await persistFileStatus(status);
+    return await persistFileStatus(status);
 }
 
 function requireCurrentFileStatus(status: FileStatusContext): void {
@@ -104,6 +107,8 @@ function requireCurrentFileStatus(status: FileStatusContext): void {
  * @param path - Logical path whose comparison key must be forgotten.
  * @returns After loading any missing map state and persisting the removal.
  * @remarks Retaining this record could turn the repaired database-only target into an apparent later local deletion.
+ * A removal which cannot be written is undone in memory as well: the repair stops, and the store still holds the
+ * record.
  * @throws If the store changes or if loading or persisting the last-seen map fails.
  */
 export async function clearOfflineScannerLastSeen(
@@ -119,8 +124,16 @@ export async function clearOfflineScannerLastSeen(
             await readFileStatus(status);
             requireCurrentFileStatus(status);
         }
+        const mtime = getFileMTimeFromMap(status, key);
         forgetFileMTime(status, key);
-        await writeFileStatus(status);
+        try {
+            await writeFileStatus(status);
+        } catch (error) {
+            if (mtime !== undefined) {
+                status.state.map.set(key, mtime);
+            }
+            throw error;
+        }
     });
 }
 

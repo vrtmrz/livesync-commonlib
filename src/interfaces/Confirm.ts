@@ -1,6 +1,15 @@
 export type ConfirmActionLayout = "auto" | "vertical";
 
 export interface Confirm {
+    /**
+     * True when this host answers every question with its default or most conservative action, without asking
+     * a person.
+     *
+     * A caller can then tell an answer which nobody gave from a person's decision. Hosts which present their
+     * questions to a person omit this property.
+     */
+    readonly unattended?: boolean;
+
     askYesNo(message: string): Promise<"yes" | "no">;
     askString(title: string, key: string, placeholder: string, isPassword?: boolean): Promise<string | false>;
 

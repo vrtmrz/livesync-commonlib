@@ -5,9 +5,13 @@ import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/l
 import { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
 import { isVaultScanCompleted, type VaultScanOptions, type VaultScanResult } from "@lib/services/base/VaultScanResult";
 import { collectDeletedFilesWithRunner } from "./offlineScanner/metadata";
-import { runOfflineScan, type ScanAttemptContext } from "./offlineScanner/database";
-import { synchroniseFilePairs } from "./offlineScanner/scan";
-import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
+import type { ScanAttemptContext } from "./offlineScanner/database";
+import {
+    runOfflineScanWithAnswer,
+    synchroniseFilePairs,
+    type CarriedOfflineDeletionAnswer,
+} from "./offlineScanner/scan";
+import { FullScanModes, OfflineDeletionDecisions, type FullScanOptions } from "./offlineScanner/types";
 
 export { isVaultScanCompleted, VaultScanResults } from "@lib/services/base/VaultScanResult";
 export type { VaultScanResult } from "@lib/services/base/VaultScanResult";
@@ -20,8 +24,10 @@ export {
     FullScanModes,
     ExtraOnRemote,
     ExtraOnLocal,
+    OfflineDeletionDecisions,
 } from "./offlineScanner/types";
 export type {
+    OfflineDeletionDecision,
     FilePairProcessResult,
     MetadataDocumentNamespace,
     OfflineScanUnresolvedDiagnostic,
@@ -49,8 +55,74 @@ export {
     updateToStorage,
     syncStorageAndDatabase,
 } from "./offlineScanner/files";
-export { getFilePairState, resolveFilePairAction, processFilePair } from "./offlineScanner/scan.filePair";
+export {
+    getFilePairState,
+    resolveFilePairAction,
+    processFilePair,
+    isOfflineLocalDeletion,
+    getOfflineDeletionLimit,
+} from "./offlineScanner/scan.filePair";
 export { synchroniseAllFilesBetweenDBandStorage } from "./offlineScanner/scan";
+
+/** The number of paths listed when confirming offline deletions. */
+const OFFLINE_DELETION_PREVIEW_COUNT = 10;
+
+/**
+ * Create the confirmation used when a scan asks about offline local deletions.
+ * @param host - Borrowed confirmation and translation capabilities.
+ * @returns A question whose default, dismissal, and unrecognised answers keep the files for a later scan. It
+ * resolves to `undefined` when the host's confirmation is unattended, because nobody decided then.
+ * @remarks A scan asks when it finds more candidates than its limit, and, within the limit, when a person chose to
+ * decide later about files which are still missing. The message gives whichever reason applies. An unattended
+ * host, such as a headless one, answers with the default action without asking, so the default must never delete.
+ * It is still asked, so that the question reaches its log.
+ */
+export function createOfflineDeletionConfirmation(
+    host: NecessaryServices<"API", never>
+): NonNullable<FullScanOptions["confirmOfflineDeletions"]> {
+    return async (paths, limit) => {
+        const translate = host.services.context.translate;
+        const confirm = host.services.API.confirm;
+        const DELETE = translate("offlineScanner.optionDeleteEverywhere");
+        const RESTORE = translate("offlineScanner.optionRestore");
+        const LATER = translate("offlineScanner.optionLater");
+        const listed = paths.slice(0, OFFLINE_DELETION_PREVIEW_COUNT).map((path) => `- \`${path}\``);
+        if (paths.length > listed.length) {
+            // An empty line ends the list, so that this line is not read as part of its last item.
+            listed.push(
+                "",
+                translate("offlineScanner.msgMoreOfflineDeletions", { count: `${paths.length - listed.length}` })
+            );
+        }
+        // Within the limit, a scan asks only because an earlier question about some of these files is not settled.
+        const messageKey =
+            paths.length <= limit
+                ? "offlineScanner.msgConfirmDeferredOfflineDeletions"
+                : "offlineScanner.msgConfirmOfflineDeletions";
+        const message = translate(messageKey, {
+            count: `${paths.length}`,
+            limit: `${limit}`,
+            paths: listed.join("\n"),
+        });
+        // A host can give the keyboard focus to the first button. A stray key press must not record the
+        // deletions, so the button which decides later comes first and the one which deletes comes last.
+        const answer = await confirm.askSelectStringDialogue(message, [LATER, RESTORE, DELETE], {
+            title: translate("offlineScanner.titleConfirmOfflineDeletions"),
+            defaultAction: LATER,
+        });
+        if (confirm.unattended) {
+            // The host answered by itself, so the answer is nobody's decision.
+            return undefined;
+        }
+        if (answer === DELETE) {
+            return OfflineDeletionDecisions.DELETE;
+        }
+        if (answer === RESTORE) {
+            return OfflineDeletionDecisions.RESTORE;
+        }
+        return OfflineDeletionDecisions.LATER;
+    };
+}
 
 /**
  * Check configuration, suspension, and remediation policy before a full scan.
@@ -131,7 +203,8 @@ export function normaliseFullScanOptions(
  * @param options - Scan policy, including suspension, freshness, and partial failure handling.
  * @returns The aggregate scan outcome, including accepted individual file failures.
  * @remarks Policy blockers remain visible through the unresolved error manager. After admission, the scan
- * waits for database readiness and can repeat collection once after recovery of the same selection.
+ * waits for database readiness and can repeat collection once after recovery of the same selection, and once
+ * more while the answer which a person gave this scan call about offline deletions waits to be applied.
  */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -161,7 +234,9 @@ export async function performFullScan(
     if (!canProceedScan(host, errorManager, log, showingNotice, shouldIgnoreSuspending)) {
         return false;
     }
-    return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, options, attempt));
+    return await runOfflineScanWithAnswer(host, log, (attempt, carried) =>
+        scanFullVault(host, log, options, attempt, carried)
+    );
 }
 
 /**
@@ -173,7 +248,8 @@ async function scanFullVault(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
     options: FullScanOptions,
-    attempt: ScanAttemptContext
+    attempt: ScanAttemptContext,
+    carried: CarriedOfflineDeletionAnswer
 ): Promise<VaultScanResult> {
     const { runOnDatabase } = attempt;
     const showingNotice = options.showingNotice ?? false;
@@ -192,7 +268,7 @@ async function scanFullVault(
     log("Initialising and checking database files");
     log("Checking deleted files");
     await runOnDatabase(() => collectDeletedFilesWithRunner(host, log, runOnDatabase));
-    const outcome = await synchroniseFilePairs(host, log, options, attempt);
+    const outcome = await synchroniseFilePairs(host, log, options, attempt, carried);
 
     if (!isInitialized) {
         await runOnDatabase(() => kvDB.set("initialized", true));
@@ -220,6 +296,7 @@ export function useOfflineScanner(
 ) {
     const log = createInstanceLogFunction("SF:OfflineScanner", host.services.API);
     const errorManager = new UnresolvedErrorManager(host.services.appLifecycle, host.services.context.events);
+    const confirmOfflineDeletions = createOfflineDeletionConfirmation(host);
 
     // Handler for vault scanning
     const handleScanVault = async (
@@ -235,6 +312,7 @@ export function useOfflineScanner(
             strictContentCheck: scanOptions?.strictContentCheck,
             onReflectionFailed: scanOptions?.onReflectionFailed,
             reflectionOperation: scanOptions?.reflectionOperation,
+            confirmOfflineDeletions,
         });
     };
     // Bind handlers to lifecycle events
