@@ -229,7 +229,7 @@ export function useDeferredTasks(host: DeferredTaskHost): DeferredTaskControl {
 }
 ```
 
-Return only the focused view which another consumer needs. Do not return the private context or add it to the complete Service Hub.
+Return only the focused view which another consumer needs. Do not return the private context or add it to the complete Service Hub. When a handler's owner—or the owner of that owner—can manage handler lifetimes centrally with an `AbortSignal`, pass `{ signal }` to `addHandler()` rather than pairing manual `addHandler()` and `removeHandler()` calls.
 
 ## Use a ServiceModule for a shared operational capability
 

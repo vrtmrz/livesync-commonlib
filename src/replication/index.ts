@@ -160,3 +160,31 @@ export type {
     ReplicationResultQueueStore,
     ReplicationResultQueueWrite,
 } from "./replicationResultQueueStore.ts";
+
+export { applyCouchDBGCCatchUp, runCoordinatedGCCollection } from "./couchdb/GC/transferCoordinator.ts";
+export type { GCCollectorContext, GCCollectionRequest, GCCollectionResult } from "./couchdb/GC/collector.ts";
+export { enrolGCDevice, rejoinGCDevice, removeGCDevice } from "./couchdb/GC/enrolledDevices.ts";
+
+export {
+    verifyCouchDBGCAcceptance,
+    assertCouchDBGCRemoteAccepted,
+    readCouchDBGCRemoteId,
+    type CouchDBGCSettings,
+} from "./couchdb/GC/remoteAcceptance.ts";
+export { readCouchDBGCControl, type CouchDBGCControl, type GCControlExpectation } from "./couchdb/GC/controlDocument.ts";
+export { isLocalGCPositionBound, readLocalGCPosition, type GCDeviceIdentity } from "./GC/localGenerationState.ts";
+export { publishCouchDBGCPins } from "./couchdb/GC/pins.ts";
+export { createGCPinCodecForSettings } from "./couchdb/GC/pinStore.ts";
+export { physicalDatabaseId } from "@lib/pouchdb/physicalDatabaseId.ts";
+
+export {
+    GCCatchUpRequiredError,
+    GCSettingsIncompatibleError,
+    GCRemoteMismatchError,
+    GCLockConflictError,
+    GCStateError,
+} from "./GC/errors.ts";
+export { suspendPeerTransports } from "./suspendPeerTransports.ts";
+
+export { useCoordinatedGCFeature } from "@lib/serviceFeatures/coordinatedGC.ts";
+export { onAbort, throwIfAborted } from "@lib/common/cancellation.ts";
