@@ -18,6 +18,7 @@ const { createP2PService } = vi.hoisted(() => ({
             requestStatus: vi.fn(),
             openAfterDatabaseRebuild: vi.fn(),
             closeForLifecycle: vi.fn(),
+            suspendTransport: vi.fn(),
             reconcileAutoStart: vi.fn(),
             scheduleAutoStart: vi.fn(),
         },
@@ -34,6 +35,7 @@ it("passes the optional fourth argument into the private P2P service composition
     const handler = { addHandler: vi.fn() };
     const services = {
         context: { events },
+        replication: { suspendPeerTransport: handler },
         setting: {
             currentSettings: vi.fn(() => ({ remoteType: "P2P", P2P_Enabled: true })),
             suspendExtraSync: handler,

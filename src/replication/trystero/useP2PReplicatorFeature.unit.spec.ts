@@ -13,6 +13,14 @@ import {
     type ReplicatorProviderDefinitionMap,
 } from "@lib/replication";
 import { P2PRoomSessionOwner } from "./P2PRoomSessionOwner";
+import { handlers } from "@lib/services/lib/HandlerUtils.ts";
+import type { IReplicationService } from "@lib/services/base/IService.ts";
+
+function replicationHooks() {
+    return {
+        suspendPeerTransport: handlers<IReplicationService>().dispatchParallel("suspendPeerTransport"),
+    };
+}
 
 afterEach(() => {
     vi.restoreAllMocks();
@@ -25,6 +33,7 @@ function composeP2PProviderForTest() {
     const host = {
         services: {
             context: { events },
+            replication: replicationHooks(),
             setting: {
                 currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                 suspendExtraSync: handler,
@@ -50,10 +59,19 @@ function composeP2PProviderForTest() {
     const result = useP2PReplicatorFeature(host);
     const definition = definitions?.get(REMOTE_P2P);
     if (!definition) throw new Error("P2P provider was not composed");
-    return { definition, result };
+    return { definition, result, suspendPeerTransport: host.services.replication.suspendPeerTransport };
 }
 
 describe("useP2PReplicatorFeature", () => {
+    it("registers the local room as the applicable CouchDB GC pause handler", async () => {
+        const release = vi.fn(async () => {});
+        const pause = vi.spyOn(P2PRoomSessionOwner.prototype, "suspendTransport").mockResolvedValue(release);
+        const { suspendPeerTransport } = composeP2PProviderForTest();
+
+        await expect(suspendPeerTransport()).resolves.toEqual([release]);
+        expect(pause).toHaveBeenCalledOnce();
+    });
+
     it("admits supported path identity modes as a configured primary P2P transport", () => {
         const { definition } = composeP2PProviderForTest();
 
@@ -95,6 +113,7 @@ describe("useP2PReplicatorFeature", () => {
             const host = {
                 services: {
                     context: { events },
+                    replication: replicationHooks(),
                     setting: {
                         currentSettings: vi.fn(() => settings),
                         suspendExtraSync: handler,
@@ -142,6 +161,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                     suspendExtraSync: handler,
@@ -180,6 +200,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                     suspendExtraSync: handler,
@@ -269,6 +290,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => settings),
                     suspendExtraSync: handler,
@@ -323,6 +345,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({
                         remoteType: REMOTE_P2P,
@@ -362,6 +385,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                     suspendExtraSync: handler,
@@ -428,6 +452,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                     suspendExtraSync: handler,
@@ -562,6 +587,7 @@ describe("useP2PReplicatorFeature", () => {
         const host = {
             services: {
                 context: { events },
+                replication: replicationHooks(),
                 setting: {
                     currentSettings: vi.fn(() => ({ remoteType: REMOTE_P2P, P2P_Enabled: true })),
                     suspendExtraSync: handler,

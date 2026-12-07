@@ -1,3 +1,5 @@
+import type { IReplicationService } from "@lib/services/base/IService.ts";
+import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import type { JsonLike } from "@lib/rpc";
 import type { P2PSyncSetting, EntryDoc } from "@lib/common/types";
 import type { SimpleStore } from "@lib/common/utils";
@@ -100,6 +102,8 @@ export interface ReplicatorHost {
     confirm: Confirm;
 }
 export interface ReplicatorHostEnv extends ReplicatorHost {
+    replication?: Pick<IReplicationService, "peerCompatibility">;
+    log?: LogFunction;
     /** Observation port fenced by the owning room session; it cannot control transport work. */
     reportDiagnostic?: P2PDiagnosticReporter;
     /** Event channel owned by the containing Commonlib service composition. */

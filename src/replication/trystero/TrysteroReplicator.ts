@@ -1,3 +1,4 @@
+import { throwIfAborted } from "@lib/common/cancellation.ts";
 import { createReplicationProgress } from "./TrysteroReplicator/progress";
 import { createTransfers, p2pReplicationFailed, type Transfers } from "./TrysteroReplicator/transfers";
 import { createConfiguredTargets } from "./TrysteroReplicator/configuredTargets";
@@ -18,6 +19,9 @@ export type {
 } from "./replicationTypes";
 import { createConfigurationExchange } from "./TrysteroReplicator/configurationExchange";
 import { createPeerAgreement, type PeerAgreement, type PeerTweakSettings } from "./TrysteroReplicator/peerAgreement";
+import { NOOP_PEER_COMPATIBILITY_POLICY } from "./peerCompatibility.ts";
+import { RpcError } from "@lib/rpc";
+import { isObjectDifferent } from "octagonal-wheels/object";
 import { createChangeRelay, type ChangeRelay } from "./TrysteroReplicator/changeRelay";
 import { reportP2PDiagnostic, type P2PDiagnosticInput } from "@lib/p2p/p2pDiagnostics";
 import { parsePeerPatterns } from "./peerPatterns";
@@ -80,6 +84,7 @@ export class TrysteroReplicator {
     private readonly finiteOperationOwner?: P2PFiniteOperationOwner;
     private readonly relayControl: RelayControl;
     private disposed = false;
+    private disposal?: Promise<void>;
     private readonly fallbackAutomationCoordinator = new P2PAutomationCoordinator();
 
     server?: P2PHost;
@@ -133,6 +138,7 @@ export class TrysteroReplicator {
         canStartOrdinaryReplication: (...args) => this.canStartOrdinaryReplication(...args),
         requestAuthenticate: (...args) => this.requestAuthenticate(...args),
         checkTweakValues: (...args) => this.checkTweakValues(...args),
+        checkPeerCompatibility: (...args) => this.checkPeerCompatibility(...args),
         replicateFrom: (...args) => this.replicateFrom(...args),
         requestSynchroniseToPeer: (...args) => this.requestSynchroniseToPeer(...args),
         dispatchStatus: () => this.dispatchStatus(),
@@ -171,7 +177,7 @@ export class TrysteroReplicator {
                         requestAuthentication: (timeoutMs, signal) =>
                             connection.invokeRemoteObjectFunction<ReturnType<typeof this.getCommands>, "!reqAuth">(
                                 "!reqAuth",
-                                [server.serverPeerId],
+                                [server.serverPeerId, null],
                                 timeoutMs,
                                 signal
                             ),
@@ -255,6 +261,9 @@ export class TrysteroReplicator {
     }
     get db(): PouchDB.Database<EntryDoc> {
         return this._env.db;
+    }
+    private get peerCompatibility() {
+        return this._env.replication?.peerCompatibility ?? NOOP_PEER_COMPATIBILITY_POLICY;
     }
     get deviceName(): string {
         return this._env.deviceName;
@@ -342,14 +351,26 @@ export class TrysteroReplicator {
         this.disconnectFromServer();
     }
 
-    /** Close the transport and release resources owned for this object's lifetime. */
+    /**
+     * Close the transport and release resources owned for this object's lifetime.
+     * Concurrent calls share one attempt. If it fails, the room session owner can retry
+     * retirement without making the disposed replicator available for new work.
+     */
     async dispose(): Promise<void> {
-        if (this.disposed) return;
         this.disposed = true;
+        this.disposal ??= this.releaseTransportResources().catch((error: unknown) => {
+            // Keep successful disposal memoised and let the owner retry a failed attempt.
+            this.disposal = undefined;
+            throw error;
+        });
+        await this.disposal;
+    }
+
+    private async releaseTransportResources(): Promise<void> {
         try {
             await this.close();
         } finally {
-            this.server?.dispose();
+            await this.server?.dispose();
         }
     }
 
@@ -465,11 +486,17 @@ export class TrysteroReplicator {
             reqSync: async (fromPeerId: string): Promise<P2PReplicationWireResult> =>
                 toP2PReplicationWireResult(await this.handleSynchronisationRequest(fromPeerId)),
             // Incoming admission remains with the host's peer-acceptance policy.
-            "!reqAuth": async (fromPeerId: string) => {
-                return await this.server?.isAcceptablePeer(fromPeerId);
-            },
-            getTweakSettings: async (fromPeerId: string) => {
-                return await this.getTweakSettings(fromPeerId);
+            "!reqAuth": (fromPeerId: string, compatibilityMarker?: null) =>
+                this.authenticateIncomingPeer(fromPeerId, compatibilityMarker),
+            getTweakSettings: (challenge: string) => this.getTweakSettings(challenge),
+            checkPeerCompatibility: async (peerToken: unknown) => {
+                try {
+                    return await this.peerCompatibility.verifyCompatibility(this.db, peerToken);
+                } catch (error) {
+                    const log = this._env.log ?? Logger;
+                    log(error, LOG_LEVEL_NOTICE);
+                    throw error;
+                }
             },
             // Remote acquisition runs through the relay; notification send completion
             // at the caller does not wait for this handler's pull result.
@@ -524,6 +551,59 @@ export class TrysteroReplicator {
                 }
             },
         };
+    }
+
+    private async authenticateIncomingPeer(fromPeerId: string, compatibilityMarker?: null): Promise<boolean | undefined> {
+        const server = this.server;
+        if (!server) {
+            return undefined;
+        }
+        if (compatibilityMarker === undefined) {
+            try {
+                await this.peerCompatibility.verifyCompatibility(this.db, null);
+            } catch (error) {
+                const log = this._env.log ?? Logger;
+                log(error, LOG_LEVEL_NOTICE);
+                return false;
+            }
+        } else if (compatibilityMarker !== null) {
+            return false;
+        }
+        return await server.isAcceptablePeer(fromPeerId);
+    }
+
+    private async checkPeerCompatibility(peerId: string, signal?: AbortSignal): Promise<void> {
+        const server = this.server;
+        if (!server) {
+            throw new Error("Server is not available");
+        }
+        const connection = server.getConnection(peerId);
+        const policy = this.peerCompatibility;
+        const database = this.db;
+        const localToken = await policy.readToken(database);
+        throwIfAborted(signal);
+        let peerToken: unknown;
+        try {
+            peerToken = await connection.invokeRemoteObjectFunction<
+                ReturnType<typeof this.getCommands>,
+                "checkPeerCompatibility"
+            >("checkPeerCompatibility", [localToken], 5000, signal);
+        } catch (error) {
+            if (
+                !(error instanceof RpcError) ||
+                error.code !== "REMOTE_ERROR" ||
+                error.message !== "Method not found: legacy/checkPeerCompatibility"
+            ) {
+                throw error;
+            }
+            peerToken = null;
+        }
+        throwIfAborted(signal);
+        const verifiedLocalToken = await policy.verifyCompatibility(this.db, peerToken);
+        throwIfAborted(signal);
+        if (database !== this.db || isObjectDifferent(localToken, verifiedLocalToken)) {
+            throw new Error("The local database changed during P2P admission.");
+        }
     }
 
     /** Retain the public admission entry point and its caller cancellation signal. */

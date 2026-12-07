@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { ObsidianLiveSyncSettings } from "@lib/common/types";
-import { EVENT_SETTING_SAVED } from "@lib/events/coreEvents";
+import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
+import { EVENT_PLATFORM_UNLOADED, EVENT_SETTING_SAVED } from "@lib/events/coreEvents";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import { addP2PEventHandlers, type P2PReplicatorLike } from "./addP2PEventHandlers";
 import { P2PLogCollector } from "./P2PLogCollector";
@@ -18,7 +19,7 @@ describe("P2P event hub isolation", () => {
             close: vi.fn(async () => undefined),
         };
 
-        addP2PEventHandlers(instance, events);
+        addP2PEventHandlers(instance, events, vi.fn());
         events.emitEvent(EVENT_ADVERTISEMENT_RECEIVED, {
             peerId: "peer-a",
             name: "Device A",
@@ -30,6 +31,27 @@ describe("P2P event hub isolation", () => {
             name: "Device A",
             platform: "test",
         });
+    });
+
+    it("logs rejected room closure on platform unload", async () => {
+        const events = createLiveSyncEventHub();
+        const closeForLifecycle = vi.fn().mockRejectedValue(new Error("leave failed"));
+        const log = vi.fn();
+        addP2PEventHandlers(
+            {
+                requestStatus: vi.fn(),
+                openAfterDatabaseRebuild: vi.fn(),
+                closeForLifecycle,
+                reconcileAutoStart: vi.fn(),
+            },
+            events,
+            log
+        );
+        events.emitEvent(EVENT_PLATFORM_UNLOADED);
+        await vi.waitFor(() =>
+            expect(log).toHaveBeenCalledWith("Could not close the P2P room during platform unload.", LOG_LEVEL_VERBOSE)
+        );
+        expect(closeForLifecycle).toHaveBeenCalledOnce();
     });
 
     it("collects progress from the supplied event hub only", () => {
@@ -74,7 +96,7 @@ describe("P2P event hub isolation", () => {
             },
         };
 
-        addP2PEventHandlers(instance, events);
+        addP2PEventHandlers(instance, events, vi.fn());
         events.emitEvent(EVENT_SETTING_SAVED, {
             P2P_Enabled: true,
             P2P_AutoStart: true,

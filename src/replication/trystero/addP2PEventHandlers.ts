@@ -1,5 +1,7 @@
 // P2P replicator helper functions
 import { EVENT_DATABASE_REBUILT, EVENT_PLATFORM_UNLOADED, EVENT_SETTING_SAVED } from "@lib/events/coreEvents";
+import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
+import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import type { LiveSyncEventHub } from "@lib/hub/hub";
 import type { P2PSyncSetting } from "@lib/common/types";
 import type { LiveSyncTrysteroReplicator } from "./LiveSyncTrysteroReplicator";
@@ -42,7 +44,11 @@ function isServiceEventTarget(target: P2PEventTarget): target is P2PServiceEvent
  * Add event handlers for P2P replication related events.
  * @param source A fixed compatibility instance or a provider for a replaceable replicator.
  */
-export function addP2PEventHandlers(source: P2PEventTarget | P2PReplicatorProvider, events: LiveSyncEventHub) {
+export function addP2PEventHandlers(
+    source: P2PEventTarget | P2PReplicatorProvider,
+    events: LiveSyncEventHub,
+    log: LogFunction
+) {
     const current = (): P2PEventTarget => (typeof source === "function" ? source() : source);
     events.onEvent(EVENT_ADVERTISEMENT_RECEIVED, (peer) => {
         const target = current();
@@ -62,7 +68,9 @@ export function addP2PEventHandlers(source: P2PEventTarget | P2PReplicatorProvid
     });
     events.onEvent(EVENT_PLATFORM_UNLOADED, () => {
         const target = current();
-        void (isServiceEventTarget(target) ? target.closeForLifecycle() : target.close());
+        void (isServiceEventTarget(target) ? target.closeForLifecycle() : target.close()).catch(() => {
+            log("Could not close the P2P room during platform unload.", LOG_LEVEL_VERBOSE);
+        });
     });
     events.onEvent(EVENT_SETTING_SAVED, async (settings: P2PSyncSetting) => {
         const target = current();

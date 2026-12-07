@@ -1,5 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { P2PSyncSetting } from "@lib/common/types";
+import { createLiveSyncEventHub } from "@lib/hub/hub";
+import { P2PRoomSession } from "./P2PRoomSession";
+import type { ReplicatorHostEnv } from "./types";
+import { NOOP_PEER_COMPATIBILITY_POLICY, type PeerCompatibilityPolicy } from "./peerCompatibility.ts";
 import { P2PRoomSessionOwner, type PrepareP2PSettings } from "./P2PRoomSessionOwner";
 
 function createDeferred<T>() {
@@ -35,6 +39,11 @@ function createOwnerHarness(
     const settings = createSettings();
     const sessions: FakeSession[] = [];
     const getValue = vi.fn(async () => "device-a");
+    const replication = {
+        peerCompatibility: undefined as PeerCompatibilityPolicy | undefined,
+        isReplicationReady: async () => true,
+        parseSynchroniseResult: async () => undefined,
+    };
     const env = {
         services: {
             context: { events: {}, translate: (key: string) => key },
@@ -45,10 +54,7 @@ function createOwnerHarness(
             vault: { getVaultName: () => "vault-a" },
             API: { getPlatform: () => "test", confirm: {} },
             replicator: { runFiniteReplicationActivity: async (task: () => unknown) => await task() },
-            replication: {
-                isReplicationReady: async () => true,
-                parseSynchroniseResult: async () => undefined,
-            },
+            replication,
         },
     } as any;
     const createSession = vi.fn((sessionEnv: any) => {
@@ -58,8 +64,10 @@ function createOwnerHarness(
         return session as any;
     });
     const diagnostic = vi.fn();
-    const owner = new P2PRoomSessionOwner(env, createSession, { prepareP2PSettings, onDiagnosticEvent: diagnostic });
-    return { createSession, owner, sessions, settings, getValue, diagnostic };
+    const owner = new P2PRoomSessionOwner(env, createSession, {
+        prepareP2PSettings, onDiagnosticEvent: diagnostic,
+    });
+    return { createSession, owner, sessions, settings, getValue, diagnostic, replication };
 }
 
 class FakeSession {
@@ -72,7 +80,7 @@ class FakeSession {
         this.host.isServing = false;
     });
 
-    constructor(readonly env: { readonly settings: P2PSyncSetting }) {}
+    constructor(readonly env: Pick<ReplicatorHostEnv, "settings" | "db" | "replication">) {}
 }
 
 function preparedSettings(settings: Readonly<P2PSyncSetting>, expiresAt: number, credential = "issued-secret") {
@@ -92,6 +100,142 @@ function preparedSettings(settings: Readonly<P2PSyncSetting>, expiresAt: number,
 afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+});
+
+it("shares the host replication service with its room session", async () => {
+    const { owner, sessions, settings, replication } = createOwnerHarness();
+    settings.P2P_managedType = "";
+    await owner.open();
+    try {
+        expect(sessions[0].env.replication).toBe(replication);
+        replication.peerCompatibility = NOOP_PEER_COMPATIBILITY_POLICY;
+        expect(sessions[0].env.replication?.peerCompatibility).toBe(NOOP_PEER_COMPATIBILITY_POLICY);
+    } finally {
+        await owner.close();
+    }
+});
+
+describe("P2PRoomSessionOwner CouchDB GC pause", () => {
+    it("shares a failed retirement across overlapping suspensions and permits a later retry", async () => {
+        const { owner, settings, sessions } = createOwnerHarness();
+        settings.P2P_managedType = "";
+        await owner.open();
+        const failure = new Error("leave failed");
+        sessions[0].retire.mockRejectedValueOnce(failure);
+
+        const first = owner.suspendTransport();
+        const second = owner.suspendTransport();
+        const outcomes = await Promise.allSettled([first, second]);
+
+        expect(outcomes).toEqual([
+            { status: "rejected", reason: failure },
+            { status: "rejected", reason: failure },
+        ]);
+        expect(sessions[0].retire).toHaveBeenCalledOnce();
+
+        const release = await owner.suspendTransport();
+        expect(sessions[0].retire).toHaveBeenCalledTimes(2);
+        await release();
+        expect(owner.isConnected).toBe(true);
+        await owner.close();
+    });
+
+    it("invalidates preparation synchronously when suspension is acquired", async () => {
+        const prepared = createDeferred<P2PSyncSetting>();
+        const prepare = vi.fn((_settings: Readonly<P2PSyncSetting>, _signal: AbortSignal) => prepared.promise);
+        const { owner, settings, sessions } = createOwnerHarness(prepare);
+        settings.P2P_managedType = "";
+        const opening = owner.open();
+        await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+        const signal = prepare.mock.calls[0][1];
+
+        const suspending = owner.suspendTransport();
+        expect(signal.aborted).toBe(true);
+        prepared.resolve(preparedSettings(settings as P2PSyncSetting, Date.now() + 120_000));
+        const [_, release] = await Promise.all([opening, suspending]);
+
+        expect(sessions).toHaveLength(0);
+        await release();
+        expect(sessions).toHaveLength(1);
+        await owner.close();
+    });
+
+    it("keeps a real room retirement pending across repeated leave failures", async () => {
+        const failure = new Error("leave failed");
+        const leave = vi.fn()
+            .mockRejectedValueOnce(failure)
+            .mockRejectedValueOnce(failure)
+            .mockResolvedValue(undefined);
+        const { owner, settings, sessions } = createOwnerHarness(undefined, (session, index) => {
+            if (index !== 0) return;
+            const real = new P2PRoomSession({
+                ...session.env,
+                events: createLiveSyncEventHub(),
+            } as ReplicatorHostEnv);
+            session.open.mockImplementationOnce(async () => {
+                await real.host.setRoom({ leave } as never);
+                session.host.isServing = true;
+            });
+            session.retire.mockImplementation(async () => {
+                await real.retire();
+                session.host.isServing = false;
+            });
+        });
+        settings.P2P_managedType = "";
+        await owner.open();
+
+        await expect(owner.suspendTransport()).rejects.toBe(failure);
+        expect(owner.currentSession).toBeUndefined();
+        await expect(owner.suspendTransport()).rejects.toBe(failure);
+        expect(leave).toHaveBeenCalledTimes(2);
+        expect(sessions).toHaveLength(1);
+
+        const resume = await owner.suspendTransport();
+        expect(leave).toHaveBeenCalledTimes(3);
+        expect(owner.isConnected).toBe(false);
+        await resume();
+        expect(owner.isConnected).toBe(true);
+        expect(sessions).toHaveLength(2);
+    });
+
+    it("waits for its own room to retire and reopens only after all pauses release", async () => {
+        const a = createOwnerHarness();
+        const b = createOwnerHarness();
+        a.settings.P2P_managedType = "";
+        b.settings.P2P_managedType = "";
+        await a.owner.open();
+        await b.owner.open();
+        const retirement = createDeferred<void>();
+        a.sessions[0].retire.mockImplementationOnce(async () => retirement.promise);
+
+        const firstPause = a.owner.suspendTransport();
+        const secondPause = a.owner.suspendTransport();
+        await vi.waitFor(() => expect(a.sessions[0].retire).toHaveBeenCalledOnce());
+        expect(b.owner.isConnected).toBe(true);
+        expect(b.sessions[0].retire).not.toHaveBeenCalled();
+
+        retirement.resolve();
+        const [releaseFirst, releaseSecond] = await Promise.all([firstPause, secondPause]);
+        await a.owner.open();
+        expect(a.owner.isConnected).toBe(false);
+        await releaseFirst();
+        await releaseFirst();
+        expect(a.sessions).toHaveLength(1);
+        await releaseSecond();
+        expect(a.owner.isConnected).toBe(true);
+        expect(a.sessions).toHaveLength(2);
+    });
+
+    it("honours lifecycle closure while a GC pause is held", async () => {
+        const { owner, settings, sessions } = createOwnerHarness();
+        settings.P2P_managedType = "";
+        await owner.open();
+        const release = await owner.suspendTransport();
+        await owner.close();
+        await release();
+        expect(owner.isConnected).toBe(false);
+        expect(sessions).toHaveLength(1);
+    });
 });
 
 describe("P2PRoomSessionOwner prepared settings lifecycle", () => {
@@ -146,6 +290,22 @@ describe("P2PRoomSessionOwner prepared settings lifecycle", () => {
         expect(createSession).not.toHaveBeenCalled();
         expect(getValue).not.toHaveBeenCalled();
         await owner.close();
+    });
+
+    it("retires the room after its final finite demand ends even if settings become unsupported", async () => {
+        const { owner, settings, sessions } = createOwnerHarness();
+        settings.P2P_managedType = "";
+
+        await expect(
+            owner.runWithFiniteDemand(async () => {
+                settings.pathNormalizationVersion = 2;
+                return "finished";
+            })
+        ).resolves.toBe("finished");
+
+        expect(sessions).toHaveLength(1);
+        expect(sessions[0].retire).toHaveBeenCalledOnce();
+        expect(owner.currentSession).toBeUndefined();
     });
 
     it("waits for the stored identity before creating a room", async () => {

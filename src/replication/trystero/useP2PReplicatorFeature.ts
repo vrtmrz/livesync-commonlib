@@ -18,8 +18,8 @@ import {
     type UserInitiatedOneShotRunner,
     type UnattendedOneShotRunner,
 } from "@lib/replication";
-import { getP2PReplicatorConfigurationIdentity } from "./p2pReplicatorConfigurationIdentity.ts";
 import type { PrepareP2PSettings } from "@lib/p2p/P2PService.ts";
+import { getP2PReplicatorConfigurationIdentity } from "./p2pReplicatorConfigurationIdentity.ts";
 import { assertSupportedPathNormalizationVersion } from "@lib/common/pathNormalization.ts";
 
 /**
@@ -141,11 +141,16 @@ export function useP2PReplicatorFeature(
     );
 
     const activeReplicator: UseP2PReplicatorResult = { replicator, ...views };
-    addP2PEventHandlers(lifecycle, host.services.context.events);
+    addP2PEventHandlers(lifecycle, host.services.context.events, (...args) => host.services.API.addLog(...args));
+
+    const { suspendPeerTransport } = host.services.replication;
+    const handlerLifetime = new AbortController();
+    suspendPeerTransport.addHandler(lifecycle.suspendTransport, { signal: handlerLifetime.signal });
 
     // Lifecycle bindings (replication should be closed).
 
     host.services.appLifecycle.onUnload.addHandler(async () => {
+        handlerLifetime.abort();
         await lifecycle.closeForLifecycle();
         return true;
     });

@@ -51,6 +51,7 @@ export interface TransferDependencies {
     canStartOrdinaryReplication(showMessage?: boolean): Promise<boolean>;
     requestAuthenticate(peerId: string, signal?: AbortSignal): Promise<boolean | undefined>;
     checkTweakValues(peerId: string, signal?: AbortSignal, logLevel?: LOG_LEVEL): Promise<boolean>;
+    checkPeerCompatibility(peerId: string, signal?: AbortSignal): Promise<void>;
     replicateFrom(
         peerId: string,
         showNotice: boolean,
@@ -108,7 +109,7 @@ export type ReplicationObservationContext = {
 };
 
 export type PeerAgreementGateContext = {
-    deps: Pick<TransferDependencies, "requestAuthenticate" | "checkTweakValues">;
+    deps: Pick<TransferDependencies, "requestAuthenticate" | "checkTweakValues" | "checkPeerCompatibility">;
 };
 
 export type DatabaseTransferContext = {
@@ -372,33 +373,31 @@ export async function checkPeerForReplication(
     const authenticated = signal
         ? await deps.requestAuthenticate(remotePeer, signal)
         : await deps.requestAuthenticate(remotePeer);
+    if (signal?.aborted) {
+        return P2P_REPLICATION_CANCELLED;
+    }
     if (authenticated !== true) {
-        if (signal?.aborted) {
-            return P2P_REPLICATION_CANCELLED;
-        }
         Logger("Peer rejected the connection", logLevel, "p2p-replicator");
         return p2pReplicationFailed(new Error("Peer rejected the connection"));
     }
 
-    let tweaksMatched: boolean;
     try {
-        tweaksMatched = signal
-            ? await deps.checkTweakValues(remotePeer, signal, logLevel)
-            : await deps.checkTweakValues(remotePeer, undefined, logLevel);
+        const tweaksMatched = await deps.checkTweakValues(remotePeer, signal, logLevel);
+        if (signal?.aborted) {
+            return P2P_REPLICATION_CANCELLED;
+        }
+        if (tweaksMatched !== true) {
+            Logger("Tweak values are not matched", logLevel, "p2p-replicator");
+            return p2pReplicationFailed(new Error("Tweak values are not matched"));
+        }
+        await deps.checkPeerCompatibility(remotePeer, signal);
     } catch (error) {
         if (signal?.aborted) {
             return P2P_REPLICATION_CANCELLED;
         }
         throw error;
     }
-    if (tweaksMatched !== true) {
-        if (signal?.aborted) {
-            return P2P_REPLICATION_CANCELLED;
-        }
-        Logger("Tweak values are not matched", logLevel, "p2p-replicator");
-        return p2pReplicationFailed(new Error("Tweak values are not matched"));
-    }
-    return undefined;
+    return signal?.aborted ? P2P_REPLICATION_CANCELLED : undefined;
 }
 
 /**

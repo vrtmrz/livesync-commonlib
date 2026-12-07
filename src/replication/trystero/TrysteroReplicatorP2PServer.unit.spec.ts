@@ -2,10 +2,13 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import { EVENT_PLATFORM_UNLOADED } from "@lib/events/coreEvents";
-import { DEFAULT_SETTINGS, type P2PSyncSetting } from "@lib/common/types";
+import { DEFAULT_SETTINGS, type EntryDoc, type P2PSyncSetting } from "@lib/common/types";
 import type { SimpleStore } from "@lib/common/utils";
 import type { Confirm } from "@lib/interfaces/Confirm";
 import type { Room } from "@trystero-p2p/nostr";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
+import { withExclusivePhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
+import { PouchDB } from "@lib/pouchdb/pouchdb-test.ts";
 
 const { rpcRoomOptions } = vi.hoisted(() => ({
     rpcRoomOptions: [] as unknown[],
@@ -83,6 +86,40 @@ const disposeTestHost = async (host: P2PHost) => {
     host.dispose();
     vi.restoreAllMocks();
 };
+
+it("closes the host without executing peer writes queued behind an exclusive operation", async () => {
+    const { host } = createDecisionHost();
+    const database = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    host._env.db = database;
+    const entered = promiseWithResolvers<void>();
+    const release = promiseWithResolvers<void>();
+    const exclusive = withExclusivePhysicalDatabaseWrite(database, async () => {
+        entered.resolve();
+        await release.promise;
+    });
+    try {
+        await host.startService();
+        await entered.promise;
+        const put = host.assignedFunctions.get("put")!({ _id: "h:queued-put", type: "leaf", data: "queued" });
+        const bulk = host.assignedFunctions.get("bulkDocs")!([{ _id: "h:queued-bulk", type: "leaf", data: "queued" }]);
+        const results = Promise.allSettled([put, bulk]);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect((await database.allDocs()).rows).toEqual([]);
+        await host.close();
+        release.resolve();
+        await exclusive;
+        expect(await results).toMatchObject([
+            { status: "rejected", reason: { message: "The hosted database is unavailable." } },
+            { status: "rejected", reason: { message: "The hosted database is unavailable." } },
+        ]);
+        expect((await database.allDocs()).rows).toEqual([]);
+    } finally {
+        release.resolve();
+        await exclusive;
+        await disposeTestHost(host);
+        await database.destroy();
+    }
+});
 
 describe("P2PHost peer decisions and RPC admission", () => {
     it.each([
@@ -553,6 +590,61 @@ describe("P2PHost transport configuration and ownership", () => {
         } finally {
             await disposeTestHost(host);
         }
+    });
+
+    it("attempts every cleanup step and reports the first failure", async () => {
+        const { host } = createDecisionHost();
+        host.onAdvertisement({ peerId: "peer-a", name: "Device A", platform: "test" }, "peer-a");
+        const failure = new Error("client close failed");
+        const laterFailure = new Error("room leave failed");
+        const clientClose = vi.spyOn(host.getConnection("peer-a"), "close").mockImplementationOnce(() => {
+            throw failure;
+        });
+        const rpcClose = vi.fn();
+        const leave = vi.fn().mockRejectedValueOnce(laterFailure).mockResolvedValue(undefined);
+        const diagnose = vi.spyOn(host as any, "logTransportError");
+        Object.assign(host, { _rpcRoom: { close: rpcClose } });
+        await host.setRoom({ leave } as never);
+
+        await expect(host.shutdown()).rejects.toBe(failure);
+        expect(rpcClose).toHaveBeenCalledOnce();
+        expect(leave).toHaveBeenCalledOnce();
+        expect(diagnose).toHaveBeenCalledWith(laterFailure);
+        expect(host.isServing).toBe(true);
+        await host.shutdown();
+        expect(clientClose).toHaveBeenCalledTimes(2);
+        expect(leave).toHaveBeenCalledTimes(2);
+        expect(host.isServing).toBe(false);
+        host.dispose();
+    });
+
+    it("closes RPC during shutdown even when close rejects before reaching its cleanup", async () => {
+        const { host } = createDecisionHost();
+        const failure = new Error("close failed");
+        vi.spyOn(host, "close").mockRejectedValueOnce(failure);
+        const rpcClose = vi.fn();
+        Object.assign(host, { _rpcRoom: { close: rpcClose } });
+
+        await expect(host.shutdown()).rejects.toBe(failure);
+        expect(rpcClose).toHaveBeenCalledOnce();
+        host.dispose();
+    });
+
+    it("closes RPC and retains a room when leaving fails", async () => {
+        const { host } = createDecisionHost();
+        const failure = new Error("leave failed");
+        const leave = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined);
+        const rpcClose = vi.fn();
+        Object.assign(host, { _rpcRoom: { close: rpcClose } });
+        await host.setRoom({ leave } as never);
+
+        await expect(host.shutdown()).rejects.toBe(failure);
+        expect(rpcClose).toHaveBeenCalledOnce();
+        expect(host.isServing).toBe(true);
+        await host.shutdown();
+        expect(leave).toHaveBeenCalledTimes(2);
+        expect(host.isServing).toBe(false);
+        host.dispose();
     });
 
     it("keeps its platform-unload subscription across a transport shutdown", async () => {

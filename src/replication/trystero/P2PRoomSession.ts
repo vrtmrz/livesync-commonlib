@@ -101,7 +101,10 @@ export class P2PRoomSession implements P2PFiniteOperationOwner {
             );
             this.replicator.disableBroadcastChanges();
             await this.replicator.dispose();
-        })();
+        })().catch((error: unknown) => {
+            this.retirement = undefined;
+            throw error;
+        });
         return this.retirement;
     }
 
