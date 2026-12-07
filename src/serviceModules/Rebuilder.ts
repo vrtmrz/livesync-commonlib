@@ -1,3 +1,4 @@
+import { GCRemoteMismatchError } from "@lib/replication/GC/errors.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import { FlagFilesHumanReadable } from "@lib/common/models/redflag.const";
 import { REMOTE_COUCHDB, REMOTE_MINIO, REMOTE_P2P } from "@lib/common/models/setting.const";
@@ -34,6 +35,9 @@ import {
     isRetryableStreamingFetchFailure,
 } from "@lib/pouchdb/StreamingFetch";
 import { getConfiguredFunctionsForEncryption } from "@lib/pouchdb/encryption";
+import { NOOP_COUCHDB_TRANSFER_PARTICIPANT } from "@lib/replication/couchdb/transferParticipant.ts";
+import { readCouchDBRemoteIdentity } from "@lib/replication/couchdb/remoteIdentity.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { AuthorizationHeaderGenerator, generateCredentialObject } from "@lib/replication/httplib";
 import {
     getUnencryptedContentRejection,
@@ -50,6 +54,7 @@ const FAST_FETCH_RETRY_DELAYS = [2000, 5000, 10000, 20000];
 
 type FastFetchCheckpoint = {
     remote: string;
+    remoteId?: string;
     sequence: number | string;
     pathNormalizationVersion?: number;
 };
@@ -289,22 +294,11 @@ Please enable them from the settings screen after setup is complete.`,
         }
     }
 
-    private async checkRemotePathIdentityBeforeFetch(): Promise<void> {
-        const settings = this.setting.currentSettings();
-        if (settings.remoteType === REMOTE_MINIO) {
-            const trial = await this.replicator.getNewReplicator(settings);
-            if (!trial) throw new Error("Could not create a Journal replicator for the Fetch identity check.");
-            try {
-                if (!canCheckJournalPathIdentity(trial)) {
-                    throw new Error("The Journal replicator does not support the Fetch identity check.");
-                }
-                await trial.assertRemotePathIdentity(settings);
-            } finally {
-                await trial.closeReplication();
-            }
-            return;
-        }
-        if (settings.remoteType !== REMOTE_COUCHDB) return;
+    private get transferParticipant() {
+        return this.remote.couchDBTransferParticipant ?? NOOP_COUCHDB_TRANSFER_PARTICIPANT;
+    }
+
+    private async connectCouchDBForFetch(settings: ReturnType<SettingService["currentSettings"]>) {
         const remote =
             settings.couchDB_URI.replace(/\/+$/, "") +
             (settings.couchDB_DBNAME === "" ? "" : "/" + settings.couchDB_DBNAME);
@@ -325,7 +319,56 @@ Please enable them from the settings screen after setup is complete.`,
             { useCouchDBCacheControlHeadersOnly: settings.useCouchDBCacheControlHeadersOnly === true }
         );
         if (typeof connection === "string") throw new Error(connection);
+        return connection;
+    }
+
+    private async checkFastFetchConnection(
+        settings: ReturnType<SettingService["currentSettings"]>,
+        local?: PouchDB.Database<EntryDoc>,
+        onRemoteId?: (remoteId: string | undefined) => Promise<void>
+    ): Promise<string | undefined> {
+        const connection = await this.connectCouchDBForFetch(settings);
+        let preflightCompleted = false;
         try {
+            const remoteId = await readCouchDBRemoteIdentity(connection.db);
+            await onRemoteId?.(remoteId);
+            if (local) {
+                await this.assertFetchTargetAllowed(local);
+            }
+            await this.transferParticipant.prepareFetchConnection(connection, settings, local, { remoteId });
+            preflightCompleted = true;
+            return remoteId;
+        } finally {
+            try {
+                await connection.close();
+            } catch (error) {
+                if (preflightCompleted) {
+                    throw error;
+                }
+                // Preserve the error from the Fast Fetch preflight.
+            }
+        }
+    }
+
+    private async checkRemotePathIdentityBeforeFetch(): Promise<void> {
+        const settings = this.setting.currentSettings();
+        if (settings.remoteType === REMOTE_MINIO) {
+            const trial = await this.replicator.getNewReplicator(settings);
+            if (!trial) throw new Error("Could not create a Journal replicator for the Fetch identity check.");
+            try {
+                if (!canCheckJournalPathIdentity(trial)) {
+                    throw new Error("The Journal replicator does not support the Fetch identity check.");
+                }
+                await trial.assertRemotePathIdentity(settings);
+            } finally {
+                await trial.closeReplication();
+            }
+            return;
+        }
+        if (settings.remoteType !== REMOTE_COUCHDB) return;
+        const connection = await this.connectCouchDBForFetch(settings);
+        try {
+            await this.transferParticipant.prepareFetchConnection(connection, settings);
             let document;
             try {
                 document = await connection.db.get(VERSIONING_DOCID);
@@ -506,7 +549,20 @@ Please enable them from the settings screen after setup is complete.`,
         return true;
     }
 
+    private async assertFetchTargetAllowed(database: PouchDB.Database<EntryDoc>): Promise<void> {
+        if ((await this.databaseEvents.onBeforeResetDatabase({ database })) === false) {
+            throw new DatabaseResetVetoError();
+        }
+    }
+
+    private async assertSelectedFetchResetAllowed(): Promise<void> {
+        const suffix = this.API.getAppID() || "";
+        const vaultName = this.vault.vaultName() + (suffix ? "-" + suffix : "");
+        await this.database.withSelectedDatabaseForRead((database) => this.assertFetchTargetAllowed(database), vaultName);
+    }
+
     async fetchLocal(makeLocalChunkBeforeSync?: boolean, preventMakeLocalFilesBeforeSync?: boolean, autoResume = true) {
+        await this.assertSelectedFetchResetAllowed();
         await this.checkPathIdentitiesBeforeReconstruction(false);
         await this.checkRemotePathIdentityBeforeFetch();
         await this.setting.suspendExtraSync();
@@ -594,11 +650,6 @@ Are you sure you wish to proceed?`;
     }
 
     async fetchLocalDBFast(autoResume: boolean) {
-        await this.setting.suspendExtraSync();
-        await this.setting.applyPartial({
-            isConfigured: true,
-            notifyThresholdOfRemoteStorageSize: DEFAULT_SETTINGS.notifyThresholdOfRemoteStorageSize,
-        });
         const settings = this.setting.currentSettings();
         if (settings.remoteType !== REMOTE_COUCHDB) {
             this._log(
@@ -617,28 +668,47 @@ Are you sure you wish to proceed?`;
             return;
         }
 
-        await this.replicator.runBoundedRemoteActivity(() => this.performFetchLocalDBFast(settings, autoResume), {
-            label: "fast-fetch",
+        const remote =
+            settings.couchDB_URI.replace(/\/+$/, "") +
+            (settings.couchDB_DBNAME === "" ? "" : "/" + settings.couchDB_DBNAME);
+        let checkpoint = await this.getFastFetchCheckpoint(remote);
+        await this.checkPathIdentitiesBeforeReconstruction(false);
+        const remoteId = await this.checkFastFetchConnection(settings);
+        if (checkpoint && (checkpoint.remoteId === undefined || checkpoint.remoteId !== remoteId)) {
+            await this.clearFastFetchCheckpoint();
+            checkpoint = undefined;
+        }
+        if (checkpoint && remoteId !== undefined) {
+            await this.database.withSelectedDatabaseForRead(async (local) => {
+                await this.assertFetchTargetAllowed(local);
+                await this.transferParticipant.assertFetchDatabase(local, remoteId);
+            });
+        } else {
+            await this.assertSelectedFetchResetAllowed();
+        }
+        await this.setting.suspendExtraSync();
+        await this.setting.applyPartial({
+            isConfigured: true,
+            notifyThresholdOfRemoteStorageSize: DEFAULT_SETTINGS.notifyThresholdOfRemoteStorageSize,
         });
+        await this.replicator.runBoundedRemoteActivity(
+            () => this.performFetchLocalDBFast(settings, remote, checkpoint, autoResume),
+            { label: "fast-fetch" }
+        );
     }
 
     private async performFetchLocalDBFast(
         settings: ReturnType<SettingService["currentSettings"]>,
+        remote: string,
+        checkpoint: FastFetchCheckpoint | undefined,
         autoResume: boolean
     ) {
-        const remote =
-            settings.couchDB_URI.replace(/\/+$/, "") +
-            (settings.couchDB_DBNAME == "" ? "" : "/" + settings.couchDB_DBNAME);
         const authHeader = await new AuthorizationHeaderGenerator().getAuthorizationHeader(
             generateCredentialObject(settings)
         );
         const customHeaders = parseHeaderValues(settings.couchDB_CustomHeaders);
-        await this.checkPathIdentitiesBeforeReconstruction(false);
         await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
-
         this.appLifecycle.resetIsReady();
-        let checkpoint = await this.getFastFetchCheckpoint(remote);
-
         await this.suspendReflectingDatabase();
         await this.control.applySettings();
         let since = checkpoint?.sequence ?? "0";
@@ -658,12 +728,14 @@ Are you sure you wish to proceed?`;
                 throw new Error("The selected local database could not be opened for Fast Fetch.");
             }
         } else {
+            await this.checkFastFetchConnection(settings);
             await this.resetLocalDatabase();
             await delay(1000);
         }
 
         let localDB = this.database.localDatabase.localDatabase;
         if (checkpoint && (await localDB.info()).doc_count == 0) {
+            await this.checkFastFetchConnection(settings, localDB);
             this._log(
                 "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
                 LOG_LEVEL_NOTICE,
@@ -704,7 +776,15 @@ Are you sure you wish to proceed?`;
                 fastForward = await fastForwardResource?.prepare();
             }
 
+            let streamedRemoteId = checkpoint?.remoteId;
             for (let attempt = 0; ; attempt++) {
+                const resuming = !startsFresh || attempt > 0;
+                streamedRemoteId = await this.checkFastFetchConnection(settings, localDB, async (remoteId) => {
+                    if (resuming && (!streamedRemoteId || remoteId !== streamedRemoteId)) {
+                        await this.clearFastFetchCheckpoint();
+                        throw new GCRemoteMismatchError("The CouchDB remote changed during Fast Fetch. Please restart Fetch.");
+                    }
+                });
                 try {
                     await fetchChangesForInitialSync(
                         localDB,
@@ -720,7 +800,7 @@ Are you sure you wish to proceed?`;
                             );
                         },
                         async (sequence) => {
-                            await this.saveFastFetchCheckpoint(remote, sequence);
+                            await this.saveFastFetchCheckpoint(remote, streamedRemoteId, sequence);
                             fastForward?.recordCheckpoint(sequence);
                         },
                         customHeaders,
@@ -879,6 +959,7 @@ Are you sure you wish to proceed?`;
                 return {
                     remote,
                     sequence: checkpoint.sequence,
+                    remoteId: typeof checkpoint.remoteId === "string" ? checkpoint.remoteId : undefined,
                 };
             }
         } catch {
@@ -888,11 +969,12 @@ Are you sure you wish to proceed?`;
         return undefined;
     }
 
-    private async saveFastFetchCheckpoint(remote: string, sequence: number | string): Promise<void> {
+    private async saveFastFetchCheckpoint(remote: string, remoteId: string | undefined, sequence: number | string): Promise<void> {
         await this.setting.config.setValue(
             FAST_FETCH_CHECKPOINT_KEY,
             JSON.stringify({
                 remote,
+                remoteId,
                 sequence,
                 pathNormalizationVersion: getPathNormalizationVersion(this.setting.currentSettings()),
             })

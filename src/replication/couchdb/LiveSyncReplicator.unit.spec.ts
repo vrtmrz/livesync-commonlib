@@ -1,3 +1,16 @@
+import { createCouchDBGCTransferParticipant } from "./GC/transferCoordinator.ts";
+import {
+    NOOP_COUCHDB_CONNECTION_POLICY,
+    NOOP_COUCHDB_TRANSFER_SESSION,
+    type CouchDBTransferSession,
+} from "./transferParticipant.ts";
+import { GCCatchUpRequiredError, GC_CATCH_UP_REQUIRED_MESSAGE } from "@lib/replication/GC/errors.ts";
+
+import { LOCAL_GC_POSITION_ID, readLocalGCPosition } from "@lib/replication/GC/localGenerationState.ts";
+import { physicalDatabaseId } from "@lib/pouchdb/physicalDatabaseId.ts";
+import { createGCPinCodecForSettings, gcPinStore } from "./GC/pinStore.ts";
+import { applyCouchDBGCCatchUp } from "./GC/transferCoordinator.ts";
+import { COUCHDB_GC_CONTROL_ID, readCouchDBGCControl } from "./GC/controlDocument.ts";
 import { UnsupportedEncryptedDocumentFormatError } from "@lib/replication/UnsupportedEncryptedDocumentFormatError.ts";
 import { NFC_PATH_IDENTITY_FEATURE, REMOTE_FEATURE_GENERATION } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
@@ -11,6 +24,7 @@ import HttpAdapter from "pouchdb-adapter-http";
 import Checkpointer from "pouchdb-checkpointer";
 import generateReplicationId from "pouchdb-generate-replication-id";
 import {
+    DEFAULT_SETTINGS,
     DEFAULT_SYNC_PARAMETERS,
     DEVICE_ID_PREFERRED,
     E2EEAlgorithms,
@@ -42,6 +56,8 @@ import {
     centralCompatibilityRejected,
 } from "@lib/replication/CentralCompatibility.ts";
 import type { InitialFetchFastForward } from "./fastForward.ts";
+import { couchDBPushOptions, readCouchDBGCRemoteId } from "./GC/remoteAcceptance.ts";
+import { enforceChunkDeletionGeneration, attachChunkDeletionGate } from "./GC/chunkDeletionGate.ts";
 
 PouchDB.plugin(MemoryAdapter);
 PouchDB.plugin(HttpAdapter);
@@ -141,6 +157,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 vault: { vaultName: () => "test", getVaultName: () => "test" },
             });
             vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 db: remoteDatabase,
                 info: { update_seq: 0 },
                 close: remoteDatabase.close,
@@ -189,6 +206,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
             vault: { vaultName: () => "test", getVaultName: () => "test" },
         });
         vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             info: { update_seq: 0 },
             close: remoteDatabase.close,
@@ -244,6 +262,7 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
                 vault: { vaultName: () => "test", getVaultName: () => "test" },
             });
             vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 db: remoteDatabase,
                 info: { update_seq: 0 },
                 close: remoteDatabase.close,
@@ -351,6 +370,7 @@ describe("LiveSyncCouchDBReplicator finite attempt result", () => {
                 db: remoteDatabase,
                 info: { update_seq: 9 },
                 close: () => remoteDatabase.close(),
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 syncOptionBase: {},
             } as never;
         });
@@ -939,6 +959,21 @@ function stubContinuousRemoteCompatibility(negotiationModule = negotiation, comp
 }
 
 describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
+    it("settles a generation veto as a failed continuous start without retrying", async () => {
+        const { replicator, runFiniteReplicationActivity } = createContinuousTestReplicator({});
+        const prepare = vi.spyOn(operations(replicator), "runOneShotReplication")
+            .mockRejectedValue(new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE));
+        const connect = vi.spyOn(operations(replicator), "openReplicationConnection");
+        const report = vi.fn();
+
+        await expect(replicator.openContinuousReplication(continuousSettings(), false, false, report))
+            .resolves.toBe(false);
+        expect(report).toHaveBeenCalledExactlyOnceWith({ status: "failed" });
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(runFiniteReplicationActivity).toHaveBeenCalledOnce();
+        expect(connect).not.toHaveBeenCalled();
+    });
+
     it("settles joined starts at live handle handoff before the transfer ends", async () => {
         const catchUpHandle = replicationHandle();
         const liveHandle = replicationHandle();
@@ -1428,6 +1463,7 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
                 db: remoteDatabase,
                 info: { update_seq: 9 },
                 close: () => remoteDatabase.close(),
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 syncOption: {},
             } as never;
         });
@@ -1443,6 +1479,46 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
         expect(localDatabase.sync).not.toHaveBeenCalled();
     });
 
+    it("releases the transfer session before its connection when stopped during preparation", async () => {
+        const sync = vi.fn();
+        const { replicator } = createContinuousTestReplicator({ info: async () => ({ update_seq: 0 }), sync });
+        const db = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const entered = promiseWithResolvers<void>();
+        const releasePreparation = promiseWithResolvers<void>();
+        const sessionClose = vi.fn();
+        const connectionClose = vi.fn(async () => {});
+        vi.spyOn(operations(replicator), "runOneShotReplication").mockResolvedValue(true);
+        vi.spyOn(operations(replicator), "openReplicationConnection").mockResolvedValue({
+            db,
+            info: await db.info(),
+            close: connectionClose,
+            transferPolicy: {
+                ...NOOP_COUCHDB_CONNECTION_POLICY,
+                prepareTransfer: async () => {
+                    entered.resolve();
+                    await releasePreparation.promise;
+                    return { ...NOOP_COUCHDB_TRANSFER_SESSION, close: sessionClose };
+                },
+            },
+            syncOptionBase: {},
+            syncOption: {},
+        });
+
+        try {
+            const live = replicator.openContinuousReplication(continuousSettings(), false, false);
+            await entered.promise;
+            const stop = replicator.terminateSync();
+            releasePreparation.resolve();
+            await expect(Promise.all([live, stop])).resolves.toEqual([false, undefined]);
+            expect(sync).not.toHaveBeenCalled();
+            expect(sessionClose).toHaveBeenCalledOnce();
+            expect(connectionClose).toHaveBeenCalledOnce();
+            expect(sessionClose.mock.invocationCallOrder[0]).toBeLessThan(connectionClose.mock.invocationCallOrder[0]);
+        } finally {
+            await db.destroy();
+        }
+    });
+
     it("does not start a retry continuation after Stop settles a live transfer", async () => {
         const localDatabase = {
             info: vi.fn().mockResolvedValue({ update_seq: 7 }),
@@ -1456,6 +1532,7 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: () => remoteDatabase.close(),
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             syncOption: {},
         } as never);
         const transferStarted = promiseWithResolvers<void>();
@@ -1551,6 +1628,7 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: () => remoteDatabase.close(),
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             syncOption: {},
         } as never);
         vi.spyOn(replicator, "processSync").mockResolvedValue("NEED_RETRY");
@@ -1613,6 +1691,7 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: () => remoteDatabase.close(),
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             syncOption: {},
         } as never);
         vi.spyOn(replicator, "processSync").mockResolvedValue("DONE");
@@ -1626,6 +1705,7 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
 function localDatabaseOwner<T>(localDatabase: T) {
     return {
         localDatabase,
+        closeSignal: new AbortController().signal,
         readFromDatabase: <R>(read: (pouch: T) => Promise<R>) => read(localDatabase),
     };
 }
@@ -1643,12 +1723,14 @@ function createOneShotReplicator(remoteDatabase: { close: () => Promise<void> })
             to: vi.fn(() => ({})),
         },
     };
+    const owner = localDatabaseOwner(localDatabase);
     const replicator = Object.create(LiveSyncCouchDBReplicator.prototype) as LiveSyncCouchDBReplicator;
     replicator.env = {
         services: {
             API: { addLog: Logger },
             context: createServiceContext(),
-            database: { localDatabase: localDatabaseOwner(localDatabase) },
+            database: { localDatabase: owner, localDatabaseDirect: owner },
+            replication: { suspendPeerTransport: async () => [], parseSynchroniseResult: async () => true },
         },
     } as unknown as LiveSyncCouchDBReplicator["env"];
     replicator.docArrived = 0;
@@ -1660,6 +1742,7 @@ function createOneShotReplicator(remoteDatabase: { close: () => Promise<void> })
         db: remoteDatabase,
         info: { update_seq: 9 },
         close: () => remoteDatabase.close(),
+        transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
         syncOptionBase: {},
     } as never);
     return replicator;
@@ -1703,6 +1786,7 @@ function createInitialFetchFastForwardResourceFixture(
         db: remote,
         info: { update_seq: 0 },
         close: connectionClose,
+        transferPolicy: { pushOptions: couchDBPushOptions() },
     });
     const resource = replicator.createInitialFetchFastForwardResource(setting);
     return {
@@ -1730,10 +1814,11 @@ async function importInitialFetchFastForwardDocument(
 
 async function getInitialFetchFastForwardCheckpoint(
     source: PouchDB.Database<EntryDoc>,
-    target: PouchDB.Database<EntryDoc>
+    target: PouchDB.Database<EntryDoc>,
+    options: PouchDB.Replication.ReplicateOptions = {}
 ) {
     type ReplicationIdEndpoint = PouchDB.Database<EntryDoc> & Parameters<typeof generateReplicationId>[0];
-    const id = await generateReplicationId(source as ReplicationIdEndpoint, target as ReplicationIdEndpoint, {});
+    const id = await generateReplicationId(source as ReplicationIdEndpoint, target as ReplicationIdEndpoint, options);
     return await new Checkpointer(source, target, id, { cancelled: false }).getCheckpoint();
 }
 
@@ -1753,7 +1838,7 @@ describe("LiveSyncCouchDBReplicator initial-fetch Fast Forward ownership", () =>
             expect(await session!.fastForward()).toBe(true);
             const localSequence = (await local.info()).update_seq;
             const remoteSequence = (await remote.info()).update_seq;
-            await expect(getInitialFetchFastForwardCheckpoint(local, remote)).resolves.toBe(localSequence);
+            await expect(getInitialFetchFastForwardCheckpoint(local, remote, couchDBPushOptions())).resolves.toBe(localSequence);
             await expect(getInitialFetchFastForwardCheckpoint(remote, local)).resolves.toBe(remoteSequence);
 
             await fixture.resource.dispose();
@@ -1829,7 +1914,7 @@ describe("LiveSyncCouchDBReplicator initial-fetch Fast Forward ownership", () =>
             }
 
             expect(await session!.fastForward()).toBe(false);
-            await expect(getInitialFetchFastForwardCheckpoint(local, remote)).resolves.toBe(0);
+            await expect(getInitialFetchFastForwardCheckpoint(local, remote, couchDBPushOptions())).resolves.toBe(0);
             await expect(getInitialFetchFastForwardCheckpoint(remote, local)).resolves.toBe(0);
 
             await fixture.resource.dispose();
@@ -1933,6 +2018,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         replicator.terminateSync = vi.fn();
         vi.spyOn(operations(replicator), "prepareSecuritySeed").mockResolvedValue({ ready: true });
         const connect = vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: connectionClose,
@@ -2080,6 +2166,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
                 db: remoteDatabase,
                 info: { update_seq: 9 },
                 close: connectionClose,
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 syncOptionBase: {},
             } as never);
         });
@@ -2168,7 +2255,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         vi.spyOn(operations(replicator), "openReplicationConnection").mockImplementation(async () => {
             const connection = await operations(replicator).openRemoteCouchDBWithSetting(setting, false, true, false);
             assert(!("error" in connection));
-            return { ...connection, syncOptionBase: {} } as never;
+            return { ...connection, transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY, syncOptionBase: {} } as never;
         });
         vi.spyOn(operations(replicator), "runSyncTransfer").mockResolvedValue({ action: "DONE" });
 
@@ -2204,6 +2291,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         } as unknown as LiveSyncCouchDBReplicator["env"];
         replicator.isMobile = vi.fn().mockReturnValue(false);
         vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: () => remoteDatabase.close(),
@@ -2245,6 +2333,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         } as unknown as LiveSyncCouchDBReplicator["env"];
         replicator.isMobile = vi.fn().mockReturnValue(false);
         vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             info: { update_seq: 9 },
             close: () => remoteDatabase.close(),
@@ -2285,6 +2374,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
                     db: remoteDatabase,
                     info: { update_seq: 9 },
                     close: () => remoteDatabase.close(),
+                    transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                     syncOptionBase: {},
                 } as never)
                 .mockImplementationOnce(async () => {
@@ -2328,6 +2418,7 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
                 db: remoteDatabase,
                 info: { update_seq: 9 },
                 close: () => remoteDatabase.close(),
+                transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
                 syncOptionBase: {},
             } as never)
             .mockResolvedValueOnce({ status: "failed" });
@@ -2362,6 +2453,7 @@ describe("LiveSyncCouchDBReplicator direct document connection ownership", () =>
         const replicator = Object.create(LiveSyncCouchDBReplicator.prototype) as LiveSyncCouchDBReplicator;
         replicator.isMobile = vi.fn().mockReturnValue(false);
         vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             close: connectionClose,
         } as never);
@@ -2402,6 +2494,7 @@ describe("LiveSyncCouchDBReplicator direct document connection ownership", () =>
         const replicator = Object.create(LiveSyncCouchDBReplicator.prototype) as LiveSyncCouchDBReplicator;
         replicator.isMobile = vi.fn().mockReturnValue(false);
         vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remoteDatabase,
             close: connectionClose,
         } as never);
@@ -2544,6 +2637,7 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
             }),
         });
         const localDatabase = {
+            get: vi.fn().mockRejectedValue({ status: 404 }),
             changes: vi.fn(() => changes),
             allDocs: vi.fn(async ({ keys }: { keys: string[] }) => ({
                 rows: keys.map((id) => ({
@@ -2555,7 +2649,10 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
             })),
         };
         const remoteDatabase = {
-            get: vi.fn(async () => ({ created: 1 })),
+            get: vi.fn(async (id: string) => {
+                if (id === MILESTONE_DOCID) return { created: 1 };
+                throw { status: 404 };
+            }),
             allDocs: vi.fn(async ({ keys }: { keys: string[] }) => ({
                 rows: keys.map((id) => ({ id, key: id, error: "not_found" })),
             })),
@@ -2606,7 +2703,7 @@ describe("LiveSyncCouchDBReplicator chunk sending settlement and connection owne
             replicator.sendChunks({ sendChunksBulkMaxSize: 1 } as RemoteDBSettings, remoteDatabase as never, false, 0)
         ).resolves.toBe(false);
         expect(bulkDocs).not.toHaveBeenCalled();
-        expect(remoteDatabase.get).not.toHaveBeenCalled();
+        expect(remoteDatabase.get).not.toHaveBeenCalledWith(MILESTONE_DOCID);
     });
 
     it("does not carry the previous final batch into the next queued group", async () => {
@@ -3100,6 +3197,7 @@ describe("replication preparation local database failure notification", () => {
         const { subject, remote, onLocalDatabaseError } = preparationFixture();
         vi.mocked(operations(subject).openReplicationConnection).mockRestore();
         vi.spyOn(operations(subject), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remote,
             close: remote.close,
         } as never);
@@ -3127,6 +3225,7 @@ describe("replication preparation local database failure notification", () => {
         vi.mocked(owner.localDatabase.get).mockResolvedValueOnce(document as never);
         vi.mocked(operations(subject).openReplicationConnection).mockRestore();
         vi.spyOn(operations(subject), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remote,
             close: remote.close,
         } as never);
@@ -3152,6 +3251,7 @@ describe("replication preparation local database failure notification", () => {
         else remoteGet.mockRejectedValueOnce(error);
         vi.mocked(operations(subject).openReplicationConnection).mockRestore();
         vi.spyOn(operations(subject), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy: NOOP_COUCHDB_CONNECTION_POLICY,
             db: remote,
             close: remote.close,
         } as never);
@@ -3167,4 +3267,439 @@ describe("replication preparation local database failure notification", () => {
         else expect(onLocalDatabaseError).not.toHaveBeenCalled();
         expect(remote.close).toHaveBeenCalledOnce();
     });
+});
+
+async function useGCTransferForTest(
+    replicator: LiveSyncCouchDBReplicator,
+    local: PouchDB.Database,
+    remote: PouchDB.Database,
+    settings: RemoteDBSettings
+) {
+    const replication = replicator.env.services.replication;
+    const participant = createCouchDBGCTransferParticipant(replication, undefined, vi.fn());
+    Object.assign(replicator.env.services, {
+        remote: { ...replicator.env.services.remote, couchDBTransferParticipant: participant },
+    });
+    const connection = { db: remote as PouchDB.Database<EntryDoc>, info: await remote.info(), close: async () => {} };
+    const transferPolicy = await participant.prepareConnection(connection, settings, local, "device");
+    await transferPolicy.prepareForReplication();
+    vi.mocked(operations(replicator).openReplicationConnection).mockResolvedValue({
+        ...connection,
+        transferPolicy,
+        syncOptionBase: { push: transferPolicy.pushOptions },
+    } as never);
+}
+
+it("publishes the enrolled device's encrypted Summary and replaced History after native Push completion", async () => {
+    const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    const setting = { encrypt: true, passphrase: "pin-test" } as RemoteDBSettings;
+    const salt = new Uint8Array(16).fill(9);
+    vi.spyOn(replicator, "getReplicationPBKDF2Salt").mockResolvedValue(salt);
+    try {
+        await remote.put({ _id: MILESTONE_DOCID, created: 1 });
+        const remoteId = (await readCouchDBGCRemoteId(remote))!;
+        const member = { deviceId: "device", databaseId: await physicalDatabaseId(local) };
+        await local.put({ _id: LOCAL_GC_POSITION_ID, ...member, remoteId, lastAppliedGC: 0 });
+        await remote.put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 0, members: [member] });
+        Object.assign(replicator.env.services.database.localDatabase, localDatabaseOwner(local));
+        await useGCTransferForTest(replicator, local, remote, setting);
+        const store = gcPinStore(remote, remoteId, true, createGCPinCodecForSettings(setting, async () => salt));
+        const original = await local.put({ _id: "folder/note.md", type: "plain", children: [] });
+        expect(await store.read("summary", member)).toBeUndefined();
+        await expect(replicator.replicateAllToServer(setting)).resolves.toBe(true);
+        await expect(store.read("summary", member)).resolves.toEqual([{ id: original.id, rev: original.rev }]);
+
+        const updated = await local.put({ ...(await local.get(original.id)), children: ["h:new"] });
+        await expect(replicator.replicateAllToServer(setting)).resolves.toBe(true);
+        await expect(store.read("summary", member)).resolves.toEqual([{ id: original.id, rev: updated.rev }]);
+        await expect(store.read("history", member)).resolves.toEqual([
+            { id: original.id, rev: original.rev, expiresAt: expect.any(Number) },
+        ]);
+    } finally {
+        await local.destroy();
+        await remote.destroy();
+    }
+});
+
+async function applyGCForTest(
+    replicator: LiveSyncCouchDBReplicator,
+    remote: PouchDB.Database<EntryDoc>,
+    remoteId: string,
+    member: { deviceId: string; databaseId: string },
+    settings: RemoteDBSettings
+) {
+    const control = await readCouchDBGCControl(remote);
+    assert.ok(control);
+    Object.assign(replicator.env.services, {
+        replicator: { runFiniteReplicationActivity: async <T>(task: () => Promise<T>) => await task() },
+    });
+    return await replicator.runMaintenancePull(settings, (processPull, connection) =>
+        applyCouchDBGCCatchUp(replicator.env.services.remote, {
+            connection, remoteId, member, settings, expectedControlRev: control._rev, processPull,
+            localOwner: replicator.env.services.database.localDatabase,
+            getSecuritySeed: () => replicator.getReplicationPBKDF2Salt(settings),
+        })
+    );
+}
+
+it("refuses a locked remote before explicit Catch-up can repair a Chunk or start Pull", async () => {
+    const local = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    const settings = continuousSettings();
+    const pause = vi.fn(async () => [async () => {}]);
+    const invalidate = vi.fn();
+    const parse = vi.fn(async () => true);
+    const checkVersion = vi.spyOn(negotiation, "checkRemoteVersion").mockResolvedValue(true);
+    const ensure = vi.spyOn(compatibility, "ensureDatabaseIsCompatible").mockResolvedValue("NODE_LOCKED");
+    try {
+        await (remote as PouchDB.Database).put({ _id: MILESTONE_DOCID, created: 2 });
+        const remoteId = (await readCouchDBGCRemoteId(remote))!;
+        const member = { deviceId: "device", databaseId: await physicalDatabaseId(local) };
+        await (local as PouchDB.Database).put({ _id: LOCAL_GC_POSITION_ID, ...member, remoteId, lastAppliedGC: 0 });
+        await (remote as PouchDB.Database).put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 1, members: [member] });
+        await (local as PouchDB.Database).bulkDocs([
+            { _id: "h:offline", type: "leaf", data: "local body" },
+            { _id: "offline.md", type: "plain", children: ["h:offline"] },
+        ]);
+        Object.assign(replicator.env.services.database.localDatabase, localDatabaseOwner(local), {
+            managers: { chunkManager: { clearCaches: invalidate } },
+        });
+        Object.assign(replicator.env.services, {
+            replication: { suspendPeerTransport: pause, parseSynchroniseResult: parse },
+        });
+        connectContinuousTestReplicator(replicator, remote);
+        await useGCTransferForTest(replicator, local, remote, settings);
+        replicator.nodeid = member.deviceId;
+        vi.mocked(operations(replicator).openReplicationConnection).mockRestore();
+
+        await expect(replicator.replicateAllFromServerWithOutcome(settings)).resolves.toMatchObject({
+            status: "failed", recoveryHint: { reason: CENTRAL_COMPATIBILITY_REJECTION_REASONS.NODE_LOCKED },
+        });
+        ensure.mockClear();
+        const pull = vi.spyOn(local.replicate, "from");
+        const apply = await applyGCForTest(replicator, remote, remoteId, member, settings)
+            .then(() => "applied", (error: unknown) => error);
+        expect.soft(apply).toBeInstanceOf(Error);
+        expect.soft(ensure).toHaveBeenCalledOnce();
+        expect.soft(pause).not.toHaveBeenCalled();
+        expect.soft(pull).not.toHaveBeenCalled();
+        await expect.soft(remote.get("h:offline")).rejects.toMatchObject({ status: 404 });
+        expect(await readLocalGCPosition(local)).toMatchObject({ lastAppliedGC: 0 });
+    } finally {
+        checkVersion.mockRestore();
+        ensure.mockRestore();
+        await local.destroy();
+        await remote.destroy();
+    }
+});
+
+it.each([false, true])("preserves the typed failure from a new open generation (completion queued: %s)", async (complete) => {
+    const replicator = createOneShotReplicator({ close: async () => {} });
+    const handle = replicationHandle();
+    const remote = { close: async () => {} };
+    const error = new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE);
+    const docs = [
+        { _id: "ordinary.md", type: "plain" },
+        { _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 1 },
+    ] as EntryDoc[];
+    const parseStarted = promiseWithResolvers<void>();
+    const releaseParse = promiseWithResolvers<boolean>();
+    const parse = vi.fn(async () => {
+        parseStarted.resolve();
+        return complete ? await releaseParse.promise : true;
+    });
+    const observeReceivedBatch = vi.fn(async (batch: readonly EntryDoc[]) =>
+        batch.some((doc) => doc._id === COUCHDB_GC_CONTROL_ID) ? { kind: "reject" as const, error } : undefined
+    );
+    const session = { ...NOOP_COUCHDB_TRANSFER_SESSION, observeReceivedBatch };
+    const prepareTransfer = vi.fn<typeof NOOP_COUCHDB_CONNECTION_POLICY.prepareTransfer>(async () => session);
+    const transferPolicy = { ...NOOP_COUCHDB_CONNECTION_POLICY, prepareTransfer };
+    Object.assign(replicator.env.services, { replication: { parseSynchroniseResult: parse } });
+    const local = replicator.env.services.database.localDatabase.localDatabase;
+    vi.mocked(local.replicate.from).mockReturnValue(handle as never);
+    vi.mocked(operations(replicator).openReplicationConnection).mockResolvedValue({
+        db: remote,
+        info: { update_seq: 1 },
+        close: remote.close,
+        transferPolicy,
+        syncOptionBase: {},
+    } as never);
+
+    const outcome = replicator.replicateAllFromServerWithOutcome(continuousSettings());
+    await vi.waitFor(() => expect(handle.listenerCount("change")).toBeGreaterThan(0));
+    handle.emit("change", { last_seq: 1, docs });
+    await parseStarted.promise;
+    if (complete) {
+        handle.settle("complete", { ok: true, status: "complete", errors: [] });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        releaseParse.resolve(true);
+    }
+    await expect(outcome).resolves.toMatchObject({ status: "failed", error });
+    expect(parse).toHaveBeenCalledExactlyOnceWith(docs);
+    expect(observeReceivedBatch).toHaveBeenCalledExactlyOnceWith(docs);
+    expect(prepareTransfer).toHaveBeenCalledOnce();
+    expect(prepareTransfer.mock.calls[0][0]).not.toHaveProperty("options");
+    expect(handle.cancel).toHaveBeenCalledOnce();
+});
+
+it("does not await a live transfer retiring after a locked control batch", async () => {
+    const replicator = createOneShotReplicator({ close: async () => {} });
+    vi.mocked(replicator.terminateSync).mockImplementation(LiveSyncCouchDBReplicator.prototype.terminateSync);
+    const handle = replicationHandle();
+    const task = promiseWithResolvers<boolean>();
+    const startSettled = vi.fn();
+    const docs = [
+        { _id: "ordinary.md", type: "plain" },
+        { _id: COUCHDB_GC_CONTROL_ID, state: "deleting", completedGeneration: 0 },
+    ] as EntryDoc[];
+    const parse = vi.fn(async () => true);
+    Object.assign(replicator.env.services, { replication: { parseSynchroniseResult: parse } });
+    Object.assign(replicator, {
+        continuousTask: task.promise,
+        continuousStart: { resolve: startSettled },
+    });
+    const observer: CouchDBTransferSession = {
+        ...NOOP_COUCHDB_TRANSFER_SESSION,
+        observeReceivedBatch: async () => ({ kind: "stop" }),
+    };
+
+    const result = replicator.processSync(handle as never, false, 0, 0, "pullOnly", false, false, observer);
+    await vi.waitFor(() => expect(handle.listenerCount("change")).toBeGreaterThan(0));
+    handle.emit("change", { last_seq: 1, docs });
+    await expect(result).resolves.toBe("CANCELLED");
+    expect(parse).toHaveBeenCalledExactlyOnceWith(docs);
+    expect(startSettled).toHaveBeenCalledExactlyOnceWith({ status: "cancelled" });
+    expect(handle.cancel).toHaveBeenCalledOnce();
+
+    task.resolve(false);
+    await replicator.terminateSync();
+});
+
+it("does not publish STARTED for a finite Pull vetoed before admission", async () => {
+    const remote = { close: async () => {} };
+    const replicator = createOneShotReplicator(remote);
+    const error = new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE);
+    const states: LiveSyncCouchDBReplicator["syncStatus"][] = [];
+    vi.mocked(replicator.updateInfo).mockImplementation(() => { states.push(replicator.syncStatus); });
+    vi.mocked(operations(replicator).openReplicationConnection).mockResolvedValue({
+        db: remote,
+        info: { update_seq: 0 },
+        close: remote.close,
+        syncOptionBase: {},
+        transferPolicy: {
+            ...NOOP_COUCHDB_CONNECTION_POLICY,
+            prepareTransfer: async () => { throw error; },
+        },
+    } as never);
+    await expect(replicator.replicateAllFromServerWithOutcome(continuousSettings())).resolves.toMatchObject({
+        status: "failed", error,
+    });
+    expect(states).not.toContain("STARTED");
+    expect(replicator.env.services.database.localDatabase.localDatabase.replicate.from).not.toHaveBeenCalled();
+});
+
+it("publishes a terminal state after a receive-policy veto interrupts a finite Pull", async () => {
+    const replicator = createOneShotReplicator({ close: async () => {} });
+    const handle = replicationHandle();
+    const states: LiveSyncCouchDBReplicator["syncStatus"][] = [];
+    vi.mocked(replicator.updateInfo).mockImplementation(() => { states.push(replicator.syncStatus); });
+    vi.mocked(replicator.env.services.database.localDatabase.localDatabase.replicate.from).mockReturnValue(handle as never);
+
+    const outcome = replicator.replicateAllFromServerWithOutcome(continuousSettings());
+    await vi.waitFor(() => expect(handle.listenerCount("requestError")).toBeGreaterThan(0));
+    const error = new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE);
+    handle.emit("requestError", error);
+    await expect(outcome).resolves.toMatchObject({ status: "failed", error });
+    expect(states).toContain("STARTED");
+    expect(states.at(-1)).toBe("ERRORED");
+});
+
+it("vetoes ordinary transfers until explicit Catch-up repairs the required Chunk", async () => {
+    const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    const setting = { encrypt: false, readChunksOnline: false } as RemoteDBSettings;
+    const invalidate = vi.fn();
+    const release = vi.fn(async () => {});
+    const pause = vi.fn(async () => [release]);
+    const parse = vi.fn(async () => true);
+    try {
+        await remote.put({ _id: MILESTONE_DOCID, created: 2 });
+        const remoteId = (await readCouchDBGCRemoteId(remote))!;
+        const member = { deviceId: "device", databaseId: await physicalDatabaseId(local) };
+        await local.put({ _id: LOCAL_GC_POSITION_ID, ...member, remoteId, lastAppliedGC: 0 });
+        await remote.put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 1, members: [member] });
+        await local.put({ _id: "h:offline", type: "leaf", data: "local body" });
+        await local.put({ _id: "offline.md", type: "plain", children: ["h:offline"] });
+        Object.assign(replicator.env.services.database.localDatabase, localDatabaseOwner(local), {
+            managers: { chunkManager: { clearCaches: invalidate } },
+        });
+        Object.assign(replicator.env.services, {
+            replication: { suspendPeerTransport: pause, parseSynchroniseResult: parse },
+        });
+        await useGCTransferForTest(replicator, local, remote, setting);
+
+        for (const run of [
+            () => replicator.replicateAllToServerWithOutcome(setting),
+            () => replicator.replicateAllFromServerWithOutcome(setting),
+            () => replicator.openOneShotReplicationWithOutcome(setting, false),
+        ]) {
+            expect(await run()).toMatchObject({ status: "failed", error: expect.any(GCCatchUpRequiredError) });
+        }
+        expect(pause).not.toHaveBeenCalled();
+        await expect(remote.get("h:offline")).rejects.toMatchObject({ status: 404 });
+
+        await expect(applyGCForTest(replicator, remote, remoteId, member, setting)).resolves.toBe(true);
+        expect(pause).toHaveBeenCalledOnce();
+        expect(invalidate).toHaveBeenCalledOnce();
+        expect(release).toHaveBeenCalledOnce();
+        expect(parse).toHaveBeenCalled();
+        expect(await readLocalGCPosition(local)).toMatchObject({ lastAppliedGC: 1 });
+        expect(await remote.get("h:offline")).toMatchObject({ data: "local body" });
+        await expect(remote.get("offline.md")).rejects.toMatchObject({ status: 404 });
+        await expect(replicator.replicateAllToServer(setting)).resolves.toBe(true);
+        expect(await remote.get("offline.md")).toMatchObject({ children: ["h:offline"] });
+    } finally {
+        await local.destroy();
+        await remote.destroy();
+    }
+});
+
+it("stops a retrying live Pull before a marked GC tombstone reaches local storage", async () => {
+    const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    const received = vi.fn(async () => true);
+    Object.assign(replicator.env.services, { replication: { parseSynchroniseResult: received } });
+    try {
+        const needed = await remote.put({ _id: "h:unsent-reference", type: "leaf", data: "unsent body" });
+        const unrelated = await remote.put({ _id: "h:loser", type: "leaf", data: "loser" });
+        await local.replicate.from(remote);
+        await local.put({ _id: "unsent.md", type: "plain", children: [needed.id] });
+        const setGuard = attachChunkDeletionGate(remote);
+        const native = local.sync(remote, { live: true, retry: true, back_off_function: () => 50,
+            push: { filter: () => false } });
+        enforceChunkDeletionGeneration(setGuard, native, 0);
+        const requestError = vi.fn();
+        (native as unknown as { pull: NodeJS.EventEmitter }).pull.on("requestError", requestError);
+        const transferred = replicator.processSync(native, false, 0, 0, "sync", false);
+        const stopped = expect(transferred).rejects.toBeInstanceOf(GCCatchUpRequiredError);
+        try {
+            await remote.put({ _id: unrelated.id, _rev: unrelated.rev, _deleted: true });
+            await vi.waitFor(async () => {
+                await expect(local.get(unrelated.id)).rejects.toMatchObject({ status: 404 });
+            });
+            expect(received).toHaveBeenCalled();
+            await remote.put({ _id: needed.id, _rev: needed.rev, _deleted: true, gcGeneration: 1 });
+            await stopped;
+            expect(requestError).toHaveBeenCalledWith(expect.any(GCCatchUpRequiredError));
+            expect(await local.get(needed.id)).toMatchObject({ data: "unsent body" });
+            expect(await local.get("unsent.md")).toMatchObject({ children: [needed.id] });
+            await expect(remote.get("unsent.md")).rejects.toMatchObject({ status: 404 });
+        } finally {
+            native.cancel();
+            await native.catch(() => {});
+            await transferred.catch(() => {});
+        }
+    } finally {
+        await local.destroy();
+        await remote.destroy();
+    }
+});
+
+it.each(["remote control", "bound local database"])("refuses direct Chunk sending before preflight with %s", async (source) => {
+    const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    Object.assign(replicator.env.services.database.localDatabase, localDatabaseOwner(local));
+    try {
+        await local.put({ _id: "h:outgoing", type: "leaf", data: "local contents" });
+        if (source === "remote control") {
+            await remote.put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 0, members: [] });
+        } else {
+            await local.put({
+                _id: LOCAL_GC_POSITION_ID,
+                deviceId: "device",
+                databaseId: await physicalDatabaseId(local),
+                remoteId: "configured remote",
+                lastAppliedGC: 1,
+            });
+        }
+        const replication = replicator.env.services.replication;
+        Object.assign(replicator.env.services, {
+            remote: { couchDBTransferParticipant: createCouchDBGCTransferParticipant(replication, undefined, vi.fn()) },
+        });
+        const target = source === "remote control" ? remote : undefined;
+        await expect(replicator.sendChunks({ ...DEFAULT_SETTINGS }, target, false)).rejects.toThrow(
+            "Sending all chunks directly is unavailable when Coordinated GC is enabled."
+        );
+        expect(operations(replicator).openReplicationConnection).not.toHaveBeenCalled();
+        await expect(remote.get("h:outgoing")).rejects.toMatchObject({ status: 404 });
+    } finally {
+        await local.destroy();
+        await remote.destroy();
+    }
+});
+
+it.each(["Catch-up", "normal Pull"])("limits GC Chunk tombstones by the admitted generation during %s", async (mode) => {
+    const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+    const replicator = createOneShotReplicator(remote);
+    const setting = { encrypt: false } as RemoteDBSettings;
+    const catchUp = mode === "Catch-up";
+    const release = vi.fn(async () => {});
+    try {
+        await remote.put({ _id: MILESTONE_DOCID, created: 1 });
+        const remoteId = (await readCouchDBGCRemoteId(remote))!;
+        const member = { deviceId: "device", databaseId: await physicalDatabaseId(local) };
+        await remote.put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 1, members: [member] });
+        const chunk = await remote.put({ _id: "h:chunk", type: "leaf", data: "local body" });
+        await local.replicate.from(remote);
+        await local.put({ _id: LOCAL_GC_POSITION_ID, ...member, remoteId, lastAppliedGC: catchUp ? 0 : 1 });
+        if (catchUp) {
+            await local.put({ _id: "offline.md", type: "plain", children: [chunk.id] });
+            let collected = false;
+            remote.transform({
+                outgoing: async (doc) => {
+                    if (doc._id === chunk.id && !doc._deleted && !collected) {
+                        collected = true;
+                        // The G1 repair read sees the live Chunk just before another device collects G2.
+                        await remote.put({ _id: chunk.id, _rev: chunk.rev, _deleted: true, gcGeneration: 2 });
+                        const control = await remote.get(COUCHDB_GC_CONTROL_ID);
+                        await remote.put({ ...control, completedGeneration: 2 });
+                    }
+                    return doc;
+                },
+            });
+        } else {
+            await remote.put({ _id: chunk.id, _rev: chunk.rev, _deleted: true, gcGeneration: 1 });
+            await remote.put({ _id: "after.md", type: "plain", children: [] });
+        }
+        Object.assign(replicator.env.services.database.localDatabase, localDatabaseOwner(local), {
+            managers: { chunkManager: { clearCaches: vi.fn() } },
+        });
+        Object.assign(replicator.env.services, {
+            replication: { suspendPeerTransport: async () => [release], parseSynchroniseResult: async () => true },
+        });
+        await useGCTransferForTest(replicator, local, remote, setting);
+
+        if (catchUp) {
+            await expect(applyGCForTest(replicator, remote, remoteId, member, setting))
+                .rejects.toBeInstanceOf(GCCatchUpRequiredError);
+            await expect(remote.get(chunk.id)).rejects.toMatchObject({ status: 404 });
+            await expect(local.get(chunk.id)).resolves.toMatchObject({ data: "local body" });
+            expect(await readLocalGCPosition(local)).toMatchObject({ lastAppliedGC: 0, applyingGeneration: 1 });
+            expect(release).toHaveBeenCalledOnce();
+        } else {
+            expect(await replicator.replicateAllFromServerWithOutcome(setting)).toMatchObject({ status: "completed" });
+            await expect(local.get(chunk.id)).rejects.toMatchObject({ status: 404 });
+            await expect(local.get("after.md")).resolves.toMatchObject({ children: [] });
+        }
+    } finally {
+        await local.destroy();
+        await remote.destroy();
+    }
 });

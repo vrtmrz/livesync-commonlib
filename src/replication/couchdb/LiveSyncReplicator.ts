@@ -1,3 +1,5 @@
+import { withScope } from "octagonal-wheels/resource/scope";
+import { onAbort } from "@lib/common/cancellation.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import {
@@ -53,8 +55,22 @@ import { assessRemoteDocumentIds } from "@lib/pouchdb/remoteIdCompatibility.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
 import { preprocessOutgoing } from "@lib/pouchdb/encryption.ts";
 import { prepareInitialFetchFastForward } from "./fastForward.ts";
+import {
+    NOOP_COUCHDB_TRANSFER_PARTICIPANT,
+    NOOP_COUCHDB_CONNECTION_POLICY,
+    type CouchDBConnection,
+    type CouchDBTransfer,
+    type CouchDBTransferMode,
+    type CouchDBTransferSession,
+    type CouchDBReceivedBatchObserver,
+} from "./transferParticipant.ts";
 import type { InitialFetchFastForwardResource } from "../RemoteResource.ts";
-import { ContentReadError, LiveSyncError, RemoteRequestError } from "@lib/common/LSError.ts";
+import {
+    ContentReadError,
+    LiveSyncError,
+    RemoteRequestError,
+    ReplicationReceivePolicyError,
+} from "@lib/common/LSError.ts";
 
 import { ensureDatabaseIsCompatible, getEffectiveTweakValues } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
 import {
@@ -77,7 +93,7 @@ import {
 } from "@lib/replication/SyncParamsHandler.ts";
 import { compatGlobal } from "@lib/common/coreEnvFunctions.ts";
 import type {
-    CouchDBConnectionOpenResult,
+    CouchDBConnectionOpenResult as HostConnectionResult,
     OwnedCouchDBConnection,
     RemoteConnectionOpenOptions,
 } from "@lib/services/base/RemoteConnection.ts";
@@ -159,6 +175,22 @@ function couchDBReplicationFailureFromError(error: unknown): CouchDBReplicationF
     return couchDBReplicationFailure(getReplicationNetworkFailure(error));
 }
 
+function startFiniteCouchDBTransfer(
+    mode: CouchDBTransferMode,
+    local: PouchDB.Database<EntryDoc>,
+    remote: PouchDB.Database<EntryDoc>,
+    options: PouchDB.Replication.SyncOptions
+): CouchDBTransfer {
+    switch (mode) {
+        case "sync":
+            return local.sync(remote, { ...options });
+        case "pullOnly":
+            return local.replicate.from(remote, { ...options, ...options.pull });
+        case "pushOnly":
+            return local.replicate.to(remote, { ...options, ...options.push });
+    }
+}
+
 // eslint-disable-next-line
 type EventParamArray<T extends {}> =
     | ["change", PouchDB.Replication.SyncResult<T>]
@@ -170,6 +202,23 @@ type EventParamArray<T extends {}> =
     | ["denied", unknown]
     | ["paused", unknown]
     | ["finally"];
+
+/** Recognise receive-policy errors before PouchDB re-enters its retry loop. */
+function handleReplicationRequestError(
+    transfer: Pick<PouchDB.Replication.Replication<EntryDoc>, "cancel">,
+    error: unknown,
+    report: (failure: unknown) => void
+): void {
+    const policy = ReplicationReceivePolicyError.findIn(error);
+    if (!policy && !isUnencryptedContentRejectedError(error) &&
+        !UnsupportedEncryptedDocumentFormatError.findIn(error)) {
+        return;
+    }
+    report(policy ?? error);
+    if (policy?.cancelTransfer) {
+        transfer.cancel();
+    }
+}
 
 async function* genReplication(
     s: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc>,
@@ -202,10 +251,12 @@ async function* genReplication(
     const requestSource = (s as { pull?: PouchDB.Replication.Replication<EntryDoc> }).pull ?? s;
     let policyFailureReported = false;
     const onRequestError = (error: unknown) => {
-        if (policyFailureReported) return;
-        if (!isUnencryptedContentRejectedError(error) && !UnsupportedEncryptedDocumentFormatError.findIn(error)) return;
-        policyFailureReported = true;
-        push(["error", error]);
+        if (!policyFailureReported) {
+            handleReplicationRequestError(s, error, (failure) => {
+                policyFailureReported = true;
+                push(["error", failure]);
+            });
+        }
     };
     requestSource.addListener("requestError", onRequestError);
     void s.then(() => push(["finally"])).catch(() => push(["finally"]));
@@ -245,6 +296,17 @@ export interface LiveSyncCouchDBReplicatorEnv extends LiveSyncReplicatorEnv {
     oneShotConnectivityTimeoutMs?: number;
 }
 
+type CouchDBConnectionOpenResult<T extends object> = CouchDBConnection<T> | { readonly error: Error };
+type MaintenancePullWork = (
+    processPull: (
+        pull: PouchDB.Replication.Replication<EntryDoc>,
+        observer: CouchDBReceivedBatchObserver,
+        signal?: AbortSignal
+    ) => Promise<void>,
+    connection: OwnedCouchDBConnection<EntryDoc>
+) => Promise<boolean>;
+
+
 /**
  * An owned CouchDB connection which has passed LiveSync's compatibility checks
  * and carries the options required to start replication.
@@ -255,7 +317,7 @@ export interface LiveSyncCouchDBReplicatorEnv extends LiveSyncReplicatorEnv {
  * The connection retains the same `close()` implementation while compatibility
  * checks add replication options to it.
  */
-export interface CouchDBReplicationConnection extends OwnedCouchDBConnection<EntryDoc> {
+export interface CouchDBReplicationConnection extends CouchDBConnection<EntryDoc> {
     /** Base options shared by finite and continuous replication. */
     readonly syncOptionBase: PouchDB.Replication.SyncOptions;
 
@@ -332,11 +394,12 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 value.enableCompression,
                 value.pathNormalizationVersion,
                 value.readChunksOnline,
+                value.useEden,
                 value.useRequestAPI,
                 value.useCouchDBCacheControlHeadersOnly === true,
             ]);
         const binding = identity(snapshot);
-        let connection: OwnedCouchDBConnection<EntryDoc> | undefined;
+        let connection: CouchDBConnection<EntryDoc> | undefined;
         let prepared = false;
         let disposed = false;
         return {
@@ -362,8 +425,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     local,
                     connection.db,
                     {
-                        push: {},
-                        ...(snapshot.readChunksOnline ? { pull: { ...selectorOnDemandPull } } : {}),
+                        push: connection.transferPolicy.pushOptions,
+                        ...(snapshot.readChunksOnline ? { pull: selectorOnDemandPull } : {}),
                     },
                     isCurrent
                 );
@@ -657,7 +720,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        receivedBatchObserver?: CouchDBReceivedBatchObserver,
+        signal?: AbortSignal
     ): Promise<SyncProcessingResult> {
         const outcome = await this.runSyncTransfer(
             syncHandler,
@@ -666,7 +731,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             docArrivedOnStart,
             syncMode,
             retrying,
-            reportCancelledAsDone
+            reportCancelledAsDone,
+            receivedBatchObserver,
+            signal
         );
         return outcome instanceof UnsupportedEncryptedDocumentFormatError ? outcome : outcome.action;
     }
@@ -688,7 +755,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        receivedBatchObserver?: CouchDBReceivedBatchObserver,
+        transferSignal?: AbortSignal
     ): Promise<SyncTransferResult> {
         const databaseOwner = this.env.services.database?.localDatabaseDirect;
         const controller = new AbortController();
@@ -696,6 +765,22 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             this.controller.abort();
         }
         this.controller = controller;
+        let receivePolicyFailure: ReplicationReceivePolicyError | undefined;
+        const detachTransferSignal = transferSignal
+            ? onAbort(transferSignal, () => controller.abort(transferSignal.reason))
+            : () => {};
+        const stopForDecision = (decision: Awaited<ReturnType<CouchDBReceivedBatchObserver["observeReceivedBatch"]>>) => {
+            if (!decision || this.controller !== controller || controller.signal.aborted) {
+                return;
+            }
+            if (decision.kind === "reject") {
+                receivePolicyFailure = decision.error;
+                controller.abort(decision.error);
+            } else {
+                // The receive loop must not await retirement of its own transfer.
+                void this.terminateSync();
+            }
+        };
         const progress = observeReplicationProgress(
             syncHandler,
             syncMode,
@@ -723,19 +808,25 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         if ("direction" in e) {
                             if (e.direction == "pull") {
                                 this.lastSyncPullSeq = Number(`${e.change.last_seq}`.split("-")[0]);
+                                const decision = await receivedBatchObserver?.observeReceivedBatch(e.change.docs);
+                                await this.replicationChangeDetected(e, showResult, docSentOnStart, docArrivedOnStart);
+                                stopForDecision(decision);
                             } else {
                                 this.lastSyncPushSeq = Number(`${e.change.last_seq}`.split("-")[0]);
+                                await this.replicationChangeDetected(e, showResult, docSentOnStart, docArrivedOnStart);
                             }
-                            await this.replicationChangeDetected(e, showResult, docSentOnStart, docArrivedOnStart);
                         } else {
                             if (syncMode == "pullOnly") {
                                 this.lastSyncPullSeq = Number(`${e.last_seq}`.split("-")[0]);
+                                const docs = e.docs;
+                                const decision = await receivedBatchObserver?.observeReceivedBatch(docs);
                                 await this.replicationChangeDetected(
-                                    { direction: "pull", change: e },
+                                    { direction: "pull", change: { ...e, docs } },
                                     showResult,
                                     docSentOnStart,
                                     docArrivedOnStart
                                 );
+                                stopForDecision(decision);
                             } else if (syncMode == "pushOnly") {
                                 this.lastSyncPushSeq = Number(`${e.last_seq}`.split("-")[0]);
                                 this.updateInfo();
@@ -747,6 +838,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                                 );
                             }
                         }
+                        if (controller.signal.aborted || this.controller !== controller) break;
                         if (retrying) {
                             if (
                                 this.docSent - docSentOnStart + (this.docArrived - docArrivedOnStart) >
@@ -766,6 +858,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         this.replicationDenied(e);
                         return { action: "FAILED" };
                     case "error": {
+                        const policy = ReplicationReceivePolicyError.findIn(e);
+                        if (policy) throw policy;
                         const unsupportedFormat = UnsupportedEncryptedDocumentFormatError.findIn(e);
                         this.replicationErrored(unsupportedFormat ?? e, databaseOwner);
                         // The host needs the format rejection to guide recovery.
@@ -799,6 +893,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         this.log(`Unexpected synchronization status:${JSON.stringify(e)}`);
                 }
             }
+            const stopReason = receivePolicyFailure ?? ReplicationReceivePolicyError.findIn(controller.signal.reason);
+            if (stopReason) {
+                throw stopReason;
+            }
             // External cancellation can end the event stream before a terminal
             // event arrives. The error handlers return their failure directly.
             if (reportCancelledAsDone) {
@@ -806,6 +904,16 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             }
             return { action: "CANCELLED" };
         } catch (ex) {
+            const policy = receivePolicyFailure
+                ?? ReplicationReceivePolicyError.findIn(ex)
+                ?? ReplicationReceivePolicyError.findIn(controller.signal.reason);
+            if (policy) {
+                if (this.controller === controller) {
+                    this.syncStatus = "ERRORED";
+                    this.updateInfo();
+                }
+                throw policy;
+            }
             const unsupportedFormat = UnsupportedEncryptedDocumentFormatError.findIn(ex);
             if (unsupportedFormat || isUnencryptedContentRejectedError(ex)) {
                 this.replicationErrored(unsupportedFormat ?? ex, databaseOwner);
@@ -816,6 +924,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             this.log(ex, LOG_LEVEL_VERBOSE);
             return { action: "FAILED", networkFailure: getReplicationNetworkFailure(ex) };
         } finally {
+            detachTransferSignal();
             progress.dispose();
             controller.abort();
             if (this.controller === controller) this.controller = undefined;
@@ -889,15 +998,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         showResult: boolean,
         fromSeq?: number | string
     ): Promise<boolean> {
-        const trench = new Trench(
-            this.env.services.keyValueDB.openSimpleStore<{
-                seq: string | number;
-                doc: PouchDB.Core.ExistingDocument<EntryDoc & PouchDB.Core.ChangesMeta> | undefined;
-                id: DocumentID;
-            }>("sc-"),
-            false
-        );
-        await trench.eraseAllEphemerals();
+        const local = this.env.services.database?.localDatabaseDirect?.localDatabase;
+        await this.transferParticipant.assertCanSendChunks(local, remoteDB);
         if (!remoteDB) {
             const d = await this.connectRemoteCouchDBWithSetting(setting, this.isMobile(), true);
             if (typeof d === "string") {
@@ -910,6 +1012,15 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             }
             return await this.withRemoteConnection(d, async (db) => this.sendChunks(setting, db, showResult, fromSeq));
         }
+        const trench = new Trench(
+            this.env.services.keyValueDB.openSimpleStore<{
+                seq: string | number;
+                doc: PouchDB.Core.ExistingDocument<EntryDoc & PouchDB.Core.ChangesMeta> | undefined;
+                id: DocumentID;
+            }>("sc-"),
+            false
+        );
+        await trench.eraseAllEphemerals();
         // To create salt
         const connectivity = await this.checkReplicationConnectivity(setting, false, false, false, false);
         if (connectivity === false) return false;
@@ -1161,7 +1272,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     return ret;
                 }
                 const { db, syncOptionBase } = ret;
-                try {
+                return await withScope(ret, async (scope): Promise<OneShotReplicationStep> => {
+                    scope.defer(() => this.closeRemoteConnection(ret));
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
@@ -1177,8 +1289,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     if (showResult) {
                         this.log(this.translate("liveSyncReplicator.checkingLastSyncPoint"), LOG_LEVEL_NOTICE, "sync");
                     }
-                    this.syncStatus = "STARTED";
-                    this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
                     if (!retrying) {
@@ -1189,17 +1299,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
-                    const syncHandler: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc> =
-                        syncMode == "sync"
-                            ? localDB.sync(db, { ...syncOptionBase })
-                            : syncMode == "pullOnly"
-                              ? localDB.replicate.from(db, {
-                                    ...syncOptionBase,
-                                    ...(setting.readChunksOnline ? selectorOnDemandPull : {}),
-                                })
-                              : syncMode == "pushOnly"
-                                ? localDB.replicate.to(db, { ...syncOptionBase })
-                                : (undefined as never);
+                    const transferSession = await this.prepareTransfer(localOwner, ret, setting, syncMode);
+                    scope.defer(() => transferSession.close());
+                    if (cancellationRequested()) return COUCHDB_REPLICATION_FAILED;
+                    this.syncStatus = "STARTED";
+                    this.updateInfo();
+                    const syncHandler = startFiniteCouchDBTransfer(syncMode, localDB, db, syncOptionBase);
+                    transferSession.started(syncHandler);
                     const syncResult = await this.processSyncWithOutcome(
                         syncHandler,
                         showResult,
@@ -1207,73 +1313,20 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         docArrivedOnStart,
                         syncMode,
                         retrying,
-                        false
+                        false,
+                        transferSession
                     );
                     if (cancellationRequested()) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
-                    if (syncResult instanceof UnsupportedEncryptedDocumentFormatError) {
-                        return syncResult;
-                    }
-                    if (syncResult.action === "DONE") {
-                        if (syncMode !== "pushOnly") {
-                            await this.notifyFiniteReplicationCompleted();
-                        }
-                        return true;
-                    }
-                    if (syncResult.action === "CANCELLED") {
-                        return COUCHDB_REPLICATION_FAILED;
-                    }
-                    if (syncResult.action === "FAILED") {
-                        return couchDBReplicationFailure(syncResult.networkFailure);
-                    }
-                    if (syncResult.action === "NEED_RESURRECT") {
-                        this.abortController();
-                        return async () =>
-                            await this.runOneShotReplication(
-                                this.originalSetting,
-                                showResult,
-                                false,
-                                syncMode,
-                                ignoreCleanLock,
-                                recordCompatibilityDecision,
-                                cancellationRequested
-                            );
-                    }
-                    if (syncResult.action === "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return couchDBReplicationFailure(syncResult.networkFailure);
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () =>
-                                await this.runOneShotReplication(
-                                    tempSetting,
-                                    showResult,
-                                    true,
-                                    syncMode,
-                                    ignoreCleanLock,
-                                    recordCompatibilityDecision,
-                                    cancellationRequested
-                                );
-                        }
-                    }
-                    return COUCHDB_REPLICATION_FAILED;
-                } finally {
-                    await this.closeRemoteConnection(ret);
-                }
+                    return await this.finishOneShotTransfer(
+                        syncResult, { syncHandler, transferSession, syncMode, setting, showResult },
+                        (nextSetting, nextRetry) => this.runOneShotReplication(
+                            nextSetting, showResult, nextRetry, syncMode, ignoreCleanLock,
+                            recordCompatibilityDecision, cancellationRequested
+                        )
+                    );
+                });
             });
         } catch (error) {
             if (!ownsSharedAttempt) {
@@ -1285,6 +1338,64 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
         }
         return typeof next === "function" ? await next() : next;
+    }
+
+    /** Settle the session or return a continuation that runs after the connection closes. */
+    private async finishOneShotTransfer(
+        result: SyncTransferResult,
+        { syncHandler, transferSession, syncMode, setting, showResult }: {
+            syncHandler: CouchDBTransfer;
+            transferSession: CouchDBTransferSession;
+            syncMode: CouchDBTransferMode;
+            setting: RemoteDBSettings;
+            showResult: boolean;
+        },
+        restart: (setting: RemoteDBSettings, retrying: boolean) => Promise<OneShotReplicationExecution>
+    ): Promise<OneShotReplicationStep> {
+        if (result instanceof UnsupportedEncryptedDocumentFormatError) {
+            return result;
+        }
+        switch (result.action) {
+            case "DONE":
+                await transferSession.completed(syncHandler);
+                if (syncMode !== "pushOnly") {
+                    await this.notifyFiniteReplicationCompleted();
+                }
+                return true;
+            case "CANCELLED":
+                return COUCHDB_REPLICATION_FAILED;
+            case "FAILED":
+                return couchDBReplicationFailure(result.networkFailure);
+            case "NEED_RESURRECT":
+                this.abortController();
+                return () => restart(this.originalSetting, false);
+            case "NEED_RETRY": {
+                const smaller = this.smallerReplicationBatchSettings(setting, showResult);
+                if (!smaller) {
+                    return couchDBReplicationFailure(result.networkFailure);
+                }
+                return () => restart(smaller, true);
+            }
+        }
+    }
+
+    private smallerReplicationBatchSettings(setting: RemoteDBSettings, showResult: boolean): RemoteDBSettings | undefined {
+        const smaller: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
+        smaller.batch_size = Math.ceil(smaller.batch_size / 2) + 2;
+        smaller.batches_limit = Math.ceil(smaller.batches_limit / 2) + 2;
+        const logLevel = showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO;
+        if (smaller.batch_size <= 5 && smaller.batches_limit <= 5) {
+            this.log(this.translate("liveSyncReplicator.cantReplicateLowerValue"), logLevel);
+            return undefined;
+        }
+        this.log(
+            this.translate("liveSyncReplicator.retryLowerBatchSize", {
+                batch_size: smaller.batch_size.toString(),
+                batches_limit: smaller.batches_limit.toString(),
+            }),
+            logLevel
+        );
+        return smaller;
     }
 
     private async prepareOneShotSecuritySeed(
@@ -1349,6 +1460,95 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             );
         } finally {
             compatGlobal.clearTimeout(timeout);
+        }
+    }
+
+    private get transferParticipant() {
+        return this.env.services.remote?.couchDBTransferParticipant ?? NOOP_COUCHDB_TRANSFER_PARTICIPANT;
+    }
+
+    private prepareTransfer(
+        localOwner: LiveSyncLocalDB,
+        connection: CouchDBReplicationConnection,
+        settings: RemoteDBSettings,
+        mode: CouchDBTransferMode,
+        continuous = false
+    ): Promise<CouchDBTransferSession> {
+        return connection.transferPolicy.prepareTransfer({
+            localOwner,
+            settings,
+            mode,
+            continuous,
+            getSecuritySeed: () => this.getReplicationPBKDF2Salt(settings),
+            log: (error) => this.log(error, LOG_LEVEL_VERBOSE, "sync"),
+        });
+    }
+
+    /**
+     * Admit an explicit maintenance Pull before handing its checked connection to the caller.
+     * @param setting - The settings captured by this maintenance operation.
+     * @param work - Applies the maintenance change using the admitted connection and finite Pull.
+     * @returns Whether the maintenance operation applied a change.
+     */
+    async runMaintenancePull(setting: RemoteDBSettings, work: MaintenancePullWork): Promise<boolean> {
+        let ownsAttempt = false;
+        const shared = shareRunningResult("oneShotReplication", () => {
+            ownsAttempt = true;
+            return this.runOwnedMaintenancePull(setting, work);
+        });
+        if (!ownsAttempt) {
+            void shared.catch(() => {});
+            throw new ReplicationReceivePolicyError("CouchDB synchronisation is already in progress.");
+        }
+        return await shared;
+    }
+
+    private async runOwnedMaintenancePull(setting: RemoteDBSettings, work: MaintenancePullWork): Promise<boolean> {
+        if (this.controller || this.continuousTask) {
+            throw new ReplicationReceivePolicyError("CouchDB synchronisation is already in progress.");
+        }
+        return await this.env.services.replicator.runFiniteReplicationActivity(
+            () => this.runAdmittedMaintenancePull(setting, work),
+            { label: "replication" }
+        );
+    }
+
+    private async runAdmittedMaintenancePull(setting: RemoteDBSettings, work: MaintenancePullWork): Promise<boolean> {
+        const seed = await this.prepareOneShotSecuritySeed(setting, true);
+        if (seed.ready === false) {
+            throw new RemoteRequestError("Could not prepare the Security Seed for the configured CouchDB remote.", {
+                cause: seed.error,
+            });
+        }
+        const connection = await this.checkOneShotReplicationConnectivity(setting, false, true, false);
+        if ("status" in connection) {
+            throw new RemoteRequestError("The configured CouchDB remote did not pass the synchronisation checks. Please check the log.");
+        }
+        return await this.withRemoteConnection(connection, async () => {
+            const applied = await work(
+                (pull, observer, signal) => this.processMaintenancePull(pull, observer, signal),
+                connection
+            );
+            if (applied) {
+                await this.notifyFiniteReplicationCompleted();
+            }
+            return applied;
+        });
+    }
+
+    private async processMaintenancePull(
+        pull: PouchDB.Replication.Replication<EntryDoc>,
+        observer: CouchDBReceivedBatchObserver,
+        signal?: AbortSignal
+    ): Promise<void> {
+        const result = await this.processSyncWithOutcome(
+            pull, true, this.docSent, this.docArrived, "pullOnly", false, false, observer, signal
+        );
+        if (result instanceof Error) {
+            throw result;
+        }
+        if (result.action !== "DONE") {
+            throw new ReplicationReceivePolicyError("The finite Pull was interrupted.");
         }
     }
 
@@ -1634,10 +1834,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 batches_limit: setting.batches_limit,
                 batch_size: setting.batch_size,
             };
-            syncOptionBase.push = {};
-
+            const { transferPolicy } = dbRet;
+            await transferPolicy.prepareForReplication();
+            if (transferPolicy.pushOptions) {
+                syncOptionBase.push = transferPolicy.pushOptions;
+            }
             if (setting.readChunksOnline) {
-                syncOptionBase.pull = { ...selectorOnDemandPull };
+                syncOptionBase.pull = selectorOnDemandPull;
             }
             if (this.reportConnectivityPreflightTimeout(connectionOptions, showResult)) {
                 return COUCHDB_REPLICATION_FAILED;
@@ -1701,8 +1904,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 }
             },
             (error: unknown) => {
-                task.reject(error);
-                reportIncompleteStart(couchDBReplicationFailureFromError(error));
+                const policy = ReplicationReceivePolicyError.findIn(error);
+                if (policy) {
+                    this.log(policy.message, showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO, "sync");
+                    task.resolve(false);
+                } else {
+                    task.reject(error);
+                }
+                reportIncompleteStart(couchDBReplicationFailureFromError(policy ?? error));
             }
         );
         return task.promise;
@@ -1788,14 +1997,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     return ret;
                 }
                 const { db, syncOption } = ret;
-                try {
+                return await withScope(ret, async (scope): Promise<ContinuousStep> => {
+                    scope.defer(() => this.closeRemoteConnection(ret));
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
                     if (showResult) {
                         this.log(this.translate("liveSyncReplicator.checkingLastSyncPoint"), LOG_LEVEL_NOTICE, "sync");
                     }
-                    this.syncStatus = "STARTED";
                     this.maxPullSeq = Number(`${ret.info.update_seq}`.split("-")[0]);
                     this.maxPushSeq = Number(
                         `${(await this.readLocalDatabase(localOwner, (pouch) => pouch.info())).update_seq}`.split(
@@ -1805,7 +2014,6 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
-                    this.updateInfo();
                     const docArrivedOnStart = this.docArrived;
                     const docSentOnStart = this.docSent;
                     if (!retrying) {
@@ -1816,9 +2024,17 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
-                    const syncHandler = localDB.sync<EntryDoc>(db, {
-                        ...syncOption,
-                    });
+                    const transferSession = await this.prepareTransfer(
+                        localOwner, ret, setting, "sync", true
+                    );
+                    scope.defer(() => transferSession.close());
+                    if (this.continuousStopRequested) {
+                        return COUCHDB_REPLICATION_FAILED;
+                    }
+                    this.syncStatus = "STARTED";
+                    this.updateInfo();
+                    const syncHandler = localDB.sync<EntryDoc>(db, { ...syncOption });
+                    transferSession.started(syncHandler);
                     settleStart?.({ status: "started" });
                     const syncMode = "sync";
                     const syncResult = await this.processSync(
@@ -1827,56 +2043,13 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         docSentOnStart,
                         docArrivedOnStart,
                         syncMode,
-                        retrying
+                        retrying,
+                        true,
+                        transferSession
                     );
 
-                    if (this.continuousStopRequested) {
-                        return COUCHDB_REPLICATION_FAILED;
-                    }
-                    if (syncResult == "DONE") {
-                        return true;
-                    }
-                    if (syncResult == "FAILED") {
-                        return COUCHDB_REPLICATION_FAILED;
-                    }
-                    if (syncResult == "NEED_RESURRECT") {
-                        this.abortController();
-                        return async () => {
-                            if (this.continuousStopRequested) {
-                                return COUCHDB_REPLICATION_FAILED;
-                            }
-                            return await this.runContinuousReplication(this.originalSetting, showResult, false);
-                        };
-                    }
-                    if (syncResult == "NEED_RETRY") {
-                        const tempSetting: RemoteDBSettings = JSON.parse(JSON.stringify(setting));
-                        tempSetting.batch_size = Math.ceil(tempSetting.batch_size / 2) + 2;
-                        tempSetting.batches_limit = Math.ceil(tempSetting.batches_limit / 2) + 2;
-                        if (tempSetting.batch_size <= 5 && tempSetting.batches_limit <= 5) {
-                            this.log(
-                                this.translate("liveSyncReplicator.cantReplicateLowerValue"),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return COUCHDB_REPLICATION_FAILED;
-                        } else {
-                            this.log(
-                                this.translate("liveSyncReplicator.retryLowerBatchSize", {
-                                    batch_size: tempSetting.batch_size.toString(),
-                                    batches_limit: tempSetting.batches_limit.toString(),
-                                }),
-                                showResult ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO
-                            );
-                            return async () => {
-                                if (this.continuousStopRequested) {
-                                    return COUCHDB_REPLICATION_FAILED;
-                                }
-                                return await this.runContinuousReplication(tempSetting, showResult, true);
-                            };
-                        }
-                    }
-                } finally {
-                    await this.closeRemoteConnection(ret);
-                }
+                    return this.finishContinuousTransfer(syncResult, setting, showResult);
+                });
             }
             return caughtUp === true ||
                 caughtUp === ONE_SHOT_REPLICATION_ALREADY_RUNNING ||
@@ -1891,6 +2064,39 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         }
         const next = await shared;
         return typeof next === "function" ? await next() : next;
+    }
+
+    /** Decide whether to retry after closing the current connection. */
+    private finishContinuousTransfer(
+        result: SyncProcessingResult,
+        setting: RemoteDBSettings,
+        showResult: boolean
+    ): ContinuousStep {
+        if (this.continuousStopRequested) {
+            return COUCHDB_REPLICATION_FAILED;
+        }
+        const restart = async (next: RemoteDBSettings, retrying: boolean): Promise<ContinuousExecution> => {
+            if (this.continuousStopRequested) {
+                return COUCHDB_REPLICATION_FAILED;
+            }
+            return await this.runContinuousReplication(next, showResult, retrying);
+        };
+        switch (result) {
+            case "DONE":
+                return true;
+            case "NEED_RESURRECT":
+                this.abortController();
+                return () => restart(this.originalSetting, false);
+            case "NEED_RETRY": {
+                const smaller = this.smallerReplicationBatchSettings(setting, showResult);
+                if (!smaller) {
+                    return COUCHDB_REPLICATION_FAILED;
+                }
+                return () => restart(smaller, true);
+            }
+            default:
+                return COUCHDB_REPLICATION_FAILED;
+        }
     }
 
     closeReplication(): Promise<void> {
@@ -2035,7 +2241,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         performSetup: boolean = false,
         skipInfo: boolean = false,
         connectionOptions?: RemoteConnectionOpenOptions
-    ): Promise<string | OwnedCouchDBConnection<EntryDoc>> {
+    ): Promise<string | (OwnedCouchDBConnection<EntryDoc> & Partial<Pick<CouchDBConnection<EntryDoc>, "transferPolicy">>)> {
         const opened = await this.openRemoteCouchDBWithSetting(
             settings,
             isMobile,
@@ -2046,25 +2252,37 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         return "error" in opened ? opened.error.message : opened;
     }
 
-    private async connectRemoteCouchDBWithOutcome(
+    private async connectRemoteCouchDBWithOutcome<T extends DatabaseEntry = EntryDoc>(
         ...args: Parameters<LiveSyncCouchDBReplicator["connectRemoteCouchDBWithSetting"]>
-    ): Promise<CouchDBConnectionOpenResult<EntryDoc>> {
+    ): Promise<CouchDBConnectionOpenResult<T>> {
         if (
             this.connectRemoteCouchDBWithSetting !== LiveSyncCouchDBReplicator.prototype.connectRemoteCouchDBWithSetting
         ) {
             const opened = await this.connectRemoteCouchDBWithSetting(...args);
-            return typeof opened === "string" ? { error: new Error(opened) } : opened;
+            if (typeof opened === "string") {
+                return { error: new RemoteRequestError(opened) };
+            }
+            return {
+                ...opened,
+                db: this.assumeLegacyDocumentType<T>(opened.db),
+                transferPolicy: opened.transferPolicy ?? NOOP_COUCHDB_CONNECTION_POLICY,
+            };
         }
-        return await this.openRemoteCouchDBWithSetting(...args);
+        return await this.openRemoteCouchDBWithSetting<T>(...args);
     }
 
-    private async openRemoteCouchDBWithSetting(
+    /** Legacy host overrides expose the same unvalidated remote documents through a fixed EntryDoc signature. */
+    private assumeLegacyDocumentType<T extends DatabaseEntry>(database: PouchDB.Database): PouchDB.Database<T> {
+        return database as PouchDB.Database<T>;
+    }
+
+    private async openRemoteCouchDBWithSetting<T extends DatabaseEntry = EntryDoc>(
         settings: RemoteDBSettings,
         isMobile: boolean,
         performSetup: boolean = false,
         skipInfo: boolean = false,
         connectionOptions?: RemoteConnectionOpenOptions
-    ): Promise<CouchDBConnectionOpenResult<EntryDoc>> {
+    ): Promise<CouchDBConnectionOpenResult<T>> {
         if (settings.encrypt && settings.passphrase === "" && !settings.permitEmptyPassphrase) {
             return { error: new Error("Empty passphrases cannot be used without explicit permission") };
         }
@@ -2107,24 +2325,47 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             },
         ];
         const remote = this.env.services.remote;
-        if (remote.openCouchDBConnection) {
-            return await remote.openCouchDBConnection(...args);
+        const opened = await this.openHostCouchDBConnection<T>(remote, args);
+        if ("error" in opened) return opened;
+        try {
+            const transferPolicy = await this.transferParticipant.prepareConnection(
+                opened,
+                settings,
+                this.env.services.database?.localDatabaseDirect?.localDatabase,
+                this.nodeid
+            );
+            return { ...opened, transferPolicy };
+        } catch (error) {
+            await this.closeRemoteConnection(opened);
+            return { error: error instanceof Error ? error : new Error(String(error)) };
         }
-        const opened = await remote.connect(...args);
-        return typeof opened === "string" ? { error: new Error(opened) } : opened;
+    }
+
+    private async openHostCouchDBConnection<T extends DatabaseEntry>(
+        remote: IRemoteService,
+        args: Parameters<IRemoteService["connect"]>
+    ): Promise<HostConnectionResult<T>> {
+        if (remote.openCouchDBConnection) {
+            return await remote.openCouchDBConnection<T>(...args);
+        }
+        const legacy = await remote.connect(...args);
+        if (typeof legacy === "string") {
+            return { error: new Error(legacy) };
+        }
+        return { ...legacy, db: this.assumeLegacyDocumentType<T>(legacy.db) };
     }
 
     private async openOwnedConnection<T extends DatabaseEntry>(
         settings: RemoteDBSettings,
         performSetup: boolean = false
-    ): Promise<OwnedCouchDBConnection<T>> {
-        const ret = await this.connectRemoteCouchDBWithOutcome(settings, this.isMobile(), performSetup, true);
+    ): Promise<CouchDBConnection<T>> {
+        const ret = await this.connectRemoteCouchDBWithOutcome<T>(settings, this.isMobile(), performSetup, true);
         if ("error" in ret) {
             throw new Error(`${this.translate("liveSyncReplicator.couldNotConnectToServer")}:${ret.error.message}`, {
                 cause: ret.error,
             });
         }
-        return ret as unknown as OwnedCouchDBConnection<T>;
+        return ret;
     }
 
     /**
