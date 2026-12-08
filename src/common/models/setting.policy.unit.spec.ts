@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
+import { prepareSettingsForLoad } from "./setting.lifecycle";
 import { CURRENT_SETTING_VERSION, SETTING_VERSION_SUPPORT_CASE_INSENSITIVE } from "./setting.const";
 import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
@@ -84,6 +85,17 @@ describe("settings property policy", () => {
             expect(prepareSettingsForPersistence({ ...original }).settingVersion).toBe(requiredVersion);
         }
     );
+
+    it("keeps a default-equivalent Vault unconfigured after a settings Markdown round trip", () => {
+        const original = {
+            settingVersion: CURRENT_SETTING_VERSION,
+            syncInternalFilesIgnorePatterns: DEFAULT_SETTINGS.syncInternalFilesIgnorePatterns,
+        };
+        const exported = JSON.parse(JSON.stringify(createMarkdownSettings(original, false)));
+        const merged = mergeMarkdownSettings(exported, DEFAULT_SETTINGS);
+
+        expect(prepareSettingsForLoad(merged).settings.isConfigured).toBe(false);
+    });
 
     it("applies the connection sharing option to Markdown settings", () => {
         const original = settings();

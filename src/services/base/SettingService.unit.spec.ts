@@ -9,6 +9,7 @@ import {
     REMOTE_COUCHDB,
     SALT_OF_PASSPHRASE,
     SETTING_KEY_P2P_DEVICE_NAME,
+    SettingsMigrationReviewCodes,
 } from "@lib/common/types";
 import { SettingService } from "./SettingService";
 import { ServiceContext } from "./ServiceBase";
@@ -545,6 +546,27 @@ describe("SettingService", () => {
         const [excluded] = getFileRegExp(forwarded, "syncIgnoreRegEx");
         expect(excluded.test("Private Notes/a.md")).toBe(true);
         expect(excluded.test("PrivateNotes/a.md")).toBe(false);
+    });
+
+    it("retains the legacy update review when applying settings with old file patterns", async () => {
+        const service = createService();
+        const syncIgnoreRegEx = "^Private Notes/" as ObsidianLiveSyncSettings["syncIgnoreRegEx"];
+        await service.applyExternalSettings(
+            { settingVersion: 0, versionUpFlash: "Pending compatibility review", syncIgnoreRegEx },
+            true
+        );
+
+        const stored = service.lastSavedSetting;
+        expect(stored).toMatchObject({ settingVersion: 0, syncIgnoreRegEx });
+
+        const reloaded = createService();
+        vi.spyOn(reloaded as any, "loadData").mockResolvedValue(stored);
+        await reloaded.loadSettings();
+
+        expect(reloaded.getSettingsMigrationState()?.requiresSyncReview).toBe(true);
+        expect(reloaded.getSettingsMigrationState()?.reviewReasons).toContainEqual(
+            expect.objectContaining({ code: SettingsMigrationReviewCodes.LegacyUpdatePending })
+        );
     });
 
     it("saveSettingData should encrypt remote configuration URIs before persisting", async () => {

@@ -13,6 +13,7 @@ import {
     CURRENT_SETTING_VERSION,
     DEFAULT_SETTINGS,
     KeyIndexOfSettings,
+    prepareSettingsForLoad,
     SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
 } from "@lib/common/types";
 import type { ObsidianLiveSyncSettings, RemoteConfiguration } from "@lib/common/models/setting.type";
@@ -108,6 +109,14 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
         expect(typeof decoded).toBe("object");
         expect(decoded).not.toHaveProperty("syncInternalFilesIgnorePatterns");
         expect(decoded).not.toHaveProperty("settingVersion");
+    });
+
+    it("keeps a default-equivalent Vault unconfigured after a full Setup URI round trip", async () => {
+        const uri = await encodeSettingsToSetupURI(DEFAULT_SETTINGS, "test-passphrase", [], false);
+        const decoded = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
+        if (typeof decoded !== "object" || !decoded) throw new Error("Could not decode settings");
+
+        expect(prepareSettingsForLoad(decoded).settings.isConfigured).toBe(false);
     });
 
     it("rejects an unsupported version when creating a Setup URI", async () => {

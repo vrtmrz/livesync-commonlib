@@ -38,20 +38,15 @@ function retainFileRegExpListSchemaVersion(
     );
 }
 
-/** Canonicalise legacy lists on an owned settings object, including partial imports into the current schema. */
-export function normaliseFileRegExpListsInPlace(
-    settings: Partial<ObsidianLiveSyncSettings>,
-    sourceVersion = settings.settingVersion
-): void {
-    if ((sourceVersion ?? 0) <= CURRENT_SETTING_VERSION) {
-        for (const key of FILE_REGEXP_SETTING_KEYS) {
-            const list = settings[key];
-            if (list !== undefined) {
-                Object.assign(settings, { [key]: migrateFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]) });
-            }
+/** Canonicalise only the file pattern values on an owned settings object. */
+export function normaliseFileRegExpListsInPlace(settings: Partial<ObsidianLiveSyncSettings>): void {
+    if ((settings.settingVersion ?? 0) > CURRENT_SETTING_VERSION) return;
+    for (const key of FILE_REGEXP_SETTING_KEYS) {
+        const list = settings[key];
+        if (list !== undefined) {
+            Object.assign(settings, { [key]: migrateFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]) });
         }
     }
-    retainFileRegExpListSchemaVersion(settings, sourceVersion);
 }
 
 /** Keep current lists self-describing while allowing older settings to be exported in their original format. */
@@ -64,10 +59,9 @@ export function prepareFileRegExpListsForOutputInPlace(
         sourceVersion >= SETTING_VERSION_FILE_REGEXP_LISTS &&
         sourceVersion <= CURRENT_SETTING_VERSION
     ) {
-        normaliseFileRegExpListsInPlace(settings, sourceVersion);
-    } else {
-        retainFileRegExpListSchemaVersion(settings, sourceVersion);
+        normaliseFileRegExpListsInPlace(settings);
     }
+    retainFileRegExpListSchemaVersion(settings, sourceVersion);
 }
 
 export function constructCustomRegExpList<D extends string>(

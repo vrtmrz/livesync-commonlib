@@ -105,11 +105,14 @@ function isBlankSettings(settings: Partial<ObsidianLiveSyncSettings> | undefined
 function inferLegacyConfiguredState(settings: Partial<ObsidianLiveSyncSettings>): boolean {
     // This is the exact pre-1.0 inference: a missing flag meant configured
     // only when completing the stored document changed a legacy default.
-    const completed = { ...SETTINGS_SCHEMA_DEFAULTS, ...settings };
+    const defaults = { ...SETTINGS_SCHEMA_DEFAULTS };
+    const completed = { ...defaults, ...settings };
     if (completed.settingVersion === SETTING_VERSION_SUPPORT_CASE_INSENSITIVE) {
         completed.settingVersion = CURRENT_SETTING_VERSION;
     }
-    return JSON.stringify(completed) !== JSON.stringify(SETTINGS_SCHEMA_DEFAULTS);
+    normaliseFileRegExpListsInPlace(defaults);
+    normaliseFileRegExpListsInPlace(completed);
+    return JSON.stringify(completed) !== JSON.stringify(defaults);
 }
 
 /**
