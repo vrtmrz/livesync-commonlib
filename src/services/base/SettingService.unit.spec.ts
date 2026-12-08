@@ -548,8 +548,14 @@ describe("SettingService", () => {
         expect(excluded.test("PrivateNotes/a.md")).toBe(false);
     });
 
-    it("retains the legacy update review when applying settings with old file patterns", async () => {
+    it("retains the legacy update review when applying old file patterns to a loaded Vault", async () => {
         const service = createService();
+        vi.spyOn(service as any, "loadData").mockResolvedValue({
+            settingVersion: CURRENT_SETTING_VERSION,
+            isConfigured: true,
+        });
+        await service.loadSettings();
+
         const syncIgnoreRegEx = "^Private Notes/" as ObsidianLiveSyncSettings["syncIgnoreRegEx"];
         await service.applyExternalSettings(
             { settingVersion: 0, versionUpFlash: "Pending compatibility review", syncIgnoreRegEx },

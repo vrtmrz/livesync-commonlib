@@ -237,15 +237,13 @@ export async function encodeSettingsToSetupURI(
     delete setting.P2P_managedId;
     delete setting.P2P_managedToken;
     if (skipDefaultValue) {
-        const normalisedDefaults = { ...DEFAULT_SETTINGS };
-        normaliseFileRegExpListsInPlace(normalisedDefaults);
+        const comparable = { ...setting };
+        normaliseFileRegExpListsInPlace(comparable);
         const keys = Object.keys(setting) as (keyof ObsidianLiveSyncSettings)[];
         for (const key of keys) {
-            const value = JSON.stringify(setting[key]);
+            const value = JSON.stringify(comparable[key]);
             const defaultValue = JSON.stringify(key in DEFAULT_SETTINGS ? DEFAULT_SETTINGS[key] : "*");
-            const isNormalisedDefault =
-                normalisedDefaults[key] !== DEFAULT_SETTINGS[key] && value === JSON.stringify(normalisedDefaults[key]);
-            if (value === defaultValue || isNormalisedDefault) {
+            if (value === defaultValue) {
                 delete setting[key];
             }
         }

@@ -105,14 +105,12 @@ function isBlankSettings(settings: Partial<ObsidianLiveSyncSettings> | undefined
 function inferLegacyConfiguredState(settings: Partial<ObsidianLiveSyncSettings>): boolean {
     // This is the exact pre-1.0 inference: a missing flag meant configured
     // only when completing the stored document changed a legacy default.
-    const defaults = { ...SETTINGS_SCHEMA_DEFAULTS };
-    const completed = { ...defaults, ...settings };
+    const completed = { ...SETTINGS_SCHEMA_DEFAULTS, ...settings };
     if (completed.settingVersion === SETTING_VERSION_SUPPORT_CASE_INSENSITIVE) {
         completed.settingVersion = CURRENT_SETTING_VERSION;
     }
-    normaliseFileRegExpListsInPlace(defaults);
     normaliseFileRegExpListsInPlace(completed);
-    return JSON.stringify(completed) !== JSON.stringify(defaults);
+    return JSON.stringify(completed) !== JSON.stringify(SETTINGS_SCHEMA_DEFAULTS);
 }
 
 /**
@@ -200,10 +198,7 @@ export function prepareSettingsForLoad(
     const settings = cloneSettings(migrated, SETTINGS_SCHEMA_DEFAULTS);
     normaliseFileRegExpListsInPlace(settings);
     const normalisedStoredFileRegExpLists = FILE_REGEXP_SETTING_KEYS.some(
-        (key) =>
-            migrated[key] !== undefined &&
-            migrated[key] !== SETTINGS_SCHEMA_DEFAULTS[key] &&
-            settings[key] !== migrated[key]
+        (key) => migrated[key] !== undefined && settings[key] !== migrated[key]
     );
 
     return {

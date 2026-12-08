@@ -2,6 +2,7 @@ import { joinDelimitedList, splitDelimitedList } from "octagonal-wheels/string";
 import type { CustomRegExpSource, CustomRegExpSourceList } from "./models/shared.type.util";
 import type { ObsidianLiveSyncSettings } from "./models/setting.type";
 import { CURRENT_SETTING_VERSION, SETTING_VERSION_FILE_REGEXP_LISTS } from "./models/setting.const";
+import { SETTINGS_SCHEMA_DEFAULTS } from "./models/setting.const.defaults";
 
 // The no-op regular expression is followed by an unmatched ")" so the full
 // format header cannot be the start of a valid legacy expression.
@@ -43,9 +44,15 @@ export function normaliseFileRegExpListsInPlace(settings: Partial<ObsidianLiveSy
     if ((settings.settingVersion ?? 0) > CURRENT_SETTING_VERSION) return;
     for (const key of FILE_REGEXP_SETTING_KEYS) {
         const list = settings[key];
-        if (list !== undefined) {
-            Object.assign(settings, { [key]: migrateFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]) });
-        }
+        const fallback = SETTINGS_SCHEMA_DEFAULTS[key];
+        if (list === undefined || list === fallback) continue;
+
+        const delimiter = FILE_REGEXP_SETTING_DELIMITERS[key];
+        const normalised = migrateFileRegExpList(list, delimiter);
+        // An equivalent default must not introduce a requirement for a newer schema.
+        Object.assign(settings, {
+            [key]: normalised === migrateFileRegExpList(fallback, delimiter) ? fallback : normalised,
+        });
     }
 }
 
