@@ -3,7 +3,7 @@ import { DEFAULT_SETTINGS } from "./setting.const.defaults";
 import { CURRENT_SETTING_VERSION, SETTING_VERSION_SUPPORT_CASE_INSENSITIVE } from "./setting.const";
 import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
-import { getFileRegExp } from "../utils";
+import { constructCustomRegExpList, getFileRegExp, splitCustomRegExpList } from "../utils";
 
 function settings(): ObsidianLiveSyncSettings {
     return {
@@ -59,7 +59,10 @@ describe("settings property policy", () => {
             const merged = mergeMarkdownSettings(createMarkdownSettings(original, false), DEFAULT_SETTINGS);
 
             expect(merged.settingVersion).toBe(original.settingVersion);
-            expect(merged.syncOnlyRegEx).toBe(original.syncOnlyRegEx);
+            expect(merged.syncOnlyRegEx).toBe(
+                constructCustomRegExpList(splitCustomRegExpList(original.syncOnlyRegEx, "|[]|"), "|[]|")
+            );
+            expect(original.syncOnlyRegEx).toBe(value);
             const [pattern] = getFileRegExp(merged, "syncOnlyRegEx");
             expect(pattern.test("Private Notes/a.md")).toBe(true);
             expect(pattern.test("PrivateNotes/a.md")).toBe(false);
@@ -104,12 +107,15 @@ describe("settings property policy", () => {
         expect(original.remoteConfigurations.inactive.uri).toContain("synthetic-secret");
     });
 
-    it.each([false, true])("shares the plaintext acceptance choice regardless of credential sharing (%s)", (includeCredentials) => {
-        const original = { ...settings(), acceptUnencryptedContent: true };
-        const exported = createMarkdownSettings(original, includeCredentials);
+    it.each([false, true])(
+        "shares the plaintext acceptance choice regardless of credential sharing (%s)",
+        (includeCredentials) => {
+            const original = { ...settings(), acceptUnencryptedContent: true };
+            const exported = createMarkdownSettings(original, includeCredentials);
 
-        expect(exported.acceptUnencryptedContent).toBe(true);
-    });
+            expect(exported.acceptUnencryptedContent).toBe(true);
+        }
+    );
 
     it("preserves a saved plaintext acceptance choice when a partial Markdown import omits it", () => {
         const current = { ...settings(), acceptUnencryptedContent: true };

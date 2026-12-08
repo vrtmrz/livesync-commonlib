@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { ValueStoreError } from "@vrtmrz/value-store";
+import { decodeSettingsFromSetupURI, encodeSettingsToSetupURI } from "@lib/API/processSetting";
+import { constructCustomRegExpList, getFileRegExp } from "@lib/common/utils";
 import {
+    configURIBase,
     CURRENT_SETTING_VERSION,
     DEFAULT_SETTINGS,
     REMOTE_COUCHDB,
@@ -515,6 +518,33 @@ describe("SettingService", () => {
         );
         expect(service.currentSettings().activeConfigurationId).toBe("legacy-couchdb");
         expect(saveSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the file pattern schema when re-exporting a legacy compact Setup URI", async () => {
+        const passphrase = "test-passphrase";
+        const pattern = "^Private Notes/" as ObsidianLiveSyncSettings["syncIgnoreRegEx"];
+        const encrypted = await encryptString(JSON.stringify({ syncIgnoreRegEx: pattern }), passphrase);
+        const incoming = await decodeSettingsFromSetupURI(configURIBase + encodeURIComponent(encrypted), passphrase);
+        if (typeof incoming !== "object" || !incoming) throw new Error("Could not decode legacy settings");
+        expect(incoming).not.toHaveProperty("settingVersion");
+
+        const service = createService();
+        await service.applyExternalSettings(incoming, true);
+        const stored = service.lastSavedSetting;
+        const reloaded = createService();
+        vi.spyOn(reloaded as any, "loadData").mockResolvedValue(stored);
+        await reloaded.loadSettings();
+
+        const forwardedURI = await encodeSettingsToSetupURI(reloaded.currentSettings(), passphrase, [], true);
+        const forwarded = await decodeSettingsFromSetupURI(forwardedURI.trim(), passphrase);
+        if (typeof forwarded !== "object" || !forwarded) throw new Error("Could not decode forwarded settings");
+        const expected = constructCustomRegExpList([pattern], "|[]|");
+        expect(forwarded.settingVersion).toBe(CURRENT_SETTING_VERSION);
+        expect(stored?.syncIgnoreRegEx).toBe(expected);
+        expect(forwarded.syncIgnoreRegEx).toBe(expected);
+        const [excluded] = getFileRegExp(forwarded, "syncIgnoreRegEx");
+        expect(excluded.test("Private Notes/a.md")).toBe(true);
+        expect(excluded.test("PrivateNotes/a.md")).toBe(false);
     });
 
     it("saveSettingData should encrypt remote configuration URIs before persisting", async () => {

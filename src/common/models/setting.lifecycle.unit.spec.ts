@@ -157,6 +157,18 @@ describe("prepareSettingsForLoad", () => {
         expect(legacy.syncOnlyRegEx).toBe("^Private Notes/|[]||[]|^Second\\x20Folder/");
     });
 
+    it("normalises legacy file lists that were saved under the current schema", () => {
+        const pattern = "^Private Notes/" as ObsidianLiveSyncSettings["syncIgnoreRegEx"];
+        const stored = { ...DEFAULT_SETTINGS, isConfigured: true, syncIgnoreRegEx: pattern };
+        const prepared = prepareSettingsForLoad(stored);
+
+        expect(prepared.settings.settingVersion).toBe(CURRENT_SETTING_VERSION);
+        expect(prepared.settings.syncIgnoreRegEx).toBe('(?:LSRLV2){0})["^Private Notes/"]');
+        expect(prepared.changed).toBe(true);
+        expect(prepareSettingsForLoad(prepared.settings).changed).toBe(false);
+        expect(stored.syncIgnoreRegEx).toBe(pattern);
+    });
+
     it("does not infer LiveSync batching from the legacy batch-save preference", () => {
         const prepared = prepareSettingsForLoad({
             liveSync: true,

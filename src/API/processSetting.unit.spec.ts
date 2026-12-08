@@ -16,19 +16,31 @@ import {
     SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
 } from "@lib/common/types";
 import type { ObsidianLiveSyncSettings, RemoteConfiguration } from "@lib/common/models/setting.type";
-import { getFileRegExp } from "@lib/common/utils";
+import { constructCustomRegExpList, getFileRegExp, splitCustomRegExpList } from "@lib/common/utils";
 import { decryptString, encryptString } from "@lib/encryption/stringEncryption";
 import { defaultLogger, setGlobalLogFunction } from "octagonal-wheels/common/logger";
 import { decodeAnyArray, encodeAnyArray } from "octagonal-wheels/object";
 
 describe("QR Codec Round-Trip Test with Real Data", () => {
-    it.each(["^Private Notes/", '(?:LSRLV2){0})["^Private Notes/","^file.{1,2}$"]'])(
-        "preserves file patterns and their required schema through QR and compact Setup URI: %s",
-        async (value) => {
+    it.each([
+        [CURRENT_SETTING_VERSION, "^Private Notes/"],
+        [CURRENT_SETTING_VERSION, '(?:LSRLV2){0})["^Private Notes/","^file.{1,2}$"]'],
+        [SETTING_VERSION_SUPPORT_CASE_INSENSITIVE, "^Private Notes/"],
+    ])(
+        "preserves schema %s and file-pattern semantics across QR and compact Setup URI: %s",
+        async (settingVersion, value) => {
             const settings = {
                 ...DEFAULT_SETTINGS,
+                settingVersion,
                 syncInternalFilesTargetPatterns: value as ObsidianLiveSyncSettings["syncInternalFilesTargetPatterns"],
             };
+            const expected =
+                settingVersion === CURRENT_SETTING_VERSION
+                    ? constructCustomRegExpList(
+                          splitCustomRegExpList(settings.syncInternalFilesTargetPatterns, ","),
+                          ","
+                      )
+                    : value;
             const qr = decodeSettingsFromQRCodeData(encodeSettingsToQRCodeData(settings));
             const uri = await encodeSettingsToSetupURI(settings, "test-passphrase", [], true);
             const fromURI = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
@@ -37,15 +49,16 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
                 if (typeof decoded !== "object") {
                     throw new Error("Settings could not be decoded");
                 }
-                expect(decoded.syncInternalFilesTargetPatterns).toBe(value);
+                expect(decoded.syncInternalFilesTargetPatterns).toBe(expected);
+                expect(decoded.settingVersion).toBe(settingVersion);
                 expect(getFileRegExp(decoded, "syncInternalFilesTargetPatterns")[0].test("Private Notes/a.md")).toBe(
                     true
                 );
                 if (value.startsWith("(?:LSRLV2)")) {
-                    expect(decoded.settingVersion).toBe(CURRENT_SETTING_VERSION);
                     expect(getFileRegExp(decoded, "syncInternalFilesTargetPatterns")[1].test("file12")).toBe(true);
                 }
             }
+            expect(settings.syncInternalFilesTargetPatterns).toBe(value);
         }
     );
 
@@ -59,6 +72,42 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
 
         expect(decoded.settingVersion).toBe(CURRENT_SETTING_VERSION);
         expect(settings.settingVersion).toBe(SETTING_VERSION_SUPPORT_CASE_INSENSITIVE);
+    });
+
+    it("keeps a future schema when a compact Setup URI retains new-format patterns", async () => {
+        const futureVersion = CURRENT_SETTING_VERSION + 1;
+        const settings = {
+            ...DEFAULT_SETTINGS,
+            settingVersion: futureVersion,
+            syncOnlyRegEx: '(?:LSRLV2){0})["^Private Notes/"]' as ObsidianLiveSyncSettings["syncOnlyRegEx"],
+            syncIgnoreRegEx: "^Future Format/" as ObsidianLiveSyncSettings["syncIgnoreRegEx"],
+        };
+
+        const uri = await encodeSettingsToSetupURI(settings, "test-passphrase", ["settingVersion"], true);
+        const decoded = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
+
+        expect(decoded).toMatchObject({
+            settingVersion: futureVersion,
+            syncOnlyRegEx: settings.syncOnlyRegEx,
+            syncIgnoreRegEx: settings.syncIgnoreRegEx,
+        });
+        expect(settings.settingVersion).toBe(futureVersion);
+    });
+
+    it("omits the default Hidden File Sync list in compact URIs after it is normalised", async () => {
+        const delimiter = ",";
+        const defaults = splitCustomRegExpList(DEFAULT_SETTINGS.syncInternalFilesIgnorePatterns, delimiter);
+        const settings = {
+            ...DEFAULT_SETTINGS,
+            syncInternalFilesIgnorePatterns: constructCustomRegExpList(defaults, delimiter),
+        };
+
+        const uri = await encodeSettingsToSetupURI(settings, "test-passphrase", [], true);
+        const decoded = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
+
+        expect(typeof decoded).toBe("object");
+        expect(decoded).not.toHaveProperty("syncInternalFilesIgnorePatterns");
+        expect(decoded).not.toHaveProperty("settingVersion");
     });
 
     it("rejects an unsupported version when creating a Setup URI", async () => {

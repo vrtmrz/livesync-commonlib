@@ -13,7 +13,7 @@ import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import { configuredIdKey } from "@lib/common/idDerivation";
 import { assertSupportedPathNormalizationVersion, getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { normaliseAcceptUnencryptedContent } from "@lib/common/models/setting.encryption";
-import { ensureFileRegExpListSchemaVersion } from "@lib/common/fileRegExpList";
+import { normaliseFileRegExpListsInPlace, prepareFileRegExpListsForOutputInPlace } from "@lib/common/fileRegExpList";
 
 /**
  * Encode settings to a tiny array to encode in QRCode,
@@ -22,7 +22,7 @@ import { ensureFileRegExpListSchemaVersion } from "@lib/common/fileRegExpList";
  */
 export function encodeSettingsToQRCodeData(settings: ObsidianLiveSyncSettings) {
     settings = omitP2PRuntimeSettings(settings) as ObsidianLiveSyncSettings;
-    ensureFileRegExpListSchemaVersion(settings);
+    prepareFileRegExpListsForOutputInPlace(settings);
     configuredIdKey(settings);
     assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
     const fullIndexes = Object.entries(KeyIndexOfSettings) as [keyof ObsidianLiveSyncSettings, number][];
@@ -227,6 +227,7 @@ export async function encodeSettingsToSetupURI(
     const setting: Partial<ObsidianLiveSyncSettings> = {
         ...omitP2PRuntimeSettings(settingString),
     };
+    const sourceVersion = setting.settingVersion;
     assertSupportedPathNormalizationVersion(setting.pathNormalizationVersion);
     configuredIdKey({
         idDerivationVersion: setting.idDerivationVersion ?? 0,
@@ -236,13 +237,16 @@ export async function encodeSettingsToSetupURI(
     delete setting.P2P_managedId;
     delete setting.P2P_managedToken;
     if (skipDefaultValue) {
+        const normalisedDefaults = { ...DEFAULT_SETTINGS };
+        normaliseFileRegExpListsInPlace(normalisedDefaults);
         const keys = Object.keys(setting) as (keyof ObsidianLiveSyncSettings)[];
-        for (const k of keys) {
-            if (
-                JSON.stringify(k in setting ? setting[k] : "") ==
-                JSON.stringify(k in DEFAULT_SETTINGS ? DEFAULT_SETTINGS[k] : "*")
-            ) {
-                delete setting[k];
+        for (const key of keys) {
+            const value = JSON.stringify(setting[key]);
+            const defaultValue = JSON.stringify(key in DEFAULT_SETTINGS ? DEFAULT_SETTINGS[key] : "*");
+            const isNormalisedDefault =
+                normalisedDefaults[key] !== DEFAULT_SETTINGS[key] && value === JSON.stringify(normalisedDefaults[key]);
+            if (value === defaultValue || isNormalisedDefault) {
+                delete setting[key];
             }
         }
     }
@@ -253,8 +257,8 @@ export async function encodeSettingsToSetupURI(
         //@ts-ignore
         setting[prop] = "";
     }
-    // A compact export must still tell older hosts that it contains a newer settings format.
-    ensureFileRegExpListSchemaVersion(setting);
+    // Retained new-format lists require at least their source schema after elision.
+    prepareFileRegExpListsForOutputInPlace(setting, sourceVersion);
     const encryptedSetting = encodeURIComponent(await encryptString(JSON.stringify(setting), passphrase));
     const uri = `${configURIBase}${encryptedSetting} `;
     return uri;

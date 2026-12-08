@@ -8,7 +8,7 @@ import {
 import type { ObsidianLiveSyncSettings } from "./setting.type";
 import { omitP2PRuntimeSettings } from "./setting.p2p";
 import { normaliseAcceptUnencryptedContent } from "./setting.encryption";
-import { FILE_REGEXP_SETTING_DELIMITERS, FILE_REGEXP_SETTING_KEYS, migrateFileRegExpList } from "../fileRegExpList";
+import { FILE_REGEXP_SETTING_KEYS, normaliseFileRegExpListsInPlace } from "../fileRegExpList";
 
 export const SettingsMigrationReviewCodes = {
     LegacyUpdatePending: "legacy-update-review-pending",
@@ -51,12 +51,7 @@ interface SettingsMigration {
 
 function migrateFileRegExpSettings(settings: Partial<ObsidianLiveSyncSettings>): Partial<ObsidianLiveSyncSettings> {
     const migrated = { ...settings };
-    for (const key of FILE_REGEXP_SETTING_KEYS) {
-        const list = settings[key];
-        if (list !== undefined) {
-            Object.assign(migrated, { [key]: migrateFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]) });
-        }
-    }
+    normaliseFileRegExpListsInPlace(migrated);
     return migrated;
 }
 
@@ -85,10 +80,9 @@ function cloneSettings(
         ...fallbacks,
         ...persistableSource,
         remoteConfigurations: Object.fromEntries(
-            Object.entries(persistableSource.remoteConfigurations ?? fallbacks.remoteConfigurations).map(([id, config]) => [
-                id,
-                { ...config },
-            ])
+            Object.entries(persistableSource.remoteConfigurations ?? fallbacks.remoteConfigurations).map(
+                ([id, config]) => [id, { ...config }]
+            )
         ),
         pluginSyncExtendedSetting: {
             ...fallbacks.pluginSyncExtendedSetting,
@@ -178,9 +172,7 @@ export function prepareSettingsForLoad(
     }
 
     if (targetVersion !== CURRENT_SETTING_VERSION) {
-        throw new Error(
-            `No setting migration reaches schema ${CURRENT_SETTING_VERSION} from schema ${sourceVersion}.`
-        );
+        throw new Error(`No setting migration reaches schema ${CURRENT_SETTING_VERSION} from schema ${sourceVersion}.`);
     }
 
     // Keep the configured-state inference used before 1.0. A non-empty
@@ -202,8 +194,17 @@ export function prepareSettingsForLoad(
     const normalisedAcceptUnencryptedContent = typeof migrated.acceptUnencryptedContent !== "boolean";
     if (normalisedAcceptUnencryptedContent) migrated = { ...migrated, acceptUnencryptedContent: false };
 
+    const settings = cloneSettings(migrated, SETTINGS_SCHEMA_DEFAULTS);
+    normaliseFileRegExpListsInPlace(settings);
+    const normalisedStoredFileRegExpLists = FILE_REGEXP_SETTING_KEYS.some(
+        (key) =>
+            migrated[key] !== undefined &&
+            migrated[key] !== SETTINGS_SCHEMA_DEFAULTS[key] &&
+            settings[key] !== migrated[key]
+    );
+
     return {
-        settings: cloneSettings(migrated, SETTINGS_SCHEMA_DEFAULTS),
+        settings,
         sourceVersion,
         targetVersion,
         isNewVault: false,
@@ -213,7 +214,8 @@ export function prepareSettingsForLoad(
             normalisedConfiguredState ||
             normalisedFilenameCase ||
             normalisedInternalMetadata ||
-            normalisedAcceptUnencryptedContent,
+            normalisedAcceptUnencryptedContent ||
+            normalisedStoredFileRegExpLists,
         requiresSyncReview: reviewReasons.length > 0,
         reviewReasons,
     };
