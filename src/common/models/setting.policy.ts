@@ -2,6 +2,7 @@ import type { ObsidianLiveSyncSettings } from "./setting.type";
 import type { TaggedType } from "./shared.type.util";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
 import { normaliseAcceptUnencryptedContent } from "./setting.encryption";
+import { ensureFileRegExpListSchemaVersion } from "../fileRegExpList";
 
 type PersistencePolicyFor<K extends keyof ObsidianLiveSyncSettings> = K extends "passphrase"
     ? "passphrase"
@@ -307,6 +308,7 @@ export function createMarkdownSettings(
     if ("acceptUnencryptedContent" in output) {
         output.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(output.acceptUnencryptedContent);
     }
+    ensureFileRegExpListSchemaVersion(output);
     return output as MarkdownSettings;
 }
 
@@ -386,5 +388,6 @@ export function prepareSettingsForPersistence(settings: ObsidianLiveSyncSettings
     ) {
         throw new Error("Remote configurations were not prepared for persistence.");
     }
+    ensureFileRegExpListSchemaVersion(settings);
     return settings as PersistedSettings;
 }

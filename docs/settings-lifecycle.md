@@ -94,7 +94,7 @@ A pattern such as `^Private Notes/` matches paths in `Private Notes`. Spaces ins
 
 Settings schema 11 migrates existing file pattern lists from their original separators (`|[]|` for ordinary settings and commas for Hidden File Sync) to marked JSON lists. The settings editor continues to show one expression per row. Commas and the former list separator can now appear within each saved expression. An existing rule which relied on the removal of internal spaces can be edited to spell its former pattern explicitly, such as `^PrivateNotes/`. This is relevant to both file selection and which hidden JSON conflicts can use the newer revision when automatic merge cannot resolve them.
 
-Compact Setup URIs retain the schema version when they include the new format. All devices receiving the new values through Setup URIs, QR codes, or settings Markdown need a version that reads schema 11. The migration affects subsequent matching. Inspect previously uploaded copies separately when verifying a corrected exclusion.
+Saved settings, Setup URIs, QR codes, and settings Markdown carry schema version 11 or later when they include the new format. Use a compatible version on each device before applying those settings. The migration affects subsequent matching. Inspect previously uploaded copies separately when verifying a corrected exclusion.
 
 ## Host storage for device values and configuration
 

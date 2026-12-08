@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
+import { CURRENT_SETTING_VERSION, SETTING_VERSION_SUPPORT_CASE_INSENSITIVE } from "./setting.const";
 import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
 import { getFileRegExp } from "../utils";
@@ -62,6 +63,22 @@ describe("settings property policy", () => {
             const [pattern] = getFileRegExp(merged, "syncOnlyRegEx");
             expect(pattern.test("Private Notes/a.md")).toBe(true);
             expect(pattern.test("PrivateNotes/a.md")).toBe(false);
+        }
+    );
+
+    it.each([SETTING_VERSION_SUPPORT_CASE_INSENSITIVE, CURRENT_SETTING_VERSION + 1])(
+        "declares at least the required schema when writing new-format file lists from schema %s",
+        (settingVersion) => {
+            const original = {
+                ...DEFAULT_SETTINGS,
+                settingVersion,
+                syncOnlyRegEx: '(?:LSRLV2){0})["^Private Notes/"]' as ObsidianLiveSyncSettings["syncOnlyRegEx"],
+            };
+            const requiredVersion = Math.max(settingVersion, CURRENT_SETTING_VERSION);
+
+            expect(createMarkdownSettings(original, false).settingVersion).toBe(requiredVersion);
+            expect(original.settingVersion).toBe(settingVersion);
+            expect(prepareSettingsForPersistence({ ...original }).settingVersion).toBe(requiredVersion);
         }
     );
 

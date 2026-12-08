@@ -1,6 +1,7 @@
 import { joinDelimitedList, splitDelimitedList } from "octagonal-wheels/string";
 import type { CustomRegExpSource, CustomRegExpSourceList } from "./models/shared.type.util";
 import type { ObsidianLiveSyncSettings } from "./models/setting.type";
+import { SETTING_VERSION_FILE_REGEXP_LISTS } from "./models/setting.const";
 
 // The no-op regular expression is followed by an unmatched ")" so the full
 // format header cannot be the start of a valid legacy expression.
@@ -23,8 +24,15 @@ function isFileRegExpListDelimiter(delimiter: string): delimiter is FileRegExpLi
     return delimiter === "|[]|" || delimiter === ",";
 }
 
-export function hasVersionedFileRegExpList(settings: Partial<ObsidianLiveSyncSettings>): boolean {
-    return FILE_REGEXP_SETTING_KEYS.some((key) => String(settings[key] ?? "").startsWith(FILE_REGEXP_LIST_HEADER));
+/** Keep the format's minimum schema version on a settings snapshot about to be serialised. */
+export function ensureFileRegExpListSchemaVersion(settings: Partial<ObsidianLiveSyncSettings>): void {
+    const { settingVersion } = settings;
+    if (Number.isSafeInteger(settingVersion) && settingVersion >= SETTING_VERSION_FILE_REGEXP_LISTS) {
+        return;
+    }
+    if (FILE_REGEXP_SETTING_KEYS.some((key) => String(settings[key] ?? "").startsWith(FILE_REGEXP_LIST_HEADER))) {
+        settings.settingVersion = SETTING_VERSION_FILE_REGEXP_LISTS;
+    }
 }
 
 export function constructCustomRegExpList<D extends string>(

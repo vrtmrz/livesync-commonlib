@@ -13,8 +13,7 @@ import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import { configuredIdKey } from "@lib/common/idDerivation";
 import { assertSupportedPathNormalizationVersion, getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { normaliseAcceptUnencryptedContent } from "@lib/common/models/setting.encryption";
-import { hasVersionedFileRegExpList } from "@lib/common/fileRegExpList";
-import { SETTING_VERSION_FILE_REGEXP_LISTS } from "@lib/common/models/setting.const";
+import { ensureFileRegExpListSchemaVersion } from "@lib/common/fileRegExpList";
 
 /**
  * Encode settings to a tiny array to encode in QRCode,
@@ -23,6 +22,7 @@ import { SETTING_VERSION_FILE_REGEXP_LISTS } from "@lib/common/models/setting.co
  */
 export function encodeSettingsToQRCodeData(settings: ObsidianLiveSyncSettings) {
     settings = omitP2PRuntimeSettings(settings) as ObsidianLiveSyncSettings;
+    ensureFileRegExpListSchemaVersion(settings);
     configuredIdKey(settings);
     assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
     const fullIndexes = Object.entries(KeyIndexOfSettings) as [keyof ObsidianLiveSyncSettings, number][];
@@ -253,10 +253,8 @@ export async function encodeSettingsToSetupURI(
         //@ts-ignore
         setting[prop] = "";
     }
-    if (hasVersionedFileRegExpList(setting) && (setting.settingVersion ?? 0) < SETTING_VERSION_FILE_REGEXP_LISTS) {
-        // A compact export must still tell older hosts that it contains a newer settings format.
-        setting.settingVersion = SETTING_VERSION_FILE_REGEXP_LISTS;
-    }
+    // A compact export must still tell older hosts that it contains a newer settings format.
+    ensureFileRegExpListSchemaVersion(setting);
     const encryptedSetting = encodeURIComponent(await encryptString(JSON.stringify(setting), passphrase));
     const uri = `${configURIBase}${encryptedSetting} `;
     return uri;

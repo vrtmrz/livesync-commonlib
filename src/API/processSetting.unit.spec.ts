@@ -8,7 +8,13 @@ import {
     isTimeBoundSetupURIUsableNow,
     decodeSettingsFromQRCodeData,
 } from "@lib/API/processSetting";
-import { configURIBase, CURRENT_SETTING_VERSION, DEFAULT_SETTINGS, KeyIndexOfSettings } from "@lib/common/types";
+import {
+    configURIBase,
+    CURRENT_SETTING_VERSION,
+    DEFAULT_SETTINGS,
+    KeyIndexOfSettings,
+    SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
+} from "@lib/common/types";
 import type { ObsidianLiveSyncSettings, RemoteConfiguration } from "@lib/common/models/setting.type";
 import { getFileRegExp } from "@lib/common/utils";
 import { decryptString, encryptString } from "@lib/encryption/stringEncryption";
@@ -42,6 +48,18 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
             }
         }
     );
+
+    it("labels new-format QR data with its required schema even if the source still reports schema 10", () => {
+        const settings = {
+            ...DEFAULT_SETTINGS,
+            settingVersion: SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
+            syncOnlyRegEx: '(?:LSRLV2){0})["^Private Notes/"]' as ObsidianLiveSyncSettings["syncOnlyRegEx"],
+        };
+        const decoded = decodeSettingsFromQRCodeData(encodeSettingsToQRCodeData(settings));
+
+        expect(decoded.settingVersion).toBe(CURRENT_SETTING_VERSION);
+        expect(settings.settingVersion).toBe(SETTING_VERSION_SUPPORT_CASE_INSENSITIVE);
+    });
 
     it("rejects an unsupported version when creating a Setup URI", async () => {
         await expect(
