@@ -87,7 +87,7 @@ async function expectCheckpointHasNoPendingChanges(checkpoint: string | number |
     expect(resumeStatus.pending).toBe(0);
 }
 
-function createFastFetchRebuilder(localDatabase: PouchDB.Database) {
+function createFastFetchRebuilder(localDatabase: PouchDB.Database, remoteDatabase: PouchDB.Database) {
     const passphrase = "fast-fetch-integration-secret";
     const salt = new Uint8Array(16).fill(7);
     const settings: Record<string, any> = {
@@ -110,7 +110,7 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database) {
     const services = {
         events: createLiveSyncEventHub(),
         appLifecycle: { resetIsReady: vi.fn() },
-        API: { getAppID: vi.fn(() => "fast-fetch-integration"), addLog: vi.fn() },
+        API: { getAppID: vi.fn(() => "fast-fetch-integration"), addLog: vi.fn(), isMobile: vi.fn(() => false) },
         UI: {},
         setting: {
             currentSettings: vi.fn(() => settings),
@@ -128,8 +128,15 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database) {
                 }),
             },
         },
-        remote: {},
-        databaseEvents: {},
+        remote: {
+            connect: vi.fn(async () => ({
+                db: remoteDatabase,
+                close: vi.fn(async () => undefined),
+            })),
+        },
+        databaseEvents: {
+            onBeforeResetDatabase: vi.fn(async () => true),
+        },
         storageAccess: {},
         replicator: {
             runBoundedRemoteActivity: vi.fn(async (task: () => Promise<void>) => task()),
@@ -147,9 +154,12 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database) {
             openDatabase: vi.fn(async () => true),
             onDatabaseReset: { addHandler: vi.fn() },
             localDatabase: { localDatabase },
+            withSelectedDatabaseForRead: vi.fn(async (work: (db: PouchDB.Database) => Promise<unknown>) =>
+                await work(localDatabase)
+            ),
         },
         control: { applySettings: vi.fn(async () => undefined) },
-        vault: {},
+        vault: { vaultName: vi.fn(() => "fast-fetch-integration-vault") },
         fileHandler: {},
         fileProcessing: {},
     };
@@ -413,7 +423,7 @@ describe("StreamingFetch - fetchChangesForInitialSync integration", () => {
             used_features: ["future-index-v2"],
         } as any);
         await localDB.put({ _id: "existing-local-sentinel", type: "plain", data: "keep" } as any);
-        const { rebuilder, services, resetLocalDatabase } = createFastFetchRebuilder(localDB);
+        const { rebuilder, services, resetLocalDatabase } = createFastFetchRebuilder(localDB, remoteDB);
 
         await expect(rebuilder.$fetchLocalDBFast(false)).rejects.toMatchObject({
             stage: "protocol",
@@ -433,7 +443,7 @@ describe("StreamingFetch - fetchChangesForInitialSync integration", () => {
             version: 12,
         } as any);
         await remoteDB.put({ _id: "generation-12-document", type: "plain", data: "legacy" } as any);
-        const { rebuilder, services, resetLocalDatabase } = createFastFetchRebuilder(localDB);
+        const { rebuilder, services, resetLocalDatabase } = createFastFetchRebuilder(localDB, remoteDB);
 
         await rebuilder.$fetchLocalDBFast(false);
 
@@ -443,7 +453,7 @@ describe("StreamingFetch - fetchChangesForInitialSync integration", () => {
     });
 
     it("rejects plaintext through Fast Fetch and accepts the same remote revision after explicit opt-in", async () => {
-        const { rebuilder, services } = createFastFetchRebuilder(localDB);
+        const { rebuilder, services } = createFastFetchRebuilder(localDB, remoteDB);
         const settings = services.setting.currentSettings();
         settings.encrypt = true;
         settings.acceptUnencryptedContent = false;
@@ -468,7 +478,7 @@ describe("StreamingFetch - fetchChangesForInitialSync integration", () => {
     });
 
     it("preflights generation 13, resets local state, then decrypts encrypted and plain internal Metadata", async () => {
-        const { rebuilder, services, passphrase, salt, resetLocalDatabase } = createFastFetchRebuilder(localDB);
+        const { rebuilder, services, passphrase, salt, resetLocalDatabase } = createFastFetchRebuilder(localDB, remoteDB);
         services.setting.currentSettings().encrypt = true;
         await remoteDB.put({
             _id: VERSIONING_DOCID,
