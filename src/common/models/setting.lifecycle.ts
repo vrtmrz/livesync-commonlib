@@ -1,12 +1,14 @@
 import { createNewVaultSettings, SETTINGS_SCHEMA_DEFAULTS } from "./setting.const.defaults";
 import {
     CURRENT_SETTING_VERSION,
+    SETTING_VERSION_FILE_REGEXP_LISTS,
     SETTING_VERSION_INITIAL,
     SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
 } from "./setting.const";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
 import { omitP2PRuntimeSettings } from "./setting.p2p";
 import { normaliseAcceptUnencryptedContent } from "./setting.encryption";
+import { FILE_REGEXP_SETTING_DELIMITERS, FILE_REGEXP_SETTING_KEYS, migrateFileRegExpList } from "../fileRegExpList";
 
 export const SettingsMigrationReviewCodes = {
     LegacyUpdatePending: "legacy-update-review-pending",
@@ -47,6 +49,17 @@ interface SettingsMigration {
     ): SettingsMigrationReviewReason | undefined;
 }
 
+function migrateFileRegExpSettings(settings: Partial<ObsidianLiveSyncSettings>): Partial<ObsidianLiveSyncSettings> {
+    const migrated = { ...settings };
+    for (const key of FILE_REGEXP_SETTING_KEYS) {
+        const list = settings[key];
+        if (list !== undefined) {
+            Object.assign(migrated, { [key]: migrateFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]) });
+        }
+    }
+    return migrated;
+}
+
 const SETTINGS_MIGRATIONS: readonly SettingsMigration[] = [
     {
         toVersion: SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
@@ -60,6 +73,7 @@ const SETTINGS_MIGRATIONS: readonly SettingsMigration[] = [
                   }
                 : undefined,
     },
+    { toVersion: SETTING_VERSION_FILE_REGEXP_LISTS, apply: migrateFileRegExpSettings },
 ];
 
 function cloneSettings(
@@ -98,6 +112,9 @@ function inferLegacyConfiguredState(settings: Partial<ObsidianLiveSyncSettings>)
     // This is the exact pre-1.0 inference: a missing flag meant configured
     // only when completing the stored document changed a legacy default.
     const completed = { ...SETTINGS_SCHEMA_DEFAULTS, ...settings };
+    if (completed.settingVersion === SETTING_VERSION_SUPPORT_CASE_INSENSITIVE) {
+        completed.settingVersion = CURRENT_SETTING_VERSION;
+    }
     return JSON.stringify(completed) !== JSON.stringify(SETTINGS_SCHEMA_DEFAULTS);
 }
 

@@ -13,6 +13,8 @@ import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import { configuredIdKey } from "@lib/common/idDerivation";
 import { assertSupportedPathNormalizationVersion, getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { normaliseAcceptUnencryptedContent } from "@lib/common/models/setting.encryption";
+import { hasVersionedFileRegExpList } from "@lib/common/fileRegExpList";
+import { SETTING_VERSION_FILE_REGEXP_LISTS } from "@lib/common/models/setting.const";
 
 /**
  * Encode settings to a tiny array to encode in QRCode,
@@ -250,6 +252,10 @@ export async function encodeSettingsToSetupURI(
     for (const prop of necessaryErasureProperties) {
         //@ts-ignore
         setting[prop] = "";
+    }
+    if (hasVersionedFileRegExpList(setting) && (setting.settingVersion ?? 0) < SETTING_VERSION_FILE_REGEXP_LISTS) {
+        // A compact export must still tell older hosts that it contains a newer settings format.
+        setting.settingVersion = SETTING_VERSION_FILE_REGEXP_LISTS;
     }
     const encryptedSetting = encodeURIComponent(await encryptString(JSON.stringify(setting), passphrase));
     const uri = `${configURIBase}${encryptedSetting} `;

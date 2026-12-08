@@ -88,6 +88,14 @@ Two other values deliberately remain unset until their owning lifecycle supplies
 
 The standard Commonlib `SettingService` performs this preparation automatically. Hosts which use that service can inspect `getSettingsMigrationState()` after `loadSettings()` instead of calling the function themselves.
 
+### File selection regular expressions
+
+A pattern such as `^Private Notes/` matches paths in `Private Notes`. Spaces inside the expression are significant in ordinary file selection and in Hidden File Sync target, ignore, and overwrite rules. ASCII spaces at either edge of an item or immediately after `!!` serve as padding. Use `\x20` or `[ ]` to match a space at an edge. A backslash followed by an actual space also protects that space, for example `name\ `. Raw LF and CRLF are list formatting. Use `\n` or `\r` to match a line break.
+
+Settings schema 11 migrates existing file pattern lists from their original separators (`|[]|` for ordinary settings and commas for Hidden File Sync) to marked JSON lists. The settings editor continues to show one expression per row. Commas and the former list separator can now appear within each saved expression. An existing rule which relied on the removal of internal spaces can be edited to spell its former pattern explicitly, such as `^PrivateNotes/`. This is relevant to both file selection and which hidden JSON conflicts can use the newer revision when automatic merge cannot resolve them.
+
+Compact Setup URIs retain the schema version when they include the new format. All devices receiving the new values through Setup URIs, QR codes, or settings Markdown need a version that reads schema 11. The migration affects subsequent matching. Inspect previously uploaded copies separately when verifying a corrected exclusion.
+
 ## Host storage for device values and configuration
 
 The host selects an asynchronous `ValueStore & ValueDeleter` for each application instance and injects it into the setting service as `deviceValues`. Commonlib does not discover `globalThis.localStorage`, create module-global storage, or fall back to another store. `setting.deviceValues` exposes the injected exact-key root. `setting.config` is an asynchronous view over the same root, scoped to the current Vault name and `additionalSuffixOfDatabaseName`; the Service Hub `config` property refers to that same view.

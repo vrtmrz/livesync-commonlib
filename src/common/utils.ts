@@ -26,7 +26,8 @@ import {
 import { normaliseP2PConnectionPath, normaliseP2PMaxWirePayloadBytes } from "./models/setting.p2p.ts";
 import { normaliseAcceptUnencryptedContent } from "./models/setting.encryption.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
-import { joinDelimitedList, replaceAll, replaceAllPairs, splitDelimitedList } from "octagonal-wheels/string";
+import { replaceAll, replaceAllPairs } from "octagonal-wheels/string";
+import { FILE_REGEXP_SETTING_DELIMITERS, splitCustomRegExpList } from "./fileRegExpList.ts";
 import { formatDuration } from "octagonal-wheels/notation/duration";
 export { replaceAll, replaceAllPairs };
 import { concatUInt8Array } from "octagonal-wheels/binary";
@@ -499,24 +500,24 @@ export function isInvertedRegExp(regexp: CustomRegExpSource) {
     return negate;
 }
 
-function parseCustomRegExpList<D extends string>(list: CustomRegExpSourceList<D>, flags?: string, delimiter?: D) {
-    const d = delimiter ?? ",";
-    const source = `${list ?? ""}`;
-    const items = source
-        .replace(/\n| /g, "")
-        .split(d)
-        .filter((e) => e);
-    return items.map((e) => new CustomRegExp(e as unknown as CustomRegExpSource, flags));
-}
+export { constructCustomRegExpList, splitCustomRegExpList } from "./fileRegExpList.ts";
 
-export function constructCustomRegExpList<D extends string>(
-    items: CustomRegExpSource[],
-    delimiter: D
-): CustomRegExpSourceList<D> {
-    return joinDelimitedList(items.map((e) => `${e}`), `${delimiter}`) as CustomRegExpSourceList<D>;
-}
-export function splitCustomRegExpList<D extends string>(list: CustomRegExpSourceList<D>, delimiter: D) {
-    return splitDelimitedList(`${list ?? ""}`, delimiter) as CustomRegExpSource[];
+function normaliseFileRegExpItem(item: CustomRegExpSource): CustomRegExpSource {
+    const expression = item.replace(/\r?\n/g, "").replace(/^ *(!!)? */, "$1");
+    let end = expression.length;
+    while (expression[end - 1] === " ") {
+        end--;
+    }
+    if (end < expression.length) {
+        let escapeStart = end;
+        while (expression[escapeStart - 1] === "\\") {
+            escapeStart--;
+        }
+        if ((end - escapeStart) % 2 === 1) {
+            end++; // The first space after the backslashes is part of the expression.
+        }
+    }
+    return expression.slice(0, end) as CustomRegExpSource;
 }
 
 export class CustomRegExp {
@@ -534,24 +535,16 @@ export class CustomRegExp {
     }
 }
 
-type RegExpSettingKey =
-    | "syncOnlyRegEx"
-    | "syncIgnoreRegEx"
-    | "syncInternalFilesIgnorePatterns"
-    | "syncInternalFilesTargetPatterns"
-    | "syncInternalFileOverwritePatterns";
+type RegExpSettingKey = keyof typeof FILE_REGEXP_SETTING_DELIMITERS;
 export function getFileRegExp(settings: ObsidianLiveSyncSettings | RemoteDBSettings, key: RegExpSettingKey) {
     const flagCase = settings.handleFilenameCaseSensitive ? "" : "i";
-    if (
-        key === "syncInternalFilesIgnorePatterns" ||
-        key === "syncInternalFilesTargetPatterns" ||
-        key === "syncInternalFileOverwritePatterns"
-    ) {
-        const regExp = (settings as ObsidianLiveSyncSettings)[key];
-        return parseCustomRegExpList(regExp, flagCase, ",");
-    }
-    const regExp = settings[key];
-    return parseCustomRegExpList(regExp, flagCase, "|[]|");
+    const delimiter = FILE_REGEXP_SETTING_DELIMITERS[key];
+    const list =
+        (settings as Partial<ObsidianLiveSyncSettings>)[key] ?? ("" as CustomRegExpSourceList<typeof delimiter>);
+    return splitCustomRegExpList(list, delimiter)
+        .map(normaliseFileRegExpItem)
+        .filter((item) => item.length > 0)
+        .map((item) => new CustomRegExp(item, flagCase));
 }
 
 /**

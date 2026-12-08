@@ -6,6 +6,7 @@ import {
     PREFERRED_JOURNAL_SYNC,
     PREFERRED_SETTING_CLOUDANT,
     PREFERRED_SETTING_SELF_HOSTED,
+    SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
     SETTINGS_SCHEMA_DEFAULTS,
     TweakValuesShouldMatchedTemplate,
     TweakValuesRecommendedTemplate,
@@ -14,6 +15,7 @@ import {
 import { IncompatibleChangesInSpecificPattern } from "./tweak.definition";
 import { prepareSettingsForLoad, SettingsMigrationReviewCodes } from "./setting.lifecycle";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
+import { getFileRegExp } from "../utils";
 
 describe("prepareSettingsForLoad", () => {
     it("defaults headers-only CouchDB cache compatibility off and preserves stored choices", () => {
@@ -116,6 +118,45 @@ describe("prepareSettingsForLoad", () => {
         expect(prepared.settings.allowSleepDuringSynchronisationOnDesktop).toBe(true);
     });
 
+    it("migrates the five file pattern lists once without stripping expression text", () => {
+        const legacy: Partial<ObsidianLiveSyncSettings> = {
+            settingVersion: 10,
+            isConfigured: true,
+            handleFilenameCaseSensitive: true,
+            syncOnlyRegEx: "^Private Notes/|[]||[]|^Second\\x20Folder/" as ObsidianLiveSyncSettings["syncOnlyRegEx"],
+            syncIgnoreRegEx: " |[]| " as ObsidianLiveSyncSettings["syncIgnoreRegEx"],
+            syncInternalFilesIgnorePatterns:
+                " ^\\.obsidian/Private Notes/, !! ^other" as ObsidianLiveSyncSettings["syncInternalFilesIgnorePatterns"],
+            syncInternalFilesTargetPatterns:
+                "^\\.obsidian/Private Notes/" as ObsidianLiveSyncSettings["syncInternalFilesTargetPatterns"],
+            syncInternalFileOverwritePatterns:
+                "^\\.obsidian/Private Notes/" as ObsidianLiveSyncSettings["syncInternalFileOverwritePatterns"],
+        };
+        const first = prepareSettingsForLoad(legacy);
+
+        expect(first.sourceVersion).toBe(10);
+        expect(first.targetVersion).toBeGreaterThan(first.sourceVersion);
+        expect(first.changed).toBe(true);
+        expect(first.settings.handleFilenameCaseSensitive).toBe(true);
+        expect(first.settings.syncOnlyRegEx).toBe(
+            "(?:LSRLV2){0})" + JSON.stringify(["^Private Notes/", "^Second\\x20Folder/"])
+        );
+        expect(first.settings.syncIgnoreRegEx).toBe('(?:LSRLV2){0})[" "," "]');
+        expect(first.settings.syncInternalFilesIgnorePatterns).toBe(
+            "(?:LSRLV2){0})" + JSON.stringify([" ^\\.obsidian/Private Notes/", " !! ^other"])
+        );
+        for (const key of ["syncInternalFilesTargetPatterns", "syncInternalFileOverwritePatterns"] as const) {
+            expect(first.settings[key]).toBe("(?:LSRLV2){0})" + JSON.stringify(["^\\.obsidian/Private Notes/"]));
+            const [pattern] = getFileRegExp(first.settings, key);
+            expect(pattern.test(".obsidian/Private Notes/config.json")).toBe(true);
+            expect(pattern.test(".obsidian/PrivateNotes/config.json")).toBe(false);
+        }
+        expect(getFileRegExp(first.settings, "syncIgnoreRegEx")).toEqual([]);
+        expect(getFileRegExp(first.settings, "syncOnlyRegEx")[1].test("Second Folder/a.md")).toBe(true);
+        expect(prepareSettingsForLoad(first.settings)).toMatchObject({ changed: false, settings: first.settings });
+        expect(legacy.syncOnlyRegEx).toBe("^Private Notes/|[]||[]|^Second\\x20Folder/");
+    });
+
     it("does not infer LiveSync batching from the legacy batch-save preference", () => {
         const prepared = prepareSettingsForLoad({
             liveSync: true,
@@ -189,7 +230,7 @@ describe("prepareSettingsForLoad", () => {
         expect(prepared.reviewReasons).toContainEqual({
             code: SettingsMigrationReviewCodes.LegacyUpdatePending,
             fromVersion: 0,
-            toVersion: CURRENT_SETTING_VERSION,
+            toVersion: SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
         });
     });
 
@@ -288,15 +329,18 @@ describe("prepareSettingsForLoad", () => {
         expect(prepared.settings.handleFilenameCaseSensitive).toBe(false);
     });
 
-    it("preserves the legacy configured-state inference for a non-empty default-equivalent store", () => {
-        const prepared = prepareSettingsForLoad({
-            settingVersion: CURRENT_SETTING_VERSION,
-            liveSync: SETTINGS_SCHEMA_DEFAULTS.liveSync,
-        });
+    it.each([SETTING_VERSION_SUPPORT_CASE_INSENSITIVE, CURRENT_SETTING_VERSION])(
+        "preserves the legacy configured-state inference for a schema %s default-equivalent store",
+        (settingVersion) => {
+            const prepared = prepareSettingsForLoad({
+                settingVersion,
+                liveSync: SETTINGS_SCHEMA_DEFAULTS.liveSync,
+            });
 
-        expect(prepared.changed).toBe(true);
-        expect(prepared.settings.isConfigured).toBe(false);
-    });
+            expect(prepared.changed).toBe(true);
+            expect(prepared.settings.isConfigured).toBe(false);
+        }
+    );
 
     it("infers a missing legacy configured state only from a non-default stored value", () => {
         const prepared = prepareSettingsForLoad({

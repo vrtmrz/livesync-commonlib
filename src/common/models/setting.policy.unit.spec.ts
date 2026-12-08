@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
 import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
+import { getFileRegExp } from "../utils";
 
 function settings(): ObsidianLiveSyncSettings {
     return {
@@ -47,6 +48,23 @@ function profilesWithSpecialIds(): ObsidianLiveSyncSettings["remoteConfiguration
 }
 
 describe("settings property policy", () => {
+    it.each(["^Private Notes/", '(?:LSRLV2){0})["^Private Notes/","!!^temp file$"]'])(
+        "preserves the stored file list and schema through Markdown settings: %s",
+        (value) => {
+            const original = {
+                ...settings(),
+                syncOnlyRegEx: value as ObsidianLiveSyncSettings["syncOnlyRegEx"],
+            };
+            const merged = mergeMarkdownSettings(createMarkdownSettings(original, false), DEFAULT_SETTINGS);
+
+            expect(merged.settingVersion).toBe(original.settingVersion);
+            expect(merged.syncOnlyRegEx).toBe(original.syncOnlyRegEx);
+            const [pattern] = getFileRegExp(merged, "syncOnlyRegEx");
+            expect(pattern.test("Private Notes/a.md")).toBe(true);
+            expect(pattern.test("PrivateNotes/a.md")).toBe(false);
+        }
+    );
+
     it("applies the connection sharing option to Markdown settings", () => {
         const original = settings();
         const output = createMarkdownSettings(original, false);

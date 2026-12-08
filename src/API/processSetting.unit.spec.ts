@@ -8,13 +8,41 @@ import {
     isTimeBoundSetupURIUsableNow,
     decodeSettingsFromQRCodeData,
 } from "@lib/API/processSetting";
-import { configURIBase, DEFAULT_SETTINGS, KeyIndexOfSettings } from "@lib/common/types";
-import type { RemoteConfiguration } from "@lib/common/models/setting.type";
+import { configURIBase, CURRENT_SETTING_VERSION, DEFAULT_SETTINGS, KeyIndexOfSettings } from "@lib/common/types";
+import type { ObsidianLiveSyncSettings, RemoteConfiguration } from "@lib/common/models/setting.type";
+import { getFileRegExp } from "@lib/common/utils";
 import { decryptString, encryptString } from "@lib/encryption/stringEncryption";
 import { defaultLogger, setGlobalLogFunction } from "octagonal-wheels/common/logger";
 import { decodeAnyArray, encodeAnyArray } from "octagonal-wheels/object";
 
 describe("QR Codec Round-Trip Test with Real Data", () => {
+    it.each(["^Private Notes/", '(?:LSRLV2){0})["^Private Notes/","^file.{1,2}$"]'])(
+        "preserves file patterns and their required schema through QR and compact Setup URI: %s",
+        async (value) => {
+            const settings = {
+                ...DEFAULT_SETTINGS,
+                syncInternalFilesTargetPatterns: value as ObsidianLiveSyncSettings["syncInternalFilesTargetPatterns"],
+            };
+            const qr = decodeSettingsFromQRCodeData(encodeSettingsToQRCodeData(settings));
+            const uri = await encodeSettingsToSetupURI(settings, "test-passphrase", [], true);
+            const fromURI = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
+
+            for (const decoded of [qr, fromURI]) {
+                if (typeof decoded !== "object") {
+                    throw new Error("Settings could not be decoded");
+                }
+                expect(decoded.syncInternalFilesTargetPatterns).toBe(value);
+                expect(getFileRegExp(decoded, "syncInternalFilesTargetPatterns")[0].test("Private Notes/a.md")).toBe(
+                    true
+                );
+                if (value.startsWith("(?:LSRLV2)")) {
+                    expect(decoded.settingVersion).toBe(CURRENT_SETTING_VERSION);
+                    expect(getFileRegExp(decoded, "syncInternalFilesTargetPatterns")[1].test("file12")).toBe(true);
+                }
+            }
+        }
+    );
+
     it("rejects an unsupported version when creating a Setup URI", async () => {
         await expect(
             encodeSettingsToSetupURI({ ...DEFAULT_SETTINGS, pathNormalizationVersion: 2 }, "test-passphrase")

@@ -308,6 +308,21 @@ describe("EntryManagerImpls", () => {
             expect(isTargetFile(host, "other/Note: Example.md")).toBe(false);
         });
 
+        it("applies the versioned allow and ignore lists to literal spaces in ordinary paths", () => {
+            const services = createMockServices({
+                syncOnlyRegEx: fileSelectionPattern('(?:LSRLV2){0})["^Private Notes/"]'),
+            });
+            const host = createHost(services.mockSettingService);
+            expect(isTargetFile(host, "Private Notes/a.md")).toBe(true);
+            expect(isTargetFile(host, "PrivateNotes/a.md")).toBe(false);
+
+            const settings = services.mockSettingService.currentSettings();
+            settings.syncIgnoreRegEx = fileSelectionPattern('(?:LSRLV2){0})["^Private Notes/"]');
+            expect(isTargetFile(host, "Private Notes/a.md")).toBe(false);
+            settings.syncOnlyRegEx = DEFAULT_SETTINGS.syncOnlyRegEx;
+            expect(isTargetFile(host, "PrivateNotes/a.md")).toBe(true);
+        });
+
         it.each(["h:chunk-id", "f:obfuscated-id", "i:f:obfuscated-id"])(
             "keeps document IDs outside file selection: %s",
             (id) => {
