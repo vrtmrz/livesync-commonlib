@@ -50,12 +50,12 @@ export type UnregisterFunction = () => void;
 export interface BinderHandler<T extends unknown[], U> {
     assign(callback: HandlerFunc<T, U>, override?: boolean): UnregisterFunction;
 }
-/**
- * An interface for multi-binder handlers that can add and remove handler functions.
- */
 /** Registration lifetime and dispatch priority for a multiple-handler hook. */
 export type HandlerRegistration = number | { priority?: number; signal?: AbortSignal };
 
+/**
+ * An interface for multi-binder handlers that can add and remove handler functions.
+ */
 export interface MultiRegisterHandler<T extends unknown[], U> {
     /**
      * Adds a handler function.

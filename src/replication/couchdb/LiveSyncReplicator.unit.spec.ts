@@ -38,7 +38,7 @@ import {
     type RemoteDBSettings,
 } from "@lib/common/types.ts";
 import { Logger, LOG_LEVEL_INFO, LOG_LEVEL_NOTICE, defaultLogger, setGlobalLogFunction } from "@lib/common/logger.ts";
-import { RemoteRequestError } from "@lib/common/LSError.ts";
+import { RemoteRequestError, ReplicationReceivePolicyError } from "@lib/common/LSError.ts";
 import * as compatibility from "@lib/pouchdb/LiveSyncDBFunctions.ts";
 import * as negotiation from "@lib/pouchdb/negotiation.ts";
 import * as remoteIds from "@lib/pouchdb/remoteIdCompatibility.ts";
@@ -64,12 +64,16 @@ PouchDB.plugin(HttpAdapter);
 
 type ReplicationOperations = {
     closeRemoteConnection: LiveSyncCouchDBReplicator["closeRemoteConnection"];
+    checkOneShotReplicationConnectivity: LiveSyncCouchDBReplicator["checkOneShotReplicationConnectivity"];
     openRemoteCouchDBWithSetting: LiveSyncCouchDBReplicator["openRemoteCouchDBWithSetting"];
     openReplicationConnection: LiveSyncCouchDBReplicator["openReplicationConnection"];
     prepareSecuritySeed: LiveSyncCouchDBReplicator["prepareSecuritySeed"];
     runOneShotReplication: LiveSyncCouchDBReplicator["runOneShotReplication"];
     runSyncTransfer: LiveSyncCouchDBReplicator["runSyncTransfer"];
 };
+type MaintenancePullProcessor = Parameters<
+    Parameters<LiveSyncCouchDBReplicator["runMaintenancePull"]>[1]
+>[0];
 
 /**
  * White-box seams are retained for deterministic retry, stop, and operation-order
@@ -1748,6 +1752,26 @@ function createOneShotReplicator(remoteDatabase: { close: () => Promise<void> })
     return replicator;
 }
 
+function createMaintenancePullReplicator() {
+    const remoteDatabase = { close: vi.fn().mockResolvedValue(undefined) };
+    const replicator = createOneShotReplicator(remoteDatabase);
+    const connectionClose = vi.fn().mockResolvedValue(undefined);
+    const connection = { db: remoteDatabase, info: { update_seq: 1 }, close: connectionClose };
+    const runFiniteReplicationActivity = vi.fn(async <T>(task: () => Promise<T>) => await task());
+    Object.assign(replicator.env.services, { replicator: { runFiniteReplicationActivity } });
+    const checkConnectivity = vi
+        .spyOn(operations(replicator), "checkOneShotReplicationConnectivity")
+        .mockResolvedValue(connection as never);
+    return {
+        checkConnectivity,
+        connectionClose,
+        connection,
+        remoteDatabase,
+        replicator,
+        runFiniteReplicationActivity,
+    };
+}
+
 function createInitialFetchFastForwardDatabase(): PouchDB.Database<EntryDoc> {
     return new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
 }
@@ -2184,6 +2208,30 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         expect(remoteDatabase.close).not.toHaveBeenCalled();
     });
 
+    it("aborts the native transfer when the supplied transfer signal aborts", async () => {
+        const replicator = createOneShotReplicator({ close: vi.fn().mockResolvedValue(undefined) });
+        const handler = replicationHandle();
+        const transferController = new AbortController();
+        const transfer = operations(replicator).runSyncTransfer(
+            handler as never,
+            false,
+            0,
+            0,
+            "pullOnly",
+            false,
+            false,
+            undefined,
+            transferController.signal
+        );
+        await vi.waitFor(() => expect(handler.listenerCount("error")).toBeGreaterThan(0));
+
+        transferController.abort(new Error("transfer was cancelled"));
+
+        await expect(transfer).resolves.toEqual({ action: "CANCELLED" });
+        expect(handler.cancel).toHaveBeenCalledOnce();
+        expect(handler.listenerCount("requestError")).toBe(0);
+    });
+
     it("does not claim a deadline for the non-abortable native request path", async () => {
         const remoteDatabase = { close: vi.fn().mockResolvedValue(undefined) };
         const replicator = createOneShotReplicator(remoteDatabase);
@@ -2355,6 +2403,85 @@ describe("LiveSyncCouchDBReplicator one-shot connection ownership", () => {
         expect(connection).not.toBe(false);
         expect(connection && connection.db).toBe(remoteDatabase);
         expect(remoteDatabase.close).not.toHaveBeenCalled();
+    });
+
+    it("copies the prepared transfer policy push options into the replication base options", async () => {
+        const remoteDatabase = {
+            get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }),
+            close: vi.fn().mockResolvedValue(undefined),
+        };
+        const prepareForReplication = vi.fn().mockResolvedValue(undefined);
+        const pushOptions = { filter: vi.fn() } as never;
+        const transferPolicy = { ...NOOP_COUCHDB_CONNECTION_POLICY, prepareForReplication, pushOptions };
+        const replicator = Object.create(LiveSyncCouchDBReplicator.prototype) as LiveSyncCouchDBReplicator;
+        replicator.env = {
+            services: {
+                API: { addLog: Logger },
+                context: createServiceContext(),
+                database: { localDatabase: localDatabaseOwner(remoteDatabase) },
+            },
+        } as unknown as LiveSyncCouchDBReplicator["env"];
+        replicator.isMobile = vi.fn().mockReturnValue(false);
+        vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            transferPolicy,
+            db: remoteDatabase,
+            info: { update_seq: 9 },
+            close: () => remoteDatabase.close(),
+        } as never);
+
+        const connection = await replicator.checkReplicationConnectivity(
+            {
+                versionUpFlash: "",
+                couchDB_URI: "https://example.test",
+                couchDB_DBNAME: "db",
+                batch_size: 20,
+                batches_limit: 20,
+            } as RemoteDBSettings,
+            false,
+            true,
+            false
+        );
+
+        expect(connection).not.toBe(false);
+        if (connection === false) throw new Error("The checked connection was not admitted.");
+        expect(prepareForReplication).toHaveBeenCalledOnce();
+        expect(connection.syncOptionBase.push).toBe(pushOptions);
+        expect(connection.syncOption.push).toBe(pushOptions);
+        expect(remoteDatabase.close).not.toHaveBeenCalled();
+    });
+
+    it("closes the owned connection when transfer preparation fails", async () => {
+        const connectionClose = vi.fn().mockResolvedValue(undefined);
+        const failure = new Error("transfer preparation failed");
+        const openCouchDBConnection = vi.fn().mockResolvedValue({
+            db: {},
+            info: { update_seq: 9 },
+            close: connectionClose,
+        });
+        const prepareConnection = vi.fn().mockRejectedValue(failure);
+        const replicator = Object.create(LiveSyncCouchDBReplicator.prototype) as LiveSyncCouchDBReplicator;
+        replicator.env = {
+            services: {
+                API: { addLog: Logger },
+                remote: { openCouchDBConnection, couchDBTransferParticipant: { prepareConnection } },
+            },
+        } as unknown as LiveSyncCouchDBReplicator["env"];
+
+        await expect(
+            replicator.connectRemoteCouchDBWithSetting(
+                {
+                    couchDB_URI: "https://example.test",
+                    couchDB_DBNAME: "remote",
+                    couchDB_CustomHeaders: "",
+                    encrypt: false,
+                } as RemoteDBSettings,
+                false
+            )
+        ).resolves.toBe(failure.message);
+
+        expect(openCouchDBConnection).toHaveBeenCalledOnce();
+        expect(prepareConnection).toHaveBeenCalledOnce();
+        expect(connectionClose).toHaveBeenCalledOnce();
     });
 
     it.each(["NEED_RETRY", "NEED_RESURRECT"] as const)(
@@ -3343,6 +3470,118 @@ async function applyGCForTest(
         })
     );
 }
+
+describe("LiveSyncCouchDBReplicator maintenance Pull", () => {
+    const settings = { useRequestAPI: true } as RemoteDBSettings;
+
+    it("rejects a competing maintenance Pull while the admitted operation is running", async () => {
+        const { connectionClose, replicator } = createMaintenancePullReplicator();
+        const workStarted = promiseWithResolvers<void>();
+        const releaseWork = promiseWithResolvers<void>();
+        const work = vi.fn(async () => {
+            workStarted.resolve();
+            await releaseWork.promise;
+            return true;
+        });
+        const competitor = vi.fn(async () => false);
+        const initiating = replicator.runMaintenancePull(settings, work);
+
+        await workStarted.promise;
+        await expect(replicator.runMaintenancePull(settings, competitor)).rejects.toBeInstanceOf(
+            ReplicationReceivePolicyError
+        );
+        releaseWork.resolve();
+
+        await expect(initiating).resolves.toBe(true);
+        expect(work).toHaveBeenCalledOnce();
+        expect(competitor).not.toHaveBeenCalled();
+        expect(connectionClose).toHaveBeenCalledOnce();
+    });
+
+    it("refuses a maintenance Pull while another replication controller is active", async () => {
+        const { checkConnectivity, replicator, runFiniteReplicationActivity } = createMaintenancePullReplicator();
+        replicator.controller = new AbortController();
+        const work = vi.fn(async () => true);
+
+        await expect(replicator.runMaintenancePull(settings, work)).rejects.toBeInstanceOf(
+            ReplicationReceivePolicyError
+        );
+
+        expect(runFiniteReplicationActivity).not.toHaveBeenCalled();
+        expect(checkConnectivity).not.toHaveBeenCalled();
+        expect(operations(replicator).prepareSecuritySeed).not.toHaveBeenCalled();
+        expect(work).not.toHaveBeenCalled();
+    });
+
+    it("retains a Security Seed preparation failure as the remote request cause", async () => {
+        const { checkConnectivity, connectionClose, replicator } = createMaintenancePullReplicator();
+        const seedFailure = new Error("Security Seed unavailable");
+        vi.mocked(operations(replicator).prepareSecuritySeed).mockResolvedValue({ ready: false, error: seedFailure });
+        const work = vi.fn(async () => true);
+
+        await expect(replicator.runMaintenancePull(settings, work)).rejects.toMatchObject({
+            name: "RemoteRequestError",
+            message: "Could not prepare the Security Seed for the configured CouchDB remote.",
+            cause: seedFailure,
+        });
+
+        expect(checkConnectivity).not.toHaveBeenCalled();
+        expect(work).not.toHaveBeenCalled();
+        expect(connectionClose).not.toHaveBeenCalled();
+    });
+
+    it("rejects the maintenance operation when connectivity checks do not admit a connection", async () => {
+        const { checkConnectivity, connectionClose, replicator } = createMaintenancePullReplicator();
+        vi.mocked(checkConnectivity).mockResolvedValue({ status: "failed" });
+        const work = vi.fn(async () => true);
+
+        await expect(replicator.runMaintenancePull(settings, work)).rejects.toMatchObject({
+            name: "RemoteRequestError",
+            message: "The configured CouchDB remote did not pass the synchronisation checks. Please check the log.",
+        });
+
+        expect(work).not.toHaveBeenCalled();
+        expect(connectionClose).not.toHaveBeenCalled();
+    });
+
+    it("propagates an unsupported encrypted format from the finite Pull", async () => {
+        const { connectionClose, replicator } = createMaintenancePullReplicator();
+        const pull = replicationHandle();
+        const observer = { observeReceivedBatch: vi.fn(async () => undefined) };
+        const malformedFormat = new UnsupportedEncryptedDocumentFormatError();
+        const work = async (processPull: MaintenancePullProcessor) => {
+            const processing = processPull(pull as never, observer);
+            await vi.waitFor(() => expect(pull.listenerCount("error")).toBeGreaterThan(0));
+            pull.emit("error", malformedFormat);
+            await processing;
+            return true;
+        };
+
+        await expect(replicator.runMaintenancePull(settings, work)).rejects.toBe(malformedFormat);
+        expect(pull.cancel).toHaveBeenCalledOnce();
+        expect(connectionClose).toHaveBeenCalledOnce();
+    });
+
+    it("interrupts the finite Pull when its supplied signal aborts", async () => {
+        const { connectionClose, replicator } = createMaintenancePullReplicator();
+        const pull = replicationHandle();
+        const observer = { observeReceivedBatch: vi.fn(async () => undefined) };
+        const controller = new AbortController();
+        const work = async (processPull: MaintenancePullProcessor) => {
+            const processing = processPull(pull as never, observer, controller.signal);
+            await vi.waitFor(() => expect(pull.listenerCount("error")).toBeGreaterThan(0));
+            controller.abort(new Error("maintenance Pull cancelled"));
+            await processing;
+            return true;
+        };
+
+        await expect(replicator.runMaintenancePull(settings, work)).rejects.toBeInstanceOf(
+            ReplicationReceivePolicyError
+        );
+        expect(pull.cancel).toHaveBeenCalledOnce();
+        expect(connectionClose).toHaveBeenCalledOnce();
+    });
+});
 
 it("refuses a locked remote before explicit Catch-up can repair a Chunk or start Pull", async () => {
     const local = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });

@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { Logger } from "@lib/common/logger.ts";
+import { GCSettingsIncompatibleError } from "@lib/replication/GC/errors.ts";
+import { createServiceContext } from "@lib/services/base/ServiceBase.ts";
 
 import {
     MILESTONE_DOCID,
@@ -8,6 +10,8 @@ import {
     type EntryMilestoneInfo,
     type RemoteDBSettings,
 } from "@lib/common/types.ts";
+import { COUCHDB_GC_CONTROL_ID } from "./GC/controlDocument.ts";
+import { createCouchDBGCTransferParticipant } from "./GC/transferCoordinator.ts";
 import { LiveSyncCouchDBReplicator } from "./LiveSyncReplicator.ts";
 
 const DEVICE_INFO: DeviceInfo = {
@@ -60,6 +64,47 @@ function createReplicator(
         close,
     } as never);
     return { close, connect, localDB, replicator, setting };
+}
+
+function createReplicatorWithGCAdmission(
+    remoteDB: { get: ReturnType<typeof vi.fn>; put?: ReturnType<typeof vi.fn> }
+) {
+    const close = vi.fn(async () => {});
+    const openCouchDBConnection = vi.fn(async () => ({ db: remoteDB, info: {}, close }));
+    const replicator = new LiveSyncCouchDBReplicator({
+        services: {
+            API: { isMobile: () => false, addLog: Logger },
+            context: createServiceContext(),
+            remote: {
+                openCouchDBConnection,
+                couchDBTransferParticipant: createCouchDBGCTransferParticipant(
+                    { suspendPeerTransport: async () => [] },
+                    undefined,
+                    vi.fn()
+                ),
+            },
+        },
+    } as never);
+    return { close, openCouchDBConnection, replicator };
+}
+
+function gcAdmissionSettings(): RemoteDBSettings {
+    return {
+        couchDB_URI: "https://example.test",
+        couchDB_DBNAME: "remote",
+        couchDB_CustomHeaders: "",
+        couchDB_USER: "",
+        couchDB_PASSWORD: "",
+        useJWT: false,
+        disableRequestURI: false,
+        encrypt: false,
+        passphrase: "",
+        permitEmptyPassphrase: false,
+        useDynamicIterationCount: false,
+        enableCompression: false,
+        useRequestAPI: true,
+        useCoordinatedGC: false,
+    } as RemoteDBSettings;
 }
 
 describe("LiveSyncCouchDBReplicator joined devices", () => {
@@ -127,6 +172,63 @@ describe("LiveSyncCouchDBReplicator joined devices", () => {
         expect(error).toBeInstanceOf(Error);
         expect((error as Error).message).toBe("Could not connect to remote CouchDB for joined-device management.");
         expect((error as Error).message).not.toContain("secret.example.test");
+    });
+
+    it("reports a rejected generic connection without exposing its secret", async () => {
+        const remoteDB = { get: vi.fn(), put: vi.fn() };
+        const { connect, replicator, setting } = createReplicator(remoteDB);
+        connect.mockRejectedValue(new Error("Connection failed for https://secret.example.test/user:password"));
+
+        const error = await replicator.getJoinedDevices(setting).catch((failure: unknown) => failure);
+
+        expect(error).toBeInstanceOf(Error);
+        expect((error as Error).message).toBe("Could not connect to remote CouchDB for joined-device management.");
+        expect((error as Error).message).not.toContain("secret.example.test");
+    });
+
+    it("throws the GC opt-in error for joined devices and returns false for remote status", async () => {
+        const missing = { status: 404, name: "not_found" };
+        const remoteDB = {
+            get: vi.fn(async (id: string) => {
+                if (id === COUCHDB_GC_CONTROL_ID) {
+                    return {
+                        _id: COUCHDB_GC_CONTROL_ID,
+                        _rev: "1-control",
+                        state: "open",
+                        completedGeneration: 0,
+                        members: [],
+                    };
+                }
+                throw missing;
+            }),
+        };
+        const { close, openCouchDBConnection, replicator } = createReplicatorWithGCAdmission(remoteDB);
+        const setting = gcAdmissionSettings();
+
+        const error = await replicator.getJoinedDevices(setting).then(
+            () => undefined,
+            (failure: unknown) => failure
+        );
+
+        expect(error).toBeInstanceOf(GCSettingsIncompatibleError);
+        expect(error).toMatchObject({ reason: "opt-in-required" });
+        await expect(replicator.getRemoteStatus(setting)).resolves.toBe(false);
+        expect(openCouchDBConnection).toHaveBeenCalledTimes(2);
+        expect(close).toHaveBeenCalledTimes(2);
+    });
+
+    it("connects to a non-GC remote without the Coordinated GC opt-in", async () => {
+        const missing = { status: 404, name: "not_found" };
+        const remoteDB = { get: vi.fn().mockRejectedValue(missing) };
+        const { close, replicator } = createReplicatorWithGCAdmission(remoteDB);
+
+        await expect(replicator.getJoinedDevices(gcAdmissionSettings())).resolves.toEqual({
+            milestonePresent: false,
+            locked: false,
+            cleaned: false,
+            devices: [],
+        });
+        expect(close).toHaveBeenCalledOnce();
     });
 
     it("forgets a remote device using the milestone revision", async () => {

@@ -7,6 +7,7 @@ import {
     isUnencryptedContentRejectedError,
 } from "@lib/replication/UnencryptedContentRejectedError.ts";
 import { UnsupportedEncryptedDocumentFormatError } from "@lib/replication/UnsupportedEncryptedDocumentFormatError.ts";
+import { GCSettingsIncompatibleError } from "@lib/replication/GC/errors.ts";
 import type PouchDB from "pouchdb-core";
 import type { CouchDBReplicationProgress, ReplicationStatics } from "@lib/common/models/shared.definition.ts";
 import { observeReplicationProgress } from "./replicationProgress.ts";
@@ -2235,6 +2236,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         });
     }
 
+    /**
+     * Opens an owned CouchDB connection.
+     * @returns The connection, or an error message for a reported connection failure.
+     */
     async connectRemoteCouchDBWithSetting(
         settings: RemoteDBSettings,
         isMobile: boolean,
@@ -2249,7 +2254,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             skipInfo,
             connectionOptions
         );
-        return "error" in opened ? opened.error.message : opened;
+        if ("error" in opened) {
+            return opened.error.message;
+        }
+        return opened;
     }
 
     private async connectRemoteCouchDBWithOutcome<T extends DatabaseEntry = EntryDoc>(
@@ -2675,16 +2683,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
     }
 
     private async connectForJoinedDevices(setting: RemoteDBSettings): Promise<OwnedCouchDBConnection<EntryDoc>> {
-        let result: string | OwnedCouchDBConnection<EntryDoc>;
         try {
-            result = await this.connectRemoteCouchDBWithSetting(setting, this.isMobile(), false);
-        } catch {
+            const result = await this.connectRemoteCouchDBWithOutcome(setting, this.isMobile(), false);
+            if ("error" in result) {
+                throw result.error;
+            }
+            return result;
+        } catch (error) {
+            if (error instanceof GCSettingsIncompatibleError) {
+                throw error;
+            }
             throw new Error("Could not connect to remote CouchDB for joined-device management.");
         }
-        if (typeof result === "string") {
-            throw new Error("Could not connect to remote CouchDB for joined-device management.");
-        }
-        return result;
     }
 
     private async getOwnJoinedDeviceId(): Promise<string> {
