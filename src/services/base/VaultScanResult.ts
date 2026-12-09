@@ -1,3 +1,4 @@
+import type { FilePathWithPrefix } from "@lib/common/types";
 import type { ReflectionOperationContext, ReflectionTarget } from "@lib/interfaces/FileHandler.ts";
 
 /**
@@ -21,6 +22,33 @@ export interface VaultScanOptions {
     reflectionOperation?: ReflectionOperationContext;
     /** Await the owning host's response to an unsuccessful database-to-Vault content read. */
     onReflectionFailed?: (target: ReflectionTarget, error: unknown) => void | Promise<void>;
+    /**
+     * True lets this scan record every offline local deletion, however many, whichever files they are. A host sets
+     * it for one scan when its operator has allowed that, for example with a command-line flag of that run, after
+     * reviewing the paths which a stopped scan reported.
+     */
+    ignoreOfflineDeletionLimit?: boolean;
+    /**
+     * Paths whose offline local deletion a person has confirmed. Above its limit, this scan records the offline
+     * local deletions only when every one of them is among these paths. When another file is missing as well, it
+     * stops and reports all of them. A host sets it for the scan which follows the confirmation of the paths which
+     * a stopped scan reported.
+     */
+    confirmedOfflineDeletions?: ReadonlySet<FilePathWithPrefix>;
+    /**
+     * Receive what a scan found when it stops because it would record more offline local deletions than its limit.
+     * The scan has processed no pair, and fails once this returns. It does not wait for a returned promise,
+     * and it logs a failure of the host instead of propagating it.
+     */
+    onOfflineDeletionLimitExceeded?: (report: OfflineDeletionLimitReport) => void;
+}
+
+/** What a scan found when it stopped because of the offline deletion limit. */
+export interface OfflineDeletionLimitReport {
+    /** Logical paths of the entries which the scan would have recorded as deleted, in collection order. */
+    readonly paths: readonly FilePathWithPrefix[];
+    /** The largest number of offline local deletions which this scan records without confirmation. */
+    readonly limit: number;
 }
 
 /** Decisions the host must make before the ordinary start-up scan. */
@@ -30,7 +58,7 @@ export type StartupScanPolicy = {
     /** Allow ordinary readiness when individual files fail while keeping them retryable. */
     continueOnFileFailure: boolean;
 } & Required<Pick<VaultScanOptions, "strictContentCheck">> &
-    Pick<VaultScanOptions, "onReflectionFailed">;
+    Pick<VaultScanOptions, "onReflectionFailed" | "ignoreOfflineDeletionLimit">;
 
 export type VaultScanResult = (typeof VaultScanResults)[keyof typeof VaultScanResults];
 
