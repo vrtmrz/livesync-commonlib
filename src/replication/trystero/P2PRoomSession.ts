@@ -1,3 +1,4 @@
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 import type { ReplicatorHostEnv } from "./types";
 import { TrysteroReplicator } from "./TrysteroReplicator";
 import { P2PHost } from "./TrysteroReplicatorP2PServer";
@@ -28,6 +29,7 @@ export class P2PRoomSession implements P2PFiniteOperationOwner {
     private readonly activeFiniteOperations = new Set<ActiveFiniteOperation>();
     private readonly detachPeerHandlers: () => void;
     private acceptingOperations = true;
+    private retired = false;
     private retirement?: Promise<void>;
 
     constructor(env: ReplicatorHostEnv) {
@@ -87,25 +89,36 @@ export class P2PRoomSession implements P2PFiniteOperationOwner {
 
     /** Fence this session, settle its current operations, and release its room. */
     retire(reason: unknown = new Error("P2P room session retired.")): Promise<void> {
-        this.retirement ??= (async () => {
-            this.acceptingOperations = false;
-            this.detachPeerHandlers();
-            if (!this.sessionController.signal.aborted) {
-                this.sessionController.abort(reason);
-            }
-            this.cancelActiveTransfers(reason);
-            await Promise.allSettled(
-                [...this.activeFiniteOperations]
-                    .map((operation) => operation.settlement)
-                    .filter((settlement): settlement is Promise<unknown> => settlement !== undefined)
-            );
-            this.replicator.disableBroadcastChanges();
-            await this.replicator.dispose();
-        })().catch((error: unknown) => {
+        if (this.retirement) {
+            return this.retirement;
+        }
+        if (this.retired) {
+            return Promise.resolve();
+        }
+        // Publish the shared promise before abort listeners can request retirement again.
+        const retirement = promiseWithResolvers<void>();
+        this.retirement = retirement.promise.finally(() => {
             this.retirement = undefined;
-            throw error;
         });
+        void this.performRetire(reason).then(retirement.resolve, retirement.reject);
         return this.retirement;
+    }
+
+    private async performRetire(reason: unknown): Promise<void> {
+        this.acceptingOperations = false;
+        this.detachPeerHandlers();
+        if (!this.sessionController.signal.aborted) {
+            this.sessionController.abort(reason);
+        }
+        this.cancelActiveTransfers(reason);
+        await Promise.allSettled(
+            [...this.activeFiniteOperations]
+                .map((operation) => operation.settlement)
+                .filter((settlement): settlement is Promise<unknown> => settlement !== undefined)
+        );
+        this.replicator.disableBroadcastChanges();
+        await this.replicator.dispose();
+        this.retired = true;
     }
 
     private linkOperationController(controller: AbortController, callerSignal?: AbortSignal): () => void {

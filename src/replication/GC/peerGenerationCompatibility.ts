@@ -13,18 +13,27 @@ const GC_POSITION_REFUSAL =
     "Please synchronise with the configured CouchDB remote before using P2P synchronisation so that Chunk safety can be verified.";
 
 function isSettledPosition(position: unknown): position is PeerGCPosition | null {
-    return (
-        position === null ||
-        (typeof position === "object" &&
-            !Array.isArray(position) &&
-            "remoteId" in position &&
-            typeof position.remoteId === "string" &&
-            position.remoteId !== "" &&
-            "lastAppliedGC" in position &&
-            isGCGeneration(position.lastAppliedGC) &&
-            position.lastAppliedGC > 0 &&
-            !("applyingGeneration" in position))
-    );
+    // A peer without a GC checkpoint sends the neutral token.
+    if (position === null) {
+        return true;
+    }
+    // A checkpoint must be a record with the expected fields.
+    if (typeof position !== "object" || Array.isArray(position)) {
+        return false;
+    }
+    // Generations can only be compared within the same remote.
+    if (!("remoteId" in position) || typeof position.remoteId !== "string" || position.remoteId === "") {
+        return false;
+    }
+    // Generation zero has no completed collection and uses the neutral token.
+    if (!("lastAppliedGC" in position) || !isGCGeneration(position.lastAppliedGC) || position.lastAppliedGC === 0) {
+        return false;
+    }
+    // A pending generation means the peer has yet to finish applying the collection.
+    if ("applyingGeneration" in position) {
+        return false;
+    }
+    return true;
 }
 
 function assertPeerGCPositionsMatch(local: PeerGCPosition | null, peer: unknown): void {

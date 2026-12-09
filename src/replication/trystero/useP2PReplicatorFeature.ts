@@ -141,7 +141,7 @@ export function useP2PReplicatorFeature(
     );
 
     const activeReplicator: UseP2PReplicatorResult = { replicator, ...views };
-    addP2PEventHandlers(lifecycle, host.services.context.events, (...args) => host.services.API.addLog(...args));
+    addP2PEventHandlers(lifecycle, host.services.context.events);
 
     const { suspendPeerTransport } = host.services.replication;
     const handlerLifetime = new AbortController();

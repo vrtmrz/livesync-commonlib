@@ -70,26 +70,18 @@ async function finishRoomCleanup(
 
 type HostedDatabaseBinding = {
     readonly database: HostingDB;
-    stop(): Promise<void>;
+    stop(): void;
 };
 
-function createHostedDatabaseBinding(
-    env: ReplicatorHostEnv,
-    reportCleanupFailure: (error: unknown) => void
-): HostedDatabaseBinding {
+function createHostedDatabaseBinding(env: ReplicatorHostEnv): HostedDatabaseBinding {
     const source = env.db;
     const guarded = createWriteGuardedDatabase(source, (work) => withPhysicalDatabaseWrite(source, work));
     const database = createHostingDB({ ...env, db: guarded.database });
-    let stopped = false;
     return {
         database,
-        async stop() {
-            if (stopped) return;
-            await finishRoomCleanup(
-                [() => guarded.stop(), () => database._stopHosting()],
-                reportCleanupFailure
-            );
-            stopped = true;
+        stop() {
+            guarded.stop();
+            database._stopHosting();
         },
     };
 }
@@ -111,6 +103,7 @@ export type P2PServerInfo = {
     diag: DiagRTCStats;
 };
 
+/** Peer callbacks bound to one room session rather than the global event hub. */
 export interface P2PSessionPeerHandlers {
     onAdvertisement(peer: Advertisement): void | Promise<void>;
     onPeerLeft(peerId: string): void;
@@ -254,9 +247,7 @@ export class TrysteroReplicatorP2PServer {
         this._serverPeerId = _serverPeerId;
         this.createRoom = options.createRoom ?? joinRoom;
         this._platformUnloadCleanup = this._env.events.onEvent(EVENT_PLATFORM_UNLOADED, () => {
-            void this.shutdown().catch((error: unknown) => {
-                this.logTransportError(error);
-            });
+            void this.shutdown().catch(() => {});
         });
         // The existing namespace contains boolean peer decisions; the host store also serves other data.
         this.acceptedPeers = new StoredMapLike<boolean>(
@@ -265,6 +256,7 @@ export class TrysteroReplicatorP2PServer {
         );
     }
 
+    /** Attach callbacks owned by the current room session and return their disposer. */
     setSessionPeerHandlers(handlers: P2PSessionPeerHandlers): () => void {
         this._sessionPeerHandlers = handlers;
         return () => {
@@ -273,10 +265,12 @@ export class TrysteroReplicatorP2PServer {
             }
         };
     }
+    /** Persist or retain a session decision, then await the existing status notification. */
     async makeDecision(decision: AcceptanceDecision) {
         await this.peerAdmission.makeDecision(decision);
     }
 
+    /** Revoke both decision scopes before awaiting the existing status notification. */
     async revokeDecision(decision: RevokeAcceptanceDecision) {
         await this.peerAdmission.revokeDecision(decision);
     }
@@ -511,8 +505,8 @@ export class TrysteroReplicatorP2PServer {
             Logger(this._env.translate("P2P.NotEnabled"), LOG_LEVEL_NOTICE);
             return;
         }
-        await this.hostingDB?.stop();
-        this.hostingDB = createHostedDatabaseBinding(this._env, (error) => this.logTransportError(error));
+        this.hostingDB?.stop();
+        this.hostingDB = createHostedDatabaseBinding(this._env);
         this._bindingObjects = [...bindings, this.hostingDB.database];
         this._bindingObjects.forEach((b) => {
             this.serveObject(b);
@@ -661,6 +655,8 @@ export class TrysteroReplicatorP2PServer {
                     this.clients.delete(peerId);
                 }),
                 () => this.closeRpcRoom(),
+                // Trystero owns the underlying WebRTC peer and may share it across rooms.
+                // Leaving the room detaches this room's RPC and advertisement bindings safely.
                 () => this.ensureLeaved(),
                 () => {
                     this._activeRoomId = "";

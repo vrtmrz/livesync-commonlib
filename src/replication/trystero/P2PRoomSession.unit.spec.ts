@@ -77,11 +77,15 @@ describe("P2PRoomSession finite-operation ownership", () => {
         });
 
         const retirement = session.retire();
+        expect(session.retire()).toBe(retirement);
         await operationSettled.promise;
         expect(close).not.toHaveBeenCalled();
         await operation;
         await retirement;
 
+        const alreadyRetired = session.retire();
+        expect(alreadyRetired).not.toBe(retirement);
+        await alreadyRetired;
         expect(close).toHaveBeenCalledOnce();
         expect(dispose).toHaveBeenCalledOnce();
         await expect(session.runFiniteOperation(() => undefined)).rejects.toThrow("retiring");

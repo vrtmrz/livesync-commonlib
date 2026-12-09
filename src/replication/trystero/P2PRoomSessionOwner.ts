@@ -76,7 +76,9 @@ export type P2PPersistentRoomDemand = "explicit" | "automatic" | "rebuild-contin
  * they do not own its construction, replacement, or retirement.
  */
 export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
-    private transport?: { session: P2PRoomSession; binding?: P2PRoomSessionBinding };
+    private current?: P2PRoomSession;
+    private activeBinding?: P2PRoomSessionBinding;
+    private pendingRetirement?: P2PRoomSession;
     private lifecycleOperation: Promise<void> = Promise.resolve();
     private readonly persistentDemands = new Set<P2PPersistentRoomDemand>();
     private readonly finiteDemands = new Set<symbol>();
@@ -94,7 +96,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     ) {}
 
     get currentSession(): P2PRoomSession | undefined {
-        return this.transport?.binding ? this.transport.session : undefined;
+        return this.current;
     }
 
     get isConnected(): boolean {
@@ -102,7 +104,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     }
 
     cancelActiveTransfers(): void {
-        this.transport?.session.cancelActiveTransfers();
+        (this.current ?? this.pendingRetirement)?.cancelActiveTransfers();
     }
 
     /** Retire automatic baseline history owned by the previous app lifecycle. */
@@ -151,7 +153,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
             if (!this.finiteDemands.has(demand)) {
                 throw new Error("The P2P room demand was retired before the operation started.");
             }
-            const session = this.transport?.session;
+            const session = this.current;
             if (!session?.host.isServing) {
                 throw new Error("The P2P room could not be opened for the finite operation.");
             }
@@ -176,8 +178,8 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
             return Promise.reject(error);
         }
         return this.enqueueLifecycleOperation(async () => {
-            const current = this.transport?.session;
-            const activeBinding = this.transport?.binding;
+            const current = this.current;
+            const activeBinding = this.activeBinding;
             if (current?.host.isServing && activeBinding) {
                 if (activeP2PRelayBindingCovers(activeBinding.settings, trialSettings)) {
                     return { status: "observed-active" };
@@ -187,7 +189,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                     reason: ACTIVE_P2P_RELAY_BINDING_CONFLICT,
                 };
             }
-            if (current) {
+            if (current || this.pendingRetirement) {
                 await this.closeTransport();
             }
             return {
@@ -214,14 +216,14 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
             const published = this.currentSession;
             if (
                 published?.host.isServing &&
-                this.bindingsMatch(this.transport?.binding, binding) &&
-                this.connectionSettingsRemainUsable(this.transport?.binding?.settings)
+                this.bindingsMatch(this.activeBinding, binding) &&
+                this.connectionSettingsRemainUsable(this.activeBinding?.settings)
             ) {
                 this.reconcileCurrentSessionPolicy(published);
                 Logger("P2P replicator is already open.");
                 return;
             }
-            if (this.transport) {
+            if (this.current || this.pendingRetirement) {
                 await this.closeTransport();
             }
 
@@ -258,16 +260,16 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                     });
                     return;
                 }
-                this.transport = { session: candidate, binding: connectionBinding };
+                this.current = candidate;
+                this.activeBinding = connectionBinding;
                 this.reconcileCurrentSessionPolicy(candidate);
                 this.reportDiagnostic({ category: "relay", code: "room-opened", reason: "relay-details-unobserved" });
             } catch (error) {
                 this.diagnosticGeneration += 1;
-                this.transport = undefined;
+                this.current = undefined;
+                this.activeBinding = undefined;
                 await candidate?.retire(error).catch((retirementError: unknown) => {
-                    if (candidate) {
-                        this.transport = { session: candidate };
-                    }
+                    this.pendingRetirement = candidate;
                     if (hasManagedP2PTurnConfiguration(binding.settings)) {
                         Logger("The managed P2P room could not be retired cleanly.", LOG_LEVEL_VERBOSE);
                     } else {
@@ -345,19 +347,21 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     }
 
     private async closeTransport(): Promise<void> {
-        const transport = this.transport;
-        if (transport) {
-            transport.binding = undefined;
-            const { session } = transport;
-            this.diagnosticGeneration += 1;
-            try {
-                await session.retire();
-                this.transport = undefined;
-                this.reportDiagnostic({ category: "relay", code: "room-closed", reason: "relay-details-unobserved" });
-            } catch (error) {
-                this.reportDiagnostic({ category: "relay", code: "room-close-failed", reason: "transport-error" });
-                throw error;
-            }
+        const session = this.current ?? this.pendingRetirement;
+        if (!session) {
+            return;
+        }
+        this.current = undefined;
+        this.activeBinding = undefined;
+        this.pendingRetirement = session;
+        this.diagnosticGeneration += 1;
+        try {
+            await session.retire();
+            this.pendingRetirement = undefined;
+            this.reportDiagnostic({ category: "relay", code: "room-closed", reason: "relay-details-unobserved" });
+        } catch (error) {
+            this.reportDiagnostic({ category: "relay", code: "room-close-failed", reason: "transport-error" });
+            throw error;
         }
     }
 

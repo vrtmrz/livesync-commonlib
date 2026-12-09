@@ -19,7 +19,7 @@ export type {
 } from "./replicationTypes";
 import { createConfigurationExchange } from "./TrysteroReplicator/configurationExchange";
 import { createPeerAgreement, type PeerAgreement, type PeerTweakSettings } from "./TrysteroReplicator/peerAgreement";
-import { NOOP_PEER_COMPATIBILITY_POLICY } from "./peerCompatibility.ts";
+import { NOOP_PEER_COMPATIBILITY_POLICY, type PeerCompatibilityToken } from "./peerCompatibility.ts";
 import { RpcError } from "@lib/rpc";
 import { isObjectDifferent } from "octagonal-wheels/object";
 import { createChangeRelay, type ChangeRelay } from "./TrysteroReplicator/changeRelay";
@@ -29,6 +29,7 @@ import type PouchDB from "pouchdb-core";
 import { type EntryDoc, type ObsidianLiveSyncSettings } from "@lib/common/types";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE, Logger, type LOG_LEVEL } from "octagonal-wheels/common/logger";
 import { replicateShim, type ProgressInfo } from "@lib/pouchdb/ReplicatorShim";
+import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import type { Confirm } from "@lib/interfaces/Confirm";
 import { resolveCurrentP2PSettings, type Advertisement, type ReplicatorHostEnv } from "./types";
 import { skipIfDuplicated } from "octagonal-wheels/concurrency/lock_v2";
@@ -44,6 +45,12 @@ import { P2PAutomationCoordinator } from "./P2PAutomationCoordinator";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import { assertDatabasePathIdentity } from "@lib/pouchdb/pathIdentityCompatibility.ts";
 import { toP2PReplicationWireResult, toP2PWireError, type P2PReplicationWireResult } from "./P2PReplicationWire";
+
+function isMissingPeerCompatibilityRpc(error: unknown): boolean {
+    return error instanceof RpcError &&
+        error.code === "REMOTE_ERROR" &&
+        error.message === "Method not found: legacy/checkPeerCompatibility";
+}
 
 export type P2PReplicatorStatus = {
     isBroadcasting: boolean;
@@ -259,6 +266,10 @@ export class TrysteroReplicator {
     get currentSettings() {
         return resolveCurrentP2PSettings(this._env);
     }
+    private get log(): LogFunction {
+        return this._env.log ?? Logger;
+    }
+
     get db(): PouchDB.Database<EntryDoc> {
         return this._env.db;
     }
@@ -493,8 +504,7 @@ export class TrysteroReplicator {
                 try {
                     return await this.peerCompatibility.verifyCompatibility(this.db, peerToken);
                 } catch (error) {
-                    const log = this._env.log ?? Logger;
-                    log(error, LOG_LEVEL_NOTICE);
+                    this.log(error, LOG_LEVEL_NOTICE);
                     throw error;
                 }
             },
@@ -562,8 +572,7 @@ export class TrysteroReplicator {
             try {
                 await this.peerCompatibility.verifyCompatibility(this.db, null);
             } catch (error) {
-                const log = this._env.log ?? Logger;
-                log(error, LOG_LEVEL_NOTICE);
+                this.log(error, LOG_LEVEL_NOTICE);
                 return false;
             }
         } else if (compatibilityMarker !== null) {
@@ -582,27 +591,30 @@ export class TrysteroReplicator {
         const database = this.db;
         const localToken = await policy.readToken(database);
         throwIfAborted(signal);
-        let peerToken: unknown;
-        try {
-            peerToken = await connection.invokeRemoteObjectFunction<
-                ReturnType<typeof this.getCommands>,
-                "checkPeerCompatibility"
-            >("checkPeerCompatibility", [localToken], 5000, signal);
-        } catch (error) {
-            if (
-                !(error instanceof RpcError) ||
-                error.code !== "REMOTE_ERROR" ||
-                error.message !== "Method not found: legacy/checkPeerCompatibility"
-            ) {
-                throw error;
-            }
-            peerToken = null;
-        }
+        const peerToken = await this.requestPeerCompatibilityToken(connection, localToken, signal);
         throwIfAborted(signal);
         const verifiedLocalToken = await policy.verifyCompatibility(this.db, peerToken);
         throwIfAborted(signal);
         if (database !== this.db || isObjectDifferent(localToken, verifiedLocalToken)) {
             throw new Error("The local database changed during P2P admission.");
+        }
+    }
+
+    private async requestPeerCompatibilityToken(
+        connection: ReturnType<P2PHost["getConnection"]>,
+        localToken: PeerCompatibilityToken,
+        signal?: AbortSignal
+    ): Promise<PeerCompatibilityToken> {
+        try {
+            return await connection.invokeRemoteObjectFunction<
+                ReturnType<typeof this.getCommands>,
+                "checkPeerCompatibility"
+            >("checkPeerCompatibility", [localToken], 5000, signal);
+        } catch (error) {
+            if (isMissingPeerCompatibilityRpc(error)) {
+                return null;
+            }
+            throw error;
         }
     }
 

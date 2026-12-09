@@ -90,7 +90,7 @@ function createServiceHarness() {
             },
         },
     } as any);
-    addP2PEventHandlers(service.lifecycle, context.events, vi.fn());
+    addP2PEventHandlers(service.lifecycle, context.events);
     return {
         context,
         compatibilityReplicator: service.compatibilityReplicator,
