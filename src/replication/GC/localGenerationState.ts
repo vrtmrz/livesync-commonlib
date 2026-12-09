@@ -41,7 +41,7 @@ export function isGCConfirmedSequence(value: unknown): value is string | number 
     if (typeof value === "number") {
         return isGCGeneration(value);
     }
-    return typeof value === "string" && isNonEmptyString(value) && value !== "now" && value !== "latest";
+    return isNonEmptyString(value) && value !== "now" && value !== "latest";
 }
 
 /** Treat applied generations and interrupted runs as durable remote bindings. */
@@ -54,7 +54,7 @@ export function isLocalGCPositionBound(position: LocalGCPosition | undefined): b
 
 /** Reject an absent or empty component of a stored database identity. */
 function isIdentityPart(value: unknown): value is string {
-    return typeof value === "string" && isNonEmptyString(value);
+    return isNonEmptyString(value);
 }
 
 /** Validate the ownership marker used to recover an interrupted collection. */

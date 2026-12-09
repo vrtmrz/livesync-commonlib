@@ -271,41 +271,51 @@ export class LayeredChunkManager {
         return false;
     }
 
-    // Event handlers
-    private onChunkArrived(doc: EntryLeaf): void {
+    private dispatchAllReadLayers(action: (layer: IReadLayer) => void): void {
         for (const layer of this.readLayers) {
-            layer.onChunkArrived?.(doc);
+            action(layer);
         }
     }
 
+    // Event handlers
+    private onChunkArrived(doc: EntryLeaf): void {
+        this.dispatchAllReadLayers((layer) => layer.onChunkArrived?.(doc));
+    }
+
     private onChunkDeleted(id: DocumentID): void {
-        for (const layer of this.readLayers) {
-            layer.onChunkDeleted?.(id);
-        }
+        this.dispatchAllReadLayers((layer) => layer.onChunkDeleted?.(id));
     }
 
     protected onChunkArrivedHandler = (doc: EntryLeaf) => {
         if (isTombstoneRevision(doc)) {
-            this.onChunkDeleted(doc._id);
-        } else {
-            this.onChunkArrived(doc);
+            return this.onChunkDeleted(doc._id);
         }
+        return this.onChunkArrived(doc);
     };
 
+    private isDeletedChange(change: PouchDB.Core.ChangesResponseChange<EntryDoc>): boolean {
+        return change.deleted === true || (change.doc !== undefined && isTombstoneRevision(change.doc));
+    }
+
+    private getDeletedChunkId(
+        change: PouchDB.Core.ChangesResponseChange<EntryDoc>,
+        chunk: EntryLeaf | undefined
+    ): DocumentID | undefined {
+        const id = change.doc?._id ?? change.id;
+        return chunk?._id ?? (isChunkDocumentId(id) ? id : undefined);
+    }
+
     private onChange(change: PouchDB.Core.ChangesResponseChange<EntryDoc>): void {
-        const doc = change.doc;
-        const id = doc?._id ?? change.id;
-        const leafId = doc?.type === "leaf" ? doc._id : undefined;
-        const deleted = change.deleted === true || (doc !== undefined && isTombstoneRevision(doc));
-        if (deleted) {
-            const deletedId = leafId ?? (isChunkDocumentId(id) ? id : undefined);
-            if (deletedId) {
-                this.onChunkDeleted(deletedId);
+        const chunk = this.isChunkDoc(change.doc) ? change.doc : undefined;
+        if (this.isDeletedChange(change)) {
+            const id = this.getDeletedChunkId(change, chunk);
+            if (id) {
+                return this.onChunkDeleted(id);
             }
             return;
         }
-        if (doc?.type === "leaf") {
-            this.onChunkArrived(doc);
+        if (chunk) {
+            return this.onChunkArrived(chunk);
         }
     }
     protected onChangeHandler = this.onChange.bind(this);

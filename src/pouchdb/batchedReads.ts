@@ -3,6 +3,10 @@ import type PouchDB from "pouchdb-core";
 
 const DOCUMENT_READ_BATCH_SIZE = 100;
 
+type AllDocsKeyRows<T extends object> = PouchDB.Core.AllDocsWithKeysResponse<T>["rows"];
+type AllDocsRangeRows<T extends object> = PouchDB.Core.AllDocsResponse<T>["rows"];
+type AllDocsRangeRow<T extends object> = AllDocsRangeRows<T>[number];
+
 /**
  * Yield consecutive batches without changing key order.
  * @param keys - The source keys.
@@ -25,8 +29,8 @@ export async function readBatchedDocumentRows<T extends object>(
     database: Pick<PouchDB.Database, "allDocs">,
     keys: readonly string[],
     options: { conflicts?: boolean } = {}
-): Promise<PouchDB.Core.AllDocsWithKeysResponse<T>["rows"]> {
-    const rows: PouchDB.Core.AllDocsWithKeysResponse<T>["rows"] = [];
+): Promise<AllDocsKeyRows<T>> {
+    const rows: AllDocsKeyRows<T> = [];
     for (const batch of documentReadBatches(keys)) {
         const result = await database.allDocs<T>({ keys: batch, include_docs: true, ...options });
         rows.push(...result.rows);
@@ -48,7 +52,7 @@ export async function* iterateAllDocsPages<T extends object>(
     database: Pick<PouchDB.Database, "allDocs">,
     options: AllDocsPageOptions,
     signal: AbortSignal
-): AsyncGenerator<PouchDB.Core.AllDocsResponse<T>["rows"]> {
+): AsyncGenerator<AllDocsRangeRows<T>> {
     const { limit } = options;
     if (!Number.isSafeInteger(limit) || limit <= 0 || options.descending) {
         throw new RangeError("An ascending scan requires a positive page size.");
@@ -57,7 +61,9 @@ export async function* iterateAllDocsPages<T extends object>(
     let skip = options.skip ?? 0;
     while (!signal.aborted) {
         const { rows } = await database.allDocs<T>({ ...options, startkey, skip });
-        throwIfAborted(signal);
+        if (signal.aborted) {
+            break;
+        }
         const last = rows[rows.length - 1];
         if (!last) {
             return;
@@ -84,7 +90,7 @@ export async function* iterateAllDocsRows<T extends object>(
     database: Pick<PouchDB.Database, "allDocs">,
     options: AllDocsPageOptions,
     signal: AbortSignal
-): AsyncGenerator<PouchDB.Core.AllDocsResponse<T>["rows"][number]> {
+): AsyncGenerator<AllDocsRangeRow<T>> {
     for await (const page of iterateAllDocsPages<T>(database, options, signal)) {
         for (const row of page) {
             throwIfAborted(signal);

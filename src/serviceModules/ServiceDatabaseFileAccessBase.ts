@@ -713,7 +713,9 @@ export class ServiceDatabaseFileAccessBase
         }
         const opt = rev ? { rev: rev } : undefined;
         const ret = await this.database.localDatabase.deleteDBEntry(fullPath, opt);
-        this.events.emitEvent(EVENT_FILE_SAVED);
+        if (ret) {
+            this.events.emitEvent(EVENT_FILE_SAVED);
+        }
         return ret;
     }
 }

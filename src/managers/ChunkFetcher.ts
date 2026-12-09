@@ -561,9 +561,7 @@ export class ChunkFetcher {
     ): Promise<void> {
         try {
             await withPhysicalDatabaseWrite(this.chunkManager.database, async () => {
-                if (this.abort.signal.aborted) {
-                    return;
-                }
+                if (this.destroyed) return;
                 if (this.options.source) {
                     await this.options.source.storeChunks(chunks);
                 } else {

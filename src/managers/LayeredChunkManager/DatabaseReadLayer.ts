@@ -6,12 +6,14 @@ import type { IReadLayer } from "./ChunkLayerInterfaces";
 import type { ChunkReadOptions } from "./types.ts";
 
 type ChunkReadRow = PouchDB.Core.AllDocsWithKeysResponse<EntryDoc>["rows"][number];
+type ChunkDocumentRow = Extract<ChunkReadRow, { value: unknown }>;
+
+function isDocumentRow(row: ChunkReadRow): row is ChunkDocumentRow {
+    return "value" in row;
+}
 
 /** A stored tombstone is definitive even when the adapter omits its body. */
-function isDeletedChunkRow(row: ChunkReadRow): boolean {
-    if (!("value" in row)) {
-        return false;
-    }
+function isDeletedDocumentRow(row: ChunkDocumentRow): boolean {
     if (row.value.deleted) {
         return true;
     }
@@ -87,20 +89,22 @@ export class DatabaseReadLayer implements IReadLayer {
         }
 
         for (const row of results.rows) {
-            if (isDeletedChunkRow(row)) {
-                continue;
-            }
-            if ("doc" in row && row.doc && this.isChunkDoc(row.doc)) {
-                const chunk = row.doc;
-                resultMap.set(chunk._id, chunk);
-            } else if (!this.isMissingError(row)) {
-                throw new ContentReadError({ documentId: row.key as DocumentID, resources: [], cause: row });
-            } else {
+            if (isDocumentRow(row)) {
+                if (isDeletedDocumentRow(row)) {
+                    continue;
+                }
+                if (row.doc && this.isChunkDoc(row.doc)) {
+                    resultMap.set(row.doc._id, row.doc);
+                    continue;
+                }
+            } else if (this.isMissingError(row)) {
                 const idFromRow = typeof row.key === "string" ? (row.key as DocumentID) : undefined;
                 if (idFromRow) {
                     remainingIds.push(idFromRow);
                 }
+                continue;
             }
+            throw new ContentReadError({ documentId: row.key as DocumentID, resources: [], cause: row });
         }
 
         // If all chunks were found, return immediately

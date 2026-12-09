@@ -51,10 +51,17 @@ const INVALID_RUN = "The CouchDB Coordinated GC control document has an invalid 
 
 /** Check both identifiers of a member read from a control document. */
 export function isGCDeviceIdentity(value: unknown): value is GCDeviceIdentity {
-    if (typeof value !== "object" || value === null) return false;
+    if (typeof value !== "object" || value === null) {
+        return false;
+    }
     // Members must identify a device and a specific incarnation of its local database.
-    if (!("deviceId" in value) || typeof value.deviceId !== "string" || !isNonEmptyString(value.deviceId)) return false;
-    return "databaseId" in value && typeof value.databaseId === "string" && isNonEmptyString(value.databaseId);
+    if (!("deviceId" in value) || !isNonEmptyString(value.deviceId)) {
+        return false;
+    }
+    if (!("databaseId" in value) || !isNonEmptyString(value.databaseId)) {
+        return false;
+    }
+    return true;
 }
 
 /** Membership identifies a device and one physical database together. */
@@ -70,7 +77,7 @@ export function isEnrolledMember(control: Pick<GCControlBase, "members">, member
 /** Validate the fields shared by every control state. */
 function hasControlSchema(doc: Record<string, unknown>): doc is Record<string, unknown> & GCControlBase {
     // Do not use an unrelated document or a snapshot with no revision for admission.
-    if (!isGCControlDocument(doc) || typeof doc._rev !== "string" || !isNonEmptyString(doc._rev)) return false;
+    if (!isGCControlDocument(doc) || !isNonEmptyString(doc._rev)) return false;
     if (!isGCGeneration(doc.completedGeneration)) return false;
     return Array.isArray(doc.members) && doc.members.every(isGCDeviceIdentity);
 }
@@ -78,7 +85,7 @@ function hasControlSchema(doc: Record<string, unknown>): doc is Record<string, u
 /** Check the fields only required while a collection owns the remote. */
 function hasRunSchema(doc: Record<string, unknown> & GCControlBase): doc is Record<string, unknown> & GCRunControlBase {
     return isGCDeviceIdentity(doc.owner)
-        && typeof doc.runId === "string" && isNonEmptyString(doc.runId)
+        && isNonEmptyString(doc.runId)
         && isGCGeneration(doc.targetGeneration);
 }
 

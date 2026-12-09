@@ -30,7 +30,7 @@ import { tryGetFilePath } from "@lib/common/utils.doc";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
-import { SYSTEM_DOCUMENT_ID_PREFIX } from "@lib/common/pathNamespace.ts";
+import { splitPathNamespace, SYSTEM_DOCUMENT_ID_PREFIX } from "@lib/common/pathNamespace.ts";
 import { stripAllPrefixes } from "@lib/string_and_binary/path";
 import { ICHeader, ICXHeader, PSCHeader } from "@lib/common/models/fileaccess.const";
 import type { GeneratedChunk } from "@lib/pouchdb/LiveSyncLocalDB";
@@ -40,11 +40,8 @@ import { isOutOfBandCancellableIterator } from "@lib/worker/outOfBandCancelItera
 
 const MAX_WRITE_SIZE = 2_048_000; // Buffered chunk data in UTF-16 code units.
 
-function assertNotSystemDocumentPath(path: string): void {
-    const normalisedPath = path.toLowerCase();
-    if (normalisedPath.startsWith(SYSTEM_DOCUMENT_ID_PREFIX)) {
-        throw new Error("The " + SYSTEM_DOCUMENT_ID_PREFIX + " prefix is reserved for system documents.");
-    }
+function isSystemDocumentPath(path: string): boolean {
+    return path.toLowerCase().startsWith(SYSTEM_DOCUMENT_ID_PREFIX);
 }
 
 type Managers = {
@@ -334,20 +331,23 @@ async function putDBEntryInternal(
     revisionTarget: PutDBEntryRevisionTarget
 ) {
     const { localDatabase, readScope, chunkManager, splitter, log = Logger } = managers;
-    assertNotSystemDocumentPath(stripAllPrefixes(note.path));
-    assertNotSystemDocumentPath(note._id);
+    const sourcePath = stripAllPrefixes(note.path);
 
-    //safety valve
+    // Safety valve.
+    if (isSystemDocumentPath(sourcePath) || isSystemDocumentPath(note._id)) {
+        log(`File skipped:${sourcePath}`, LOG_LEVEL_VERBOSE);
+        return false;
+    }
+
     const filename = host.services.path.id2path(note._id, note);
     const dispFilename = stripAllPrefixes(filename);
-
-    //prepare eden
-    if (!note.eden) note.eden = {};
-
     if (!isTargetFile(host, filename)) {
         log(`File skipped:${dispFilename}`, LOG_LEVEL_VERBOSE);
         return false;
     }
+
+    //prepare eden
+    if (!note.eden) note.eden = {};
 
     // Set datatype again for modified datatype.
     const data = note.data instanceof Blob ? note.data : createTextBlob(note.data);
@@ -445,6 +445,10 @@ export function isTargetFile(
     filenameSrc: string,
     internalFileEvent = false
 ) {
+    const [, sourcePath] = splitPathNamespace(filenameSrc);
+    if (isSystemDocumentPath(sourcePath)) {
+        return false;
+    }
     const settings = host.services.setting.currentSettings();
     const isInternalFile = filenameSrc.startsWith(ICHeader);
     const file = isInternalFile ? filenameSrc.substring(ICHeader.length) : filenameSrc;
@@ -867,12 +871,13 @@ export async function deleteDBEntryByPath(
 ): Promise<boolean> {
     const { localDatabase, readScope } = managers;
     const log = managers.log ?? Logger;
-    assertNotSystemDocumentPath(stripAllPrefixes(path));
     if (!isTargetFile(host, path)) {
         return false;
     }
     const id = await host.services.path.path2id(path);
-    assertNotSystemDocumentPath(id);
+    if (isSystemDocumentPath(id)) {
+        return false;
+    }
     try {
         return (
             (await serialized("file:" + path, async () => {
@@ -935,12 +940,13 @@ export async function storeDeletionByPathAtRevision(
 ): Promise<PouchDB.Core.Response | false> {
     const { localDatabase, readScope } = managers;
     const log = managers.log ?? Logger;
-    assertNotSystemDocumentPath(stripAllPrefixes(path));
     if (!isTargetFile(host, path)) {
         return false;
     }
     const id = await host.services.path.path2id(path);
-    assertNotSystemDocumentPath(id);
+    if (isSystemDocumentPath(id)) {
+        return false;
+    }
     try {
         return (
             (await serialized("file:" + path, async () => {

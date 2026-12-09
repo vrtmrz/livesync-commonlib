@@ -8,7 +8,7 @@ import { createServiceContext } from "@lib/services/base/ServiceBase";
 import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
 import { LiveSyncLocalDB } from "./LiveSyncLocalDB";
 import { withExclusivePhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
-import { DatabaseResetVetoError, LiveSyncError } from "@lib/common/LSError.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { assertLocalGCResetAllowed, LOCAL_GC_POSITION_ID } from "@lib/replication/GC/localGenerationState.ts";
 
 const allowReset = async () => true;
@@ -72,23 +72,32 @@ function subjectFor(database: PouchDB.Database<EntryDoc>): LiveSyncLocalDB {
     return subject;
 }
 
-it("rejects a non-local raw document before calling the database adapter", () => {
-    const put = vi.fn();
-    const subject = subjectFor({ put } as unknown as PouchDB.Database<EntryDoc>);
-
-    expect(() => subject.putLocalRaw({ _id: "replicated" })).toThrow(LiveSyncError);
-    expect(put).not.toHaveBeenCalled();
-});
-
-it("writes local control documents without waiting for a replicated write turn", async () => {
-    const put = vi.fn().mockResolvedValue({ ok: true });
+it("passes a raw document and options directly to the adapter for putRawUnguarded", async () => {
+    const result = { ok: true, id: "raw", rev: "1-test" };
+    const put = vi.fn().mockResolvedValue(result);
     const subject = subjectFor({ put } as unknown as PouchDB.Database<EntryDoc>);
     const withWrite = vi.spyOn(subject, "withDatabaseWrite");
-    const document = chunk("_local/sync-parameters", "test");
+    const document = { _id: "raw", payload: "test" };
+    const options: PouchDB.Core.PutOptions = { force: true };
 
-    await expect(subject.putRaw(document)).resolves.toMatchObject({ ok: true });
-    expect(put).toHaveBeenCalledWith(document, {});
+    await expect(subject.putRawUnguarded(document, options)).resolves.toBe(result);
+    expect(put).toHaveBeenCalledWith(document, options);
     expect(withWrite).not.toHaveBeenCalled();
+});
+
+it.each(["h:chunk", "_local/sync-parameters"])("takes a shared write turn for putRaw with %s", async (id) => {
+    const database = new PouchDB<EntryDoc>(`raw-write-${++databaseSequence}`, { adapter: "memory" });
+    const subject = subjectFor(database);
+    const withWrite = vi.spyOn(subject, "withDatabaseWrite");
+    const document = chunk(id, "test");
+
+    try {
+        await expect(subject.putRaw(document)).resolves.toMatchObject({ ok: true, id });
+        expect(withWrite).toHaveBeenCalledTimes(1);
+        await expect(database.get(id)).resolves.toMatchObject(document);
+    } finally {
+        await database.destroy();
+    }
 });
 
 describe("LiveSyncLocalDB.allChunks", () => {

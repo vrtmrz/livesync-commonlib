@@ -49,6 +49,7 @@ import { createTextBlob, isDocContentSame } from "@lib/common/utils";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import type { WriteResult } from "@lib/managers/LayeredChunkManager/types";
 import { ICHeader, ICXHeader, PSCHeader } from "@lib/common/models/fileaccess.const";
+import { id2path_base } from "@lib/string_and_binary/path";
 import { EntryManager } from "./EntryManager";
 import { ConflictManager } from "@lib/managers/ConflictManager";
 import { stopGeneratorOnReturn } from "@lib/worker/workerPushStreamProtocol.ts";
@@ -289,7 +290,7 @@ describe("EntryManagerImpls", () => {
             expect(result).toBe(true);
         });
 
-        it.each(["test:invalid.md", "Folder/Poem: Example.md", "Folder/A:B:C.md"])(
+        it.each(["test:invalid.md", "Folder/Poem: Example.md", "Folder/A:B:C.md", "sys:note.md"])(
             "accepts an ordinary colon path: %s",
             (path) => {
                 const host = createHost(mockSettingService);
@@ -312,6 +313,13 @@ describe("EntryManagerImpls", () => {
             "keeps document IDs outside file selection: %s",
             (id) => {
                 expect(isTargetFile(createHost(mockSettingService), id)).toBe(false);
+            }
+        );
+
+        it.each(["/SYS:x", "i:/sys:x", "ix:/SYS:x", "ps:/sys:x"])(
+            "keeps system document paths outside file selection: %s",
+            (path) => {
+                expect(isTargetFile(createHost(mockSettingService), path)).toBe(false);
             }
         );
 
@@ -733,6 +741,7 @@ describe("EntryManagerImpls", () => {
         it.each([
             { id: "/SYS:gc:control-v1", path: "ordinary-id.md" },
             { id: "ordinary-id.md", path: "/SYS:gc:control-v1" },
+            { id: "ordinary-id.md", path: "i:/sys:gc:control-v1" },
         ])("rejects a case-folded system path or ID before writing Metadata or Chunks: $path / $id", async ({ id, path }) => {
             const entry = createSavingEntry(id, "Test content", path as FilePathWithPrefix);
             const host = createHost(mockSettingService, mockPathService);
@@ -740,8 +749,22 @@ describe("EntryManagerImpls", () => {
 
             await expect(
                 putDBEntry(host, { localDatabase: db, chunkManager, hashManager, splitter }, entry)
-            ).rejects.toThrow(/reserved/);
+            ).resolves.toBe(false);
 
+            expect((await db.info()).update_seq).toBe(before.update_seq);
+        });
+
+        it("skips a system ID before resolving an obfuscated path", async () => {
+            const entry = createSavingEntry("/SYS:x", "Test content", "f:x" as FilePathWithPrefix);
+            const id2path = vi.spyOn(mockPathService, "id2path").mockImplementationOnce(id2path_base);
+            const host = createHost(mockSettingService, mockPathService);
+            const before = await db.info();
+
+            await expect(
+                putDBEntry(host, { localDatabase: db, chunkManager, hashManager, splitter }, entry)
+            ).resolves.toBe(false);
+
+            expect(id2path).not.toHaveBeenCalled();
             expect((await db.info()).update_seq).toBe(before.update_seq);
         });
 
@@ -1587,15 +1610,18 @@ describe("EntryManagerImpls", () => {
     });
 
     describe("deleteDBEntryByPath", () => {
-        it.each(["/SYS:gc:control-v1"])(
-            "rejects a case-folded system path before deriving its ID: %s",
+        it.each(["/SYS:gc:control-v1", "i:/sys:gc:control-v1", "ix:/SYS:x", "ps:/sys:x", "h:chunk-id"])(
+            "skips a system path or non-file ID before deriving its ID: %s",
             async (path) => {
                 const host = createHost(mockSettingService, mockPathService);
                 const before = await db.info();
 
                 await expect(
                     deleteDBEntryByPath(host, { localDatabase: db }, path as FilePathWithPrefix)
-                ).rejects.toThrow(/reserved/);
+                ).resolves.toBe(false);
+                await expect(
+                    storeDeletionByPathAtRevision(host, { localDatabase: db }, path as FilePathWithPrefix, "1-test")
+                ).resolves.toBe(false);
 
                 expect(mockPathService.path2id).not.toHaveBeenCalled();
                 expect((await db.info()).update_seq).toBe(before.update_seq);
@@ -1609,7 +1635,7 @@ describe("EntryManagerImpls", () => {
 
             await expect(
                 deleteDBEntryByPath(host, { localDatabase: db }, "ordinary-path.md" as FilePathWithPrefix)
-            ).rejects.toThrow(/reserved/);
+            ).resolves.toBe(false);
 
             expect((await db.info()).update_seq).toBe(before.update_seq);
         });
@@ -1617,6 +1643,7 @@ describe("EntryManagerImpls", () => {
         it("rejects a case-folded system ID for revision-based deletion", async () => {
             vi.spyOn(mockPathService, "path2id").mockResolvedValueOnce("/SYS:gc:control-v1" as DocumentID);
             const host = createHost(mockSettingService, mockPathService);
+            const before = await db.info();
 
             await expect(
                 storeDeletionByPathAtRevision(
@@ -1625,7 +1652,9 @@ describe("EntryManagerImpls", () => {
                     "ordinary-path.md" as FilePathWithPrefix,
                     "1-test"
                 )
-            ).rejects.toThrow(/reserved/);
+            ).resolves.toBe(false);
+
+            expect((await db.info()).update_seq).toBe(before.update_seq);
         });
 
         it("should delete entry by path", async () => {

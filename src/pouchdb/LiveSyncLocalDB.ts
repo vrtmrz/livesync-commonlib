@@ -1,4 +1,4 @@
-import { DatabaseResetVetoError, LiveSyncError } from "@lib/common/LSError.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import {
     type EntryDoc,
     type EntryLeaf,
@@ -509,14 +509,11 @@ export class LiveSyncLocalDB {
     }
 
     /**
-     * Store a non-replicated local control document outside the shared write lock.
+     * Store a raw document outside the shared write lock.
      * The Security Seed uses its own lock and an encryption transform may need it
      * while holding physical database access. Taking that lock again would deadlock.
      */
-    putLocalRaw(doc: { _id: string }, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
-        if (!doc._id.startsWith("_local/")) {
-            throw new LiveSyncError("An internal local document ID is required.");
-        }
+    putRawUnguarded<T extends object>(doc: T, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
         const database: PouchDB.Database = this.localDatabase;
         return database.put(doc, options ?? {});
     }
@@ -543,6 +540,7 @@ export class LiveSyncLocalDB {
     async resetDatabase() {
         await this.assertResetAllowed(this.localDatabase);
         const wasReady = this.isReady;
+        // Active replication can need a write turn while it drains, so stop it before taking the exclusive lock.
         this.isReady = false;
         await this.closeActiveReplication();
         try {
@@ -555,6 +553,7 @@ export class LiveSyncLocalDB {
             }
         } catch (error) {
             if (DatabaseResetVetoError.is(error)) {
+                // The veto precedes teardown and destruction, so readiness and replication can resume on the same database.
                 this.activeReplicationClose = undefined;
                 this.isReady = wasReady;
                 if (wasReady && !(await this.env.services.databaseEvents.onDatabaseHasReady())) {
@@ -735,11 +734,6 @@ export class LiveSyncLocalDB {
     }
 
     putRaw<T extends EntryDoc>(doc: T, options?: PouchDB.Core.PutOptions): Promise<PouchDB.Core.Response> {
-        // The direct-access adapter writes its Security Seed through putRaw.
-        // Local control documents do not participate in the replicated write turn.
-        if (typeof doc._id === "string" && doc._id.startsWith("_local/")) {
-            return this.putLocalRaw(doc, options);
-        }
         return this.withDatabaseWrite((database) => database.put(doc, options || {}));
     }
 

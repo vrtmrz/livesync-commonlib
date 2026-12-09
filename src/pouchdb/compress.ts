@@ -46,7 +46,7 @@ export async function _decompressText(compressed: string, _useUTF16 = false) {
     const text = await response.text();
     return text;
 }
-export async function compressDoc<T extends object>(doc: T) {
+export async function compressDoc(doc: EntryDoc) {
     if (!("data" in doc)) {
         return doc;
     }
@@ -58,7 +58,7 @@ export async function compressDoc<T extends object>(doc: T) {
     if (doc.data.length > newData.length) doc.data = newData;
     return doc;
 }
-export async function decompressDoc<T extends object>(doc: T) {
+export async function decompressDoc(doc: EntryDoc) {
     if (!("data" in doc)) {
         return doc;
     }
@@ -83,14 +83,13 @@ export function wrapFflateFunc<T, U>(
     };
 }
 export const replicationFilter = (db: PouchDB.Database, compress: boolean) => {
-    //@ts-ignore
-    db.transform({
-        //@ts-ignore
+    // The transform also receives other document shapes, which the helpers handle by checking for string data.
+    const database = db as PouchDB.Database<EntryDoc>;
+    database.transform<EntryDoc>({
         async incoming(doc) {
             if (!compress) return doc;
             return await compressDoc(doc);
         },
-        //@ts-ignore
         async outgoing(doc) {
             // We should decompress if compression is not configured.
             return await decompressDoc(doc);
