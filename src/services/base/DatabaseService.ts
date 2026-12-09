@@ -326,7 +326,6 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             // Release waiters while the lock holder retains its owner and physical result.
             this.readinessNotifier.cancelPendingUse();
         }
-        const use = this.readiness.capture();
         return await withLock(this.databaseLock, async () => {
             if (this._localDatabase !== selected || !isExpectedSelection()) {
                 return false;
@@ -335,10 +334,10 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             if (!isExpectedSelection()) {
                 return false;
             }
-            if (!use.isCurrent()) {
+            if (this.readinessNotifier.hasExplicitTransition) {
+                // An open publishes its transition before acquiring the lock and owns the consumer wait.
                 return this.resetDatabaseUnlocked();
             }
-
             this.readinessNotifier.invalidate();
             let veto: unknown;
             const reset = await this.readinessNotifier.trackTransition("explicit", async () => {

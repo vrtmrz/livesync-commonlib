@@ -26,7 +26,13 @@ import {
     type CouchDBReceivedBatchObserver,
     type CouchDBTransferStopDecision,
 } from "@lib/replication/couchdb/transferParticipant.ts";
-import { assertLocalGCRemote, isLocalGCPositionBound, readLocalGCPosition, type GCDeviceIdentity } from "@lib/replication/GC/localGenerationState.ts";
+import {
+    assertLocalGCRemote,
+    assertNoLocalGCReservation,
+    isLocalGCPositionBound,
+    readLocalGCPosition,
+    type GCDeviceIdentity,
+} from "@lib/replication/GC/localGenerationState.ts";
 import { observeGCConfirmedPush, prepareGCConfirmedPush, successfulGCTransfer } from "./confirmedPush.ts";
 import { isGCControlDocument, readCouchDBGCControl } from "./controlDocument.ts";
 import { publishCouchDBGCPins } from "./pins.ts";
@@ -405,8 +411,12 @@ class CouchDBGCTransferCoordinator implements CouchDBTransferParticipant {
         await verifyCouchDBGCAcceptance(connection, settings, local, "", cursor);
     }
 
-    async assertFetchDatabase(local: PouchDB.Database<EntryDoc>, remoteId: string): Promise<void> {
-        assertLocalGCRemote(await readLocalGCPosition(local), remoteId, await physicalDatabaseId(local));
+    async assertFetchDatabase(local: PouchDB.Database<EntryDoc>, remoteId: string | undefined): Promise<void> {
+        const position = await readLocalGCPosition(local);
+        assertNoLocalGCReservation(position);
+        if (isLocalGCPositionBound(position)) {
+            assertLocalGCRemote(position, remoteId, await physicalDatabaseId(local));
+        }
     }
 
     async prepareConnection(

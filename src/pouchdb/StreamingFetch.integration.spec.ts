@@ -109,7 +109,7 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database, remoteDatabas
     const smallConfig = new Map<string, string>();
     const services = {
         events: createLiveSyncEventHub(),
-        appLifecycle: { resetIsReady: vi.fn() },
+        appLifecycle: { isReady: vi.fn(() => false), resetIsReady: vi.fn() },
         API: { getAppID: vi.fn(() => "fast-fetch-integration"), addLog: vi.fn(), isMobile: vi.fn(() => false) },
         UI: {},
         setting: {

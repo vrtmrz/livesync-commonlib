@@ -526,7 +526,6 @@ export class LiveSyncLocalDB {
     }
 
     private async teardownAndDestroyDatabase(database: PouchDB.Database<EntryDoc>): Promise<boolean> {
-        await this.runBeforeResetDatabase(database);
         if (!(await this.env.services.databaseEvents.onResetDatabase(this))) {
             this._log("Database reset has been prevented or failed on some modules.", LOG_LEVEL_NOTICE);
             return false;
@@ -549,16 +548,19 @@ export class LiveSyncLocalDB {
         // Active replication can need a write turn while it drains, so stop it before taking the exclusive lock.
         this.isReady = false;
         await this.closeActiveReplication();
+        let teardownStarted = false;
         try {
-            const destroyed = await this.withExclusiveDatabaseWrite((database) =>
-                this.teardownAndDestroyDatabase(database)
-            );
+            const destroyed = await this.withExclusiveDatabaseWrite(async (database) => {
+                await this.runBeforeResetDatabase(database);
+                teardownStarted = true;
+                return await this.teardownAndDestroyDatabase(database);
+            });
             if (!destroyed) {
                 this.activeReplicationClose = undefined;
                 return false;
             }
         } catch (error) {
-            if (DatabaseResetVetoError.is(error)) {
+            if (!teardownStarted && DatabaseResetVetoError.is(error)) {
                 // The veto precedes teardown and destruction, so readiness and replication can resume on the same database.
                 this.activeReplicationClose = undefined;
                 this.isReady = wasReady;

@@ -477,6 +477,86 @@ describe("DatabaseService readiness for use", () => {
         expect(check).not.toHaveBeenCalled();
     });
 
+    it("makes consumers wait for a second reset queued during the first preflight", async () => {
+        const service = readyDatabaseService();
+        const owner = service.localDatabase;
+        const preflight = promiseWithResolvers<void>();
+        const firstCheck = vi.spyOn(owner, "runBeforeResetDatabase").mockReturnValueOnce(preflight.promise);
+        const secondStarted = promiseWithResolvers<void>();
+        const releaseSecond = promiseWithResolvers<void>();
+        const reset = vi.spyOn(owner, "resetDatabase")
+            .mockResolvedValueOnce(true)
+            .mockImplementationOnce(async () => {
+                owner.isReady = false;
+                secondStarted.resolve();
+                await releaseSecond.promise;
+                owner.isReady = true;
+                return true;
+            });
+        const first = service.resetDatabase();
+        await vi.waitFor(() => expect(firstCheck).toHaveBeenCalledOnce());
+        const second = service.resetDatabase();
+        preflight.resolve();
+        await first;
+        await secondStarted.promise;
+
+        const operation = vi.fn(() => true);
+        const settled = vi.fn();
+        const waiting = service.readiness.capture().runWhenReady(operation).then(settled);
+        try {
+            await Promise.resolve();
+            expect(operation).not.toHaveBeenCalled();
+            expect(settled).not.toHaveBeenCalled();
+        } finally {
+            releaseSecond.resolve();
+            await second;
+        }
+        await waiting;
+        expect(settled).toHaveBeenCalledExactlyOnceWith(ready);
+        expect(reset).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps consumers waiting for an open requested during reset preflight", async () => {
+        const service = createDatabaseService();
+        const initialise = mockPhysicalOpen();
+        await service.openDatabase(openParameters);
+        const owner = service.localDatabase;
+        vi.spyOn(owner, "close").mockResolvedValue();
+        const preflight = promiseWithResolvers<void>();
+        const check = vi.spyOn(owner, "runBeforeResetDatabase").mockReturnValueOnce(preflight.promise);
+        const reset = vi.spyOn(owner, "resetDatabase").mockResolvedValue(true);
+        const opened = promiseWithResolvers<boolean>();
+        initialise.mockImplementationOnce(async function () {
+            this.isReady = true;
+            return await opened.promise;
+        });
+
+        const resetting = service.resetDatabase();
+        await vi.waitFor(() => expect(check).toHaveBeenCalledOnce());
+        const opening = service.openDatabase(openParameters);
+        const openingUse = service.readiness.capture();
+        const read = vi.fn(() => true);
+        const settled = vi.fn();
+        const waiting = openingUse.runWhenReady(read).then(settled);
+        try {
+            preflight.resolve();
+            await expect(resetting).resolves.toBe(true);
+            await vi.waitFor(() => expect(initialise).toHaveBeenCalledTimes(2));
+
+            expect(reset).toHaveBeenCalledOnce();
+            expect(openingUse.isCurrent()).toBe(true);
+            expect(settled).not.toHaveBeenCalled();
+            expect(read).not.toHaveBeenCalled();
+        } finally {
+            opened.resolve(true);
+            await opening;
+        }
+
+        await expect(opening).resolves.toBe(true);
+        await waiting;
+        expect(settled).toHaveBeenCalledExactlyOnceWith(ready);
+    });
+
     it.each([true, false])("reports recovered readiness after a late reset veto (ready=%s)", async (restored) => {
         const service = readyDatabaseService();
         const owner = service.localDatabase;

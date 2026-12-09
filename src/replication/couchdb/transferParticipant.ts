@@ -60,8 +60,8 @@ export interface CouchDBTransferParticipant {
         local?: PouchDB.Database<EntryDoc>,
         cursor?: { remoteId: string | undefined }
     ): Promise<void>;
-    /** Check the concrete database about to receive data for the admitted remote. */
-    assertFetchDatabase(local: PouchDB.Database<EntryDoc>, remoteId: string): Promise<void>;
+    /** Check local collection ownership and remote binding before a Fast Fetch attempt. */
+    assertFetchDatabase(local: PouchDB.Database<EntryDoc>, remoteId: string | undefined): Promise<void>;
     /**
      * Validate the remote and provide a policy bound to this connection.
      * @param connection - The opened connection, irrespective of its caller's document type.

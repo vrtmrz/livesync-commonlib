@@ -404,6 +404,35 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
         }
     });
 
+    it("does not restore readiness when a veto-shaped error is thrown during teardown", async () => {
+        const database = new PouchDB<EntryDoc>("reset-teardown-veto", { adapter: "memory" });
+        const subject = subjectFor(database);
+        const failure = new DatabaseResetVetoError("Teardown was interrupted.");
+        const onDatabaseHasReady = vi.fn(async () => true);
+        const teardownManagers = vi.fn(async () => { throw failure; });
+        Object.assign(subject, {
+            isReady: true,
+            _log: vi.fn(),
+            _managers: { teardownManagers },
+            env: { services: {
+                databaseEvents: {
+                    onBeforeResetDatabase: async () => true,
+                    onResetDatabase: async () => true,
+                    onDatabaseHasReady,
+                },
+                replicator: { onCloseActiveReplication: async () => true },
+            } },
+        });
+        try {
+            await expect(subject.resetDatabase()).rejects.toBe(failure);
+            expect(teardownManagers).toHaveBeenCalledOnce();
+            expect(onDatabaseHasReady).not.toHaveBeenCalled();
+            expect(subject.isReady).toBe(false);
+        } finally {
+            await database.destroy();
+        }
+    });
+
     it("retires database consumers before tearing down managers", async () => {
         const order: string[] = [];
         const subject = Object.create(LiveSyncLocalDB.prototype) as LiveSyncLocalDB;

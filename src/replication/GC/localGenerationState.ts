@@ -100,12 +100,19 @@ export async function readLocalGCPosition(
 }
 
 /** Reject a bound position from another physical database or remote before it can admit a transfer. */
-export function assertLocalGCRemote(position: LocalGCPosition | undefined, remoteId: string, databaseId: string): void {
+export function assertLocalGCRemote(
+    position: LocalGCPosition | undefined,
+    remoteId: string | undefined,
+    databaseId: string
+): void {
     if (!position || !isLocalGCPositionBound(position)) {
         return;
     }
     if (position.databaseId !== databaseId) {
         throw new GCRemoteMismatchError("The Coordinated GC checkpoint belongs to a different physical database.");
+    }
+    if (remoteId === undefined) {
+        throw new GCRemoteMismatchError("The CouchDB remote identity could not be verified for this local GC checkpoint.");
     }
     const positionTargetsRemote = position.remoteId === remoteId;
     const reservationTargetsRemote = position.activeRun === undefined || position.activeRun.remoteId === remoteId;
@@ -135,11 +142,16 @@ export function positionForGCRemote(
     };
 }
 
-/** Refuse a reset while its private database still holds a collection reservation. */
-export async function assertLocalGCResetAllowed(database: Pick<PouchDB.Database, "get">): Promise<void> {
-    if ((await readLocalGCPosition(database))?.activeRun !== undefined) {
+/** Refuse an operation while the stored position owns a collection reservation. */
+export function assertNoLocalGCReservation(position: LocalGCPosition | undefined): void {
+    if (position?.activeRun !== undefined) {
         throw new GCActiveRunResetVetoError(
             "This local database owns an unfinished Coordinated GC run. Please resume it on the original CouchDB remote or Fetch into a different local database."
         );
     }
+}
+
+/** Refuse a reset while its private database still holds a collection reservation. */
+export async function assertLocalGCResetAllowed(database: Pick<PouchDB.Database, "get">): Promise<void> {
+    assertNoLocalGCReservation(await readLocalGCPosition(database));
 }

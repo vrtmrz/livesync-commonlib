@@ -1,4 +1,5 @@
-import { GCRemoteMismatchError } from "@lib/replication/GC/errors.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
+import { GCRemoteMismatchError, GCSettingsIncompatibleError } from "@lib/replication/GC/errors.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import { FlagFilesHumanReadable } from "@lib/common/models/redflag.const";
 import { REMOTE_COUCHDB, REMOTE_MINIO, REMOTE_P2P } from "@lib/common/models/setting.const";
@@ -613,17 +614,58 @@ Are you sure you wish to proceed?`;
         );
     }
 
+    private async prepareFetch<T>(
+        database: PouchDB.Database<EntryDoc>,
+        ignoreMinIO: boolean,
+        prepare: () => Promise<T>
+    ) {
+        const { suspendParseReplicationResult, suspendFileWatching } = this.setting.currentSettings();
+        const wasReady = this.appLifecycle.isReady();
+        const isSameDatabaseReady = () =>
+            this.database.isDatabaseReady() && this.database.getActiveDatabaseForSelection() === database;
+        const withRefusalRecovery = async <R>(operation: () => Promise<R>): Promise<R> => {
+            try {
+                return await operation();
+            } catch (error) {
+                if (
+                    (error instanceof GCSettingsIncompatibleError ||
+                        error instanceof GCRemoteMismatchError ||
+                        DatabaseResetVetoError.is(error)) &&
+                    isSameDatabaseReady()
+                ) {
+                    try {
+                        await this.setting.applyPartial({ suspendParseReplicationResult, suspendFileWatching });
+                        await this.setting.saveSettingData();
+                        const needsScan = !suspendFileWatching && !isRemediationModeActive(this.setting.currentSettings());
+                        const reconciled = !needsScan || (await this.vault.scanVault(true));
+                        if (wasReady && reconciled && isSameDatabaseReady()) {
+                            this.appLifecycle.markIsReady();
+                        }
+                    } catch (restoreError) {
+                        this._log("Could not restore reflection after Fetch was refused.", LOG_LEVEL_NOTICE);
+                        this._log(restoreError, LOG_LEVEL_VERBOSE);
+                    }
+                }
+                throw error;
+            }
+        };
+        this.appLifecycle.resetIsReady();
+        const result = await withRefusalRecovery(async () => {
+            await this.suspendReflectingDatabase(ignoreMinIO);
+            await this.control.applySettings();
+            return await prepare();
+        });
+        return { result, withRefusalRecovery };
+    }
+
     private async performFetchLocal(
         database: PouchDB.Database<EntryDoc>,
         makeLocalChunkBeforeSync?: boolean,
         preventMakeLocalFilesBeforeSync?: boolean,
         autoResume = true
     ) {
-        this.appLifecycle.resetIsReady();
         // If autoResume is disabled, do not suspend reflection even for Minio.
-        await this.suspendReflectingDatabase(!autoResume);
-        await this.control.applySettings();
-        await this.resetLocalDatabase(database);
+        await this.prepareFetch(database, !autoResume, () => this.resetLocalDatabase(database));
         await this.clearFastFetchCheckpoint();
         await delay(1000);
         if (isRemediationModeActive(this.setting.currentSettings())) {
@@ -718,39 +760,35 @@ Are you sure you wish to proceed?`;
         );
         const customHeaders = parseHeaderValues(settings.couchDB_CustomHeaders);
         await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
-        this.appLifecycle.resetIsReady();
-        await this.suspendReflectingDatabase();
-        await this.control.applySettings();
-        let since = checkpoint?.sequence ?? "0";
-        let localDB = database;
-        if (checkpoint) {
-            if (this.database.getActiveDatabaseForSelection() !== database) {
-                throw new Error("The selected local database changed. Please reopen it and retry Fetch.");
-            }
-            if ((await localDB.info()).doc_count === 0) {
+        const { result: startsFresh, withRefusalRecovery } = await this.prepareFetch(database, false, async () => {
+            if (checkpoint) {
+                if (this.database.getActiveDatabaseForSelection() !== database) {
+                    throw new Error("The selected local database changed. Please reopen it and retry Fetch.");
+                }
+                if ((await database.info()).doc_count !== 0) {
+                    this._log(
+                        `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
+                        LOG_LEVEL_NOTICE,
+                        "fetch-init-resume"
+                    );
+                    return false;
+                }
                 this._log(
                     "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
                     LOG_LEVEL_NOTICE,
                     "fetch-init-resume"
                 );
                 await this.clearFastFetchCheckpoint();
-                checkpoint = undefined;
-                since = "0";
-            } else {
-                this._log(
-                    `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
-                    LOG_LEVEL_NOTICE,
-                    "fetch-init-resume"
-                );
             }
-        }
-        const startsFresh = !checkpoint;
-        if (startsFresh) {
             await this.verifyFastFetchResetCompatibility(settings, remoteId);
             await this.resetLocalDatabase(database);
+            return true;
+        });
+        if (startsFresh) {
             await delay(1000);
-            localDB = this.database.localDatabase.localDatabase;
         }
+        const localDB = startsFresh ? this.database.localDatabase.localDatabase : database;
+        let since = startsFresh ? "0" : checkpoint?.sequence ?? "0";
 
         const securitySeed = await this.replicator.createRemoteResource(REMOTE_RESOURCE_KINDS.SECURITY_SEED, settings);
         if (!securitySeed) {
@@ -780,7 +818,13 @@ Are you sure you wish to proceed?`;
                 fastForward = await fastForwardResource?.prepare();
             }
 
+            const checkLocalAdmission = () => this.transferParticipant.assertFetchDatabase(localDB, remoteId);
             for (let attempt = 0; ; attempt++) {
+                if (!startsFresh && attempt === 0) {
+                    await withRefusalRecovery(checkLocalAdmission);
+                } else {
+                    await checkLocalAdmission();
+                }
                 try {
                     await fetchChangesForInitialSync(
                         localDB,
