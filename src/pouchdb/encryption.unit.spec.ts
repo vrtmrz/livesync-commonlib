@@ -8,7 +8,12 @@ import {
     type FilePathWithPrefix,
     type PlainEntry,
 } from "@lib/common/types";
-import { enableEncryption, getConfiguredFunctionsForEncryption } from "./encryption";
+import {
+    EDEN_ENCRYPTED_KEY,
+    EDEN_ENCRYPTED_KEY_HKDF,
+    enableEncryption,
+    getConfiguredFunctionsForEncryption,
+} from "./encryption";
 import { PouchDB } from "./pouchdb-test";
 import { path2id_base } from "@lib/string_and_binary/path";
 import { encryptV1 } from "octagonal-wheels/encryption/index.js";
@@ -457,9 +462,10 @@ describe("HKDF encrypted metadata", () => {
             eden: { "h:++encrypted-hkdf": { data: "%=ciphertext", epoch: 1 } },
         } as EntryDoc;
 
-        await expect(reader.outgoing(document)).rejects.toThrow(
-            "Encrypted Eden uses a representation which this E2EE reader cannot decrypt."
-        );
+        await expect(reader.outgoing(document)).rejects.toMatchObject({
+            name: "UnsupportedEncryptedDocumentFormatError",
+            message: "Encrypted Eden uses a representation which this E2EE reader cannot decrypt.",
+        });
     });
 
     it("does not trust an e_ marker when ForceV1 has no matching data decrypt branch", async () => {
@@ -704,6 +710,25 @@ describe("Repeated encrypted content receipt", () => {
         }
     );
 
+    it("decrypts bulkGet once and rejects a separately read plaintext revision of the same Chunk", async () => {
+        const db = new PouchDB<EntryDoc>(`encrypted-bulk-get-${crypto.randomUUID()}`, { adapter: "memory" });
+        try {
+            const { incoming } = configure(E2EEAlgorithms.V2);
+            const chunk = { ...source, data: "Chunk content", _rev: undefined };
+            const encryptedRevision = await db.put(await incoming(chunk));
+            const plaintextRevision = await db.put({ ...chunk, _rev: encryptedRevision.rev });
+            enableEncryption(db, passphrase, false, false, async () => salt, E2EEAlgorithms.V2);
+
+            const bulk = await db.bulkGet({ docs: [{ id: source._id, rev: encryptedRevision.rev }] });
+            expect(bulk.results[0]?.docs).toEqual([{ ok: { ...chunk, _rev: encryptedRevision.rev } }]);
+            await expect(db.get(source._id, { rev: plaintextRevision.rev })).rejects.toBeInstanceOf(
+                UnencryptedContentRejectedError
+            );
+        } finally {
+            await db.destroy();
+        }
+    });
+
     it.each([
         { markerless: false, maximumPayloadChecks: 0 },
         { markerless: true, maximumPayloadChecks: 1 },
@@ -834,4 +859,108 @@ describe("ForceV1 encrypted entry shape", () => {
             }
         }
     );
+});
+
+
+it("preserves the GC generation marker on a Chunk tombstone through strict E2EE", async () => {
+    const database = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    enableEncryption(database, "phase-two-gc", false, false, async () => new Uint8Array(16), E2EEAlgorithms.V2);
+    try {
+        const id = "h:+encrypted-gc" as DocumentID;
+        const source = await database.put({ _id: id, type: "leaf", data: "private Chunk" });
+        const deletion = await database.put({ _id: id, _rev: source.rev, _deleted: true, gcGeneration: 4 });
+        const read = await database.bulkGet({ docs: [{ id, rev: deletion.rev }] });
+        expect(read.results[0].docs[0]).toEqual({ ok: {
+            _id: id, _rev: deletion.rev, _deleted: true, gcGeneration: 4,
+        } });
+    } finally {
+        await database.destroy();
+    }
+});
+
+it.each([
+    [E2EEAlgorithms.V2, EDEN_ENCRYPTED_KEY_HKDF],
+    [E2EEAlgorithms.ForceV1, EDEN_ENCRYPTED_KEY],
+    [E2EEAlgorithms.V2, EDEN_ENCRYPTED_KEY],
+    [E2EEAlgorithms.ForceV1, EDEN_ENCRYPTED_KEY_HKDF],
+])("rejects mixed Eden using %s with marker %s, including tombstones", async (algorithm, marker) => {
+    const transforms = getConfiguredFunctionsForEncryption(
+        "fixture", false, false, async () => new Uint8Array(16), algorithm
+    );
+    const mixed = {
+        _id: "h:+mixed-eden",
+        _rev: "2-fixture",
+        eden: {
+            [marker]: { data: "encrypted envelope", epoch: 999999 },
+            "h:+plaintext": { data: "private Eden body", epoch: 1 },
+        },
+    } as unknown as EntryDoc;
+    for (const doc of [mixed, { ...mixed, _deleted: true }]) {
+        await expect(transforms.incoming(doc)).rejects.toBeInstanceOf(UnencryptedContentRejectedError);
+        await expect(transforms.outgoing(doc)).rejects.toMatchObject({ contentKind: "eden" });
+    }
+});
+
+it.each([E2EEAlgorithms.V2, E2EEAlgorithms.ForceV1])(
+    "encrypts Eden on a bodyless Chunk tombstone using %s",
+    async (algorithm) => {
+        const transforms = getConfiguredFunctionsForEncryption(
+            "fixture", false, false, async () => new Uint8Array(16), algorithm
+        );
+        const tombstone = {
+            _id: "h:+deleted-with-eden",
+            _rev: "2-fixture",
+            _deleted: true,
+            eden: { "h:+child": { data: "private Eden body", epoch: 1 } },
+        } as unknown as EntryDoc;
+        const stored = await transforms.incoming(tombstone);
+        expect(stored.data).toBeUndefined();
+        expect(JSON.stringify(stored)).not.toContain("private Eden body");
+        const read = await transforms.outgoing(stored);
+        expect(read).toEqual(tombstone);
+    }
+);
+
+describe.each([E2EEAlgorithms.V2, E2EEAlgorithms.ForceV1])("malformed Eden using %s", (algorithm) => {
+    const transforms = getConfiguredFunctionsForEncryption(
+        "fixture", false, false, async () => new Uint8Array(16), algorithm
+    );
+    const chunk = { _id: "h:+eden-shape" as DocumentID, type: "leaf", data: "fixture" } satisfies EntryLeaf;
+    const arrayWithoutPrototype = ["private body"];
+    Object.setPrototypeOf(arrayWithoutPrototype, null);
+    const shapes = [
+        { name: "a string", eden: "private body" },
+        { name: "an array", eden: ["private body"] },
+        { name: "an array without a prototype", eden: arrayWithoutPrototype },
+        { name: "null", eden: null },
+    ];
+    it.each(shapes)("rejects $name before writing", async ({ eden }) => {
+        const doc = { ...chunk, eden };
+        await expect(transforms.incoming(doc)).rejects.toMatchObject({
+            name: "UnencryptedContentRejectedError",
+            contentKind: "eden",
+        });
+    });
+
+    it.each(shapes)("rejects $name during strict reading, including tombstones", async ({ eden }) => {
+        for (const _deleted of [false, true]) {
+            const doc = { ...chunk, eden, _deleted };
+            await expect(transforms.outgoing(doc)).rejects.toMatchObject({
+                name: "UnencryptedContentRejectedError",
+                contentKind: "eden",
+            });
+        }
+    });
+
+    it.each([undefined, {}])("round trips an allowed Eden value %j", async (eden) => {
+        const doc = { ...chunk, eden };
+        const stored = await transforms.incoming(doc);
+        const storedEden = "eden" in stored ? stored.eden : undefined;
+        if (eden && algorithm === E2EEAlgorithms.ForceV1) {
+            expect(storedEden).toHaveProperty(EDEN_ENCRYPTED_KEY);
+        } else {
+            expect(storedEden).toEqual(eden);
+        }
+        await expect(transforms.outgoing(stored)).resolves.toMatchObject(doc);
+    });
 });

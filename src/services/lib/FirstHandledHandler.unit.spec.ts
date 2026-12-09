@@ -176,12 +176,12 @@ describe("FirstHandledHandler", () => {
         expect(handler.hasHandlers).toBe(false);
     });
 
-    it("runs a callback once per invocation and honours repeated unregistration", async () => {
+    it("runs a callback once per invocation and only unregisters the current registration", async () => {
         const handler = new FirstHandledHandler<[]>("registration");
         const skip = vi.fn((): HandlerOutcome => ({ kind: "not-applicable" }));
         const complete = vi.fn((): HandlerOutcome => ({ kind: "completed" }));
-        const unregisterSkip = handler.use(skip);
-        handler.addHandler(skip);
+        const unregisterOldSkip = handler.use(skip);
+        const unregisterSkip = handler.addHandler(skip);
         const unregisterComplete = handler.addHandler(complete);
 
         await expect(handler.invoke()).resolves.toEqual({ kind: "completed" });
@@ -189,13 +189,14 @@ describe("FirstHandledHandler", () => {
         expect(skip).toHaveBeenCalledTimes(2);
         expect(complete).toHaveBeenCalledTimes(2);
 
-        unregisterSkip();
-        unregisterSkip();
+        unregisterOldSkip();
         handler.removeHandler(() => ({ kind: "veto" }));
         await expect(handler.invoke()).resolves.toEqual({ kind: "completed" });
-        expect(skip).toHaveBeenCalledTimes(2);
+        expect(skip).toHaveBeenCalledTimes(3);
         expect(complete).toHaveBeenCalledTimes(3);
         expect(handler.hasHandlers).toBe(true);
+        unregisterSkip();
+        unregisterSkip();
         unregisterComplete();
         expect(handler.hasHandlers).toBe(false);
         await expect(handler.invoke()).resolves.toEqual({ kind: "not-applicable" });

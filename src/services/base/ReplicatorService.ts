@@ -1,5 +1,10 @@
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance";
-import { firstResultFunction, handlers, type MultipleHandlerFunction } from "@lib/services/lib/HandlerUtils";
+import {
+    firstResultFunction,
+    handlers,
+    type HandlerRegistration,
+    type MultipleHandlerFunction,
+} from "@lib/services/lib/HandlerUtils";
 import type { IReplicatorService, ReplicatorFactoryCallback } from "./IService";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
 import type { SettingService } from "./SettingService";
@@ -404,7 +409,8 @@ export abstract class ReplicatorService<T extends ServiceContext = ServiceContex
     readonly getNewReplicator: MultipleHandlerFunction<ReplicatorFactoryCallback> = Object.assign(
         async (settingOverride: Partial<ObsidianLiveSyncSettings> = {}) => await this.createReplicator(settingOverride),
         {
-            addHandler: (callback: ReplicatorFactoryCallback) => this.legacyGetNewReplicator.addHandler(callback),
+            addHandler: (callback: ReplicatorFactoryCallback, priorityOrOptions?: HandlerRegistration) =>
+                this.legacyGetNewReplicator.addHandler(callback, priorityOrOptions),
             removeHandler: (callback: ReplicatorFactoryCallback) => this.legacyGetNewReplicator.removeHandler(callback),
         }
     );

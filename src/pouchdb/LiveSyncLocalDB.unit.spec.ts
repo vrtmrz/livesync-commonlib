@@ -1,3 +1,4 @@
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
@@ -6,6 +7,17 @@ import { DEFAULT_SETTINGS, type DocumentID, type EntryDoc } from "@lib/common/ty
 import { createServiceContext } from "@lib/services/base/ServiceBase";
 import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
 import { LiveSyncLocalDB } from "./LiveSyncLocalDB";
+import { withExclusivePhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
+import { assertLocalGCResetAllowed, LOCAL_GC_POSITION_ID } from "@lib/replication/GC/localGenerationState.ts";
+
+const allowReset = async () => true;
+async function allowResetWithoutOwnedRun({ database }: { database: PouchDB.Database }) {
+    await assertLocalGCResetAllowed(database);
+    return true;
+}
+
+const missingCheckpoint = () => Promise.reject({ status: 404, name: "not_found" });
 
 const managerLifecycle = vi.hoisted(() => ({
     initialise: vi.fn(async () => undefined),
@@ -59,6 +71,34 @@ function subjectFor(database: PouchDB.Database<EntryDoc>): LiveSyncLocalDB {
     Object.assign(subject, { localDatabase: database });
     return subject;
 }
+
+it("passes a raw document and options directly to the adapter for putRawUnguarded", async () => {
+    const result = { ok: true, id: "raw", rev: "1-test" };
+    const put = vi.fn().mockResolvedValue(result);
+    const subject = subjectFor({ put } as unknown as PouchDB.Database<EntryDoc>);
+    const withWrite = vi.spyOn(subject, "withDatabaseWrite");
+    const document = { _id: "raw", payload: "test" };
+    const options: PouchDB.Core.PutOptions = { force: true };
+
+    await expect(subject.putRawUnguarded(document, options)).resolves.toBe(result);
+    expect(put).toHaveBeenCalledWith(document, options);
+    expect(withWrite).not.toHaveBeenCalled();
+});
+
+it.each(["h:chunk", "_local/sync-parameters"])("takes a shared write turn for putRaw with %s", async (id) => {
+    const database = new PouchDB<EntryDoc>(`raw-write-${++databaseSequence}`, { adapter: "memory" });
+    const subject = subjectFor(database);
+    const withWrite = vi.spyOn(subject, "withDatabaseWrite");
+    const document = chunk(id, "test");
+
+    try {
+        await expect(subject.putRaw(document)).resolves.toMatchObject({ ok: true, id });
+        expect(withWrite).toHaveBeenCalledTimes(1);
+        await expect(database.get(id)).resolves.toMatchObject(document);
+    } finally {
+        await database.destroy();
+    }
+});
 
 describe("LiveSyncLocalDB.allChunks", () => {
     let database: PouchDB.Database<EntryDoc>;
@@ -210,6 +250,189 @@ describe("LiveSyncLocalDB.allChunks", () => {
 });
 
 describe("LiveSyncLocalDB reset lifecycle", () => {
+    it("refuses destruction while the selected physical database owns a GC run", async () => {
+        const get = vi.fn(async () => ({
+            remoteId: "current",
+            deviceId: "device",
+            databaseId: "local",
+            lastAppliedGC: 0,
+            activeRun: { remoteId: "previous", runId: "run" },
+        }));
+        const destroy = vi.fn();
+        const subject = subjectFor({ get, destroy } as never);
+        subject.isReady = true;
+        Object.assign(subject, {
+            env: { services: { databaseEvents: { onBeforeResetDatabase: allowResetWithoutOwnedRun } } },
+        });
+
+        await expect(subject.resetDatabase()).rejects.toThrow("owns an unfinished Coordinated GC run");
+        expect(get).toHaveBeenCalledExactlyOnceWith(LOCAL_GC_POSITION_ID);
+        expect(destroy).not.toHaveBeenCalled();
+        expect(subject.isReady).toBe(true);
+    });
+
+    it("turns a false pre-reset decision into a typed veto before stopping replication", async () => {
+        const destroy = vi.fn();
+        const onCloseActiveReplication = vi.fn(async () => true);
+        const onBeforeResetDatabase = vi.fn(async () => false);
+        const subject = subjectFor({ destroy } as never);
+        Object.assign(subject, {
+            isReady: true,
+            env: { services: {
+                databaseEvents: { onBeforeResetDatabase },
+                replicator: { onCloseActiveReplication },
+            } },
+        });
+        await expect(subject.resetDatabase()).rejects.toBeInstanceOf(DatabaseResetVetoError);
+        expect(onBeforeResetDatabase).toHaveBeenCalledWith({ database: subject.localDatabase, owner: subject });
+        expect(onCloseActiveReplication).not.toHaveBeenCalled();
+        expect(destroy).not.toHaveBeenCalled();
+        expect(subject.isReady).toBe(true);
+    });
+
+    it("restores the Replicator after a concurrent run reservation vetoes reset", async () => {
+        const database = new PouchDB<EntryDoc>("reset-run-guard", { adapter: "memory" });
+        await database.info();
+        const subject = subjectFor(database);
+        const reads = vi.spyOn(database, "get");
+        const teardownManagers = vi.fn(async () => {});
+        let startReservation!: () => void;
+        const reservationStarted = new Promise<void>((resolve) => { startReservation = resolve; });
+        let finishReservation!: () => void;
+        const finish = new Promise<void>((resolve) => { finishReservation = resolve; });
+        let reserved!: Promise<void>;
+        let published = true;
+        const onCloseActiveReplication = vi.fn(async () => {
+            published = false;
+            reserved = withExclusivePhysicalDatabaseWrite(database, async () => {
+                startReservation();
+                await finish;
+                await (database as PouchDB.Database).put({
+                    _id: LOCAL_GC_POSITION_ID,
+                    remoteId: "remote",
+                    deviceId: "device",
+                    databaseId: "local",
+                    lastAppliedGC: 0,
+                    activeRun: { remoteId: "remote", runId: "run" },
+                });
+            });
+            await reservationStarted;
+            return true;
+        });
+        const onResetDatabase = vi.fn(async () => true);
+        // The new publication must be able to acquire the physical lock.
+        const onDatabaseHasReady = vi.fn(() => withExclusivePhysicalDatabaseWrite(database, async () => {
+            expect(subject.isReady).toBe(true);
+            published = true;
+            return true;
+        }));
+        Object.assign(subject, {
+            isReady: true,
+            _log: vi.fn(),
+            _managers: { teardownManagers },
+            env: { services: {
+                databaseEvents: { onBeforeResetDatabase: allowResetWithoutOwnedRun, onResetDatabase, onDatabaseHasReady },
+                replicator: { onCloseActiveReplication },
+            } },
+        });
+        try {
+            const resetting = subject.resetDatabase();
+            const refused = expect(resetting).rejects.toThrow("owns an unfinished Coordinated GC run");
+            await reservationStarted;
+            await onCloseActiveReplication.mock.results[0].value;
+            expect(published).toBe(false);
+            expect(onDatabaseHasReady).not.toHaveBeenCalled();
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            expect(reads.mock.calls.filter(([id]) => id === LOCAL_GC_POSITION_ID)).toHaveLength(1);
+            expect(onResetDatabase).not.toHaveBeenCalled();
+            expect(teardownManagers).not.toHaveBeenCalled();
+            finishReservation();
+            await reserved;
+            await refused;
+            expect(published).toBe(true);
+            expect(onDatabaseHasReady).toHaveBeenCalledOnce();
+            expect(onResetDatabase).not.toHaveBeenCalled();
+            expect(teardownManagers).not.toHaveBeenCalled();
+            expect(subject.isReady).toBe(true);
+            const checkpoint = await database.get(LOCAL_GC_POSITION_ID);
+            expect(checkpoint).toHaveProperty("activeRun.runId", "run");
+            await database.remove(checkpoint);
+            onCloseActiveReplication.mockResolvedValueOnce(true);
+            onResetDatabase.mockResolvedValueOnce(false);
+            await expect(subject.resetDatabase()).resolves.toBe(false);
+            expect(onCloseActiveReplication).toHaveBeenCalledTimes(2);
+        } finally {
+            finishReservation();
+            await database.destroy();
+        }
+    });
+
+    it("preserves the database and reports it unready when Replicator republication fails after a reset veto", async () => {
+        const database = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const subject = subjectFor(database);
+        const veto = new DatabaseResetVetoError("The reset was refused.");
+        const onBeforeResetDatabase = vi.fn<() => Promise<boolean>>()
+            .mockResolvedValueOnce(true)
+            .mockRejectedValueOnce(veto);
+        const onCloseActiveReplication = vi.fn(async () => true);
+        const onDatabaseHasReady = vi.fn(async () => false);
+        const onResetDatabase = vi.fn();
+        const log = vi.fn();
+        Object.assign(subject, {
+            isReady: true,
+            _log: log,
+            env: { services: {
+                databaseEvents: { onBeforeResetDatabase, onDatabaseHasReady, onResetDatabase },
+                replicator: { onCloseActiveReplication },
+            } },
+        });
+        try {
+            const id = "h:retained" as DocumentID;
+            await database.put({ _id: id, type: "leaf", data: "retained" });
+            await expect(subject.resetDatabase()).rejects.toBe(veto);
+
+            expect(onBeforeResetDatabase).toHaveBeenCalledTimes(2);
+            expect(onCloseActiveReplication).toHaveBeenCalledOnce();
+            expect(onDatabaseHasReady).toHaveBeenCalledOnce();
+            expect(onResetDatabase).not.toHaveBeenCalled();
+            expect(subject.isReady).toBe(false);
+            expect(subject.localDatabase).toBe(database);
+            expect(log).toHaveBeenCalledWith(expect.stringContaining("restore replication"), expect.any(Number));
+            await expect(database.get(id)).resolves.toMatchObject({ data: "retained" });
+        } finally {
+            await database.destroy();
+        }
+    });
+
+    it("does not restore readiness when a veto-shaped error is thrown during teardown", async () => {
+        const database = new PouchDB<EntryDoc>("reset-teardown-veto", { adapter: "memory" });
+        const subject = subjectFor(database);
+        const failure = new DatabaseResetVetoError("Teardown was interrupted.");
+        const onDatabaseHasReady = vi.fn(async () => true);
+        const teardownManagers = vi.fn(async () => { throw failure; });
+        Object.assign(subject, {
+            isReady: true,
+            _log: vi.fn(),
+            _managers: { teardownManagers },
+            env: { services: {
+                databaseEvents: {
+                    onBeforeResetDatabase: async () => true,
+                    onResetDatabase: async () => true,
+                    onDatabaseHasReady,
+                },
+                replicator: { onCloseActiveReplication: async () => true },
+            } },
+        });
+        try {
+            await expect(subject.resetDatabase()).rejects.toBe(failure);
+            expect(teardownManagers).toHaveBeenCalledOnce();
+            expect(onDatabaseHasReady).not.toHaveBeenCalled();
+            expect(subject.isReady).toBe(false);
+        } finally {
+            await database.destroy();
+        }
+    });
+
     it("retires database consumers before tearing down managers", async () => {
         const order: string[] = [];
         const subject = Object.create(LiveSyncLocalDB.prototype) as LiveSyncLocalDB;
@@ -232,6 +455,7 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                         }),
                     },
                     databaseEvents: {
+                        onBeforeResetDatabase: allowReset,
                         onResetDatabase: vi.fn(async () => {
                             order.push("reset");
                             return true;
@@ -240,6 +464,8 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                 },
             },
             localDatabase: {
+                id: async () => "reset-db",
+                get: vi.fn(missingCheckpoint),
                 destroy: vi.fn(async () => {
                     order.push("destroy");
                 }),
@@ -283,6 +509,7 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                 services: {
                     replicator: { onCloseActiveReplication, getActiveReplicator },
                     databaseEvents: {
+                        onBeforeResetDatabase: allowReset,
                         onResetDatabase: vi.fn(async () => {
                             order.push("reset");
                             return true;
@@ -290,7 +517,7 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                     },
                 },
             },
-            localDatabase: { destroy },
+            localDatabase: { destroy, id: async () => "reset-db", get: vi.fn(missingCheckpoint) },
             initializeDatabase: vi.fn(async () => {
                 order.push("initialise");
                 return true;
@@ -299,9 +526,7 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
         });
 
         const reset = subject.resetDatabase();
-        await Promise.resolve();
-
-        expect(onCloseActiveReplication).toHaveBeenCalledOnce();
+        await vi.waitFor(() => expect(onCloseActiveReplication).toHaveBeenCalledOnce());
         expect(getActiveReplicator).not.toHaveBeenCalled();
         expect(teardownManagers).not.toHaveBeenCalled();
         expect(destroy).not.toHaveBeenCalled();
@@ -322,6 +547,7 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
 
     it("clears physical readiness when a reset hook rejects the transition", async () => {
         const destroy = vi.fn(async () => undefined);
+        const onCloseActiveReplication = vi.fn(async () => true);
         const subject = Object.create(LiveSyncLocalDB.prototype) as LiveSyncLocalDB;
         Object.assign(subject, {
             isReady: true,
@@ -331,15 +557,18 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
             env: {
                 services: {
                     replicator: {
-                        onCloseActiveReplication: vi.fn(async () => true),
+                        onCloseActiveReplication,
                         getActiveReplicator: vi.fn(() => undefined),
                     },
                     databaseEvents: {
+                        onBeforeResetDatabase: allowReset,
                         onResetDatabase: vi.fn(async () => false),
                     },
                 },
             },
             localDatabase: {
+                id: async () => "reset-db",
+                get: vi.fn(missingCheckpoint),
                 destroy,
             },
             _log: vi.fn(),
@@ -349,6 +578,8 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
 
         expect(subject.isReady).toBe(false);
         expect(destroy).not.toHaveBeenCalled();
+        await expect(subject.resetDatabase()).resolves.toBe(false);
+        expect(onCloseActiveReplication).toHaveBeenCalledTimes(2);
     });
 
     it("reports failure when the destroyed database cannot be reinitialised", async () => {
@@ -366,11 +597,14 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                         getActiveReplicator: vi.fn(() => undefined),
                     },
                     databaseEvents: {
+                        onBeforeResetDatabase: allowReset,
                         onResetDatabase: vi.fn(async () => true),
                     },
                 },
             },
             localDatabase: {
+                id: async () => "reset-db",
+                get: vi.fn(missingCheckpoint),
                 destroy,
             },
             initializeDatabase: initialise,
@@ -398,6 +632,7 @@ describe("LiveSyncLocalDB initialisation readiness", () => {
                     closeHandler?.();
                 }
             }),
+            id: vi.fn(async () => "readiness"),
             info: vi.fn(async () => ({ db_name: "readiness" })),
             get: vi.fn(async (_id: string) => ({})),
             allDocs: vi.fn(async () => ({ rows: [] })),
@@ -461,6 +696,28 @@ describe("LiveSyncLocalDB initialisation readiness", () => {
             subject,
         };
     }
+
+    it.each([
+        { useCoordinatedGC: false, revsLimit: 100 },
+        { useCoordinatedGC: true, revsLimit: 1000 },
+    ])("opens the local database with revision limit $revsLimit when Coordinated GC is $useCoordinatedGC", async ({
+        useCoordinatedGC,
+        revsLimit,
+    }) => {
+        const { subject, createPouchDBInstance } = createSubject(async () => true);
+        vi.mocked(subject.env.services.setting.currentSettings).mockReturnValue({
+            ...DEFAULT_SETTINGS,
+            useCoordinatedGC,
+        });
+
+        await expect(subject.initializeDatabase()).resolves.toBe(true);
+
+        expect(createPouchDBInstance).toHaveBeenCalledExactlyOnceWith(expect.any(String), {
+            auto_compaction: false,
+            revs_limit: revsLimit,
+            deterministic_revs: true,
+        });
+    });
 
     it("routes missing-revision diagnostics to the owning database logger", async () => {
         const first = createSubject(async () => true);

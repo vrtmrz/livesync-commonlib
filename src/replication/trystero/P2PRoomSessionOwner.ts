@@ -77,11 +77,14 @@ export type P2PPersistentRoomDemand = "explicit" | "automatic" | "rebuild-contin
  */
 export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     private current?: P2PRoomSession;
+    private activeBinding?: P2PRoomSessionBinding;
+    private pendingRetirement?: P2PRoomSession;
     private lifecycleOperation: Promise<void> = Promise.resolve();
     private readonly persistentDemands = new Set<P2PPersistentRoomDemand>();
     private readonly finiteDemands = new Set<symbol>();
+    private readonly suspensions = new Set<symbol>();
+    private suspensionRetirement?: Promise<void>;
     private readonly automationCoordinator = new P2PAutomationCoordinator();
-    private activeBinding?: P2PRoomSessionBinding;
     private pendingPreparation?: PendingP2PSettingsPreparation;
     private runtimeGeneration = 0;
     private diagnosticGeneration = 0;
@@ -97,11 +100,11 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     }
 
     get isConnected(): boolean {
-        return this.current?.host.isServing ?? false;
+        return this.currentSession?.host.isServing ?? false;
     }
 
     cancelActiveTransfers(): void {
-        this.current?.cancelActiveTransfers();
+        (this.current ?? this.pendingRetirement)?.cancelActiveTransfers();
     }
 
     /** Retire automatic baseline history owned by the previous app lifecycle. */
@@ -186,7 +189,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                     reason: ACTIVE_P2P_RELAY_BINDING_CONFLICT,
                 };
             }
-            if (current) {
+            if (current || this.pendingRetirement) {
                 await this.closeTransport();
             }
             return {
@@ -199,27 +202,28 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     private async reconcileTransport(): Promise<void> {
         await this.enqueueLifecycleOperation(async () => {
             const settings = this.env.services.setting.currentSettings();
-            assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
             if (!settings.P2P_Enabled) {
                 this.persistentDemands.clear();
                 this.finiteDemands.clear();
             }
-            if (!this.hasRoomDemand()) {
+            if (!this.mayConnectTransport()) {
                 await this.closeTransport();
                 return;
             }
+            assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
             const binding = await this.getEffectiveBinding();
-            if (!binding.enabled || !this.hasRoomDemand()) return;
+            if (!binding.enabled || !this.mayConnectTransport()) return;
+            const published = this.currentSession;
             if (
-                this.current?.host.isServing &&
+                published?.host.isServing &&
                 this.bindingsMatch(this.activeBinding, binding) &&
                 this.connectionSettingsRemainUsable(this.activeBinding?.settings)
             ) {
-                this.reconcileCurrentSessionPolicy(this.current);
+                this.reconcileCurrentSessionPolicy(published);
                 Logger("P2P replicator is already open.");
                 return;
             }
-            if (this.current) {
+            if (this.current || this.pendingRetirement) {
                 await this.closeTransport();
             }
 
@@ -242,7 +246,7 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                 const currentBinding = await this.getEffectiveBinding();
                 if (
                     !currentBinding.enabled ||
-                    !this.hasRoomDemand() ||
+                    !this.mayConnectTransport() ||
                     !this.bindingsMatch(binding, currentBinding) ||
                     operationGeneration !== this.runtimeGeneration ||
                     !this.connectionSettingsRemainUsable(connectionSettings)
@@ -262,15 +266,16 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
                 this.reportDiagnostic({ category: "relay", code: "room-opened", reason: "relay-details-unobserved" });
             } catch (error) {
                 this.diagnosticGeneration += 1;
+                this.current = undefined;
+                this.activeBinding = undefined;
                 await candidate?.retire(error).catch((retirementError: unknown) => {
+                    this.pendingRetirement = candidate;
                     if (hasManagedP2PTurnConfiguration(binding.settings)) {
                         Logger("The managed P2P room could not be retired cleanly.", LOG_LEVEL_VERBOSE);
                     } else {
                         Logger(retirementError, LOG_LEVEL_VERBOSE);
                     }
                 });
-                this.current = undefined;
-                this.activeBinding = undefined;
                 if (error instanceof StaleRoomReconciliationError || operationGeneration !== this.runtimeGeneration) {
                     this.reportDiagnostic({
                         category: "relay",
@@ -291,6 +296,30 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         });
     }
 
+    /** Temporarily suspend the local transport while preserving its connection demands. */
+    async suspendTransport(): Promise<() => Promise<void>> {
+        const suspension = Symbol("p2p-transport-suspension");
+        this.suspensions.add(suspension);
+        this.invalidatePreparation();
+        const retirement = (this.suspensionRetirement ??= this.reconcileTransport());
+        try {
+            await retirement;
+        } catch (error) {
+            this.suspensions.delete(suspension);
+            if (this.suspensions.size === 0) {
+                this.suspensionRetirement = undefined;
+            }
+            throw error;
+        }
+
+        return async () => {
+            if (!this.suspensions.delete(suspension) || this.suspensions.size > 0) return;
+            this.suspensionRetirement = undefined;
+            await this.reconcileTransport();
+        };
+    }
+
+    /** Stop the current session in lifecycle order. */
     async close(): Promise<void> {
         this.persistentDemands.clear();
         this.finiteDemands.clear();
@@ -304,6 +333,10 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         return this.persistentDemands.size > 0 || this.finiteDemands.size > 0;
     }
 
+    private mayConnectTransport(): boolean {
+        return this.suspensions.size === 0 && this.hasRoomDemand();
+    }
+
     private enqueueLifecycleOperation<T>(operation: () => Promise<T>): Promise<T> {
         const queued = this.lifecycleOperation.catch((): void => undefined).then(operation);
         this.lifecycleOperation = queued.then(
@@ -314,18 +347,21 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
     }
 
     private async closeTransport(): Promise<void> {
-        const session = this.current;
+        const session = this.current ?? this.pendingRetirement;
+        if (!session) {
+            return;
+        }
         this.current = undefined;
         this.activeBinding = undefined;
-        if (session) {
-            this.diagnosticGeneration += 1;
-            try {
-                await session.retire();
-                this.reportDiagnostic({ category: "relay", code: "room-closed", reason: "relay-details-unobserved" });
-            } catch (error) {
-                this.reportDiagnostic({ category: "relay", code: "room-close-failed", reason: "transport-error" });
-                throw error;
-            }
+        this.pendingRetirement = session;
+        this.diagnosticGeneration += 1;
+        try {
+            await session.retire();
+            this.pendingRetirement = undefined;
+            this.reportDiagnostic({ category: "relay", code: "room-closed", reason: "relay-details-unobserved" });
+        } catch (error) {
+            this.reportDiagnostic({ category: "relay", code: "room-close-failed", reason: "transport-error" });
+            throw error;
         }
     }
 
@@ -511,11 +547,11 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
         operationGeneration: number,
         connectionSettings?: P2PSyncSetting
     ): Promise<void> {
-        if (operationGeneration !== this.runtimeGeneration || !this.hasRoomDemand()) {
+        if (operationGeneration !== this.runtimeGeneration || !this.mayConnectTransport()) {
             throw new StaleRoomReconciliationError();
         }
         const currentBinding = await this.getEffectiveBinding();
-        if (operationGeneration !== this.runtimeGeneration || !this.hasRoomDemand()) {
+        if (operationGeneration !== this.runtimeGeneration || !this.mayConnectTransport()) {
             throw new StaleRoomReconciliationError();
         }
         if (!currentBinding.enabled) throw new StaleRoomReconciliationError();
@@ -575,6 +611,8 @@ export class P2PRoomSessionOwner implements P2PRoomSessionAccess {
             settings: binding.settings,
             currentSettings: () => services.setting.currentSettings(),
             db: binding.database,
+            replication: services.replication,
+            log: (...args) => services.API.addLog(...args),
             get simpleStore() {
                 return services.keyValueDB.openSimpleStore("p2p-sync");
             },

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import type { ObsidianLiveSyncSettings } from "@lib/common/types";
-import { EVENT_SETTING_SAVED } from "@lib/events/coreEvents";
+import { EVENT_PLATFORM_UNLOADED, EVENT_SETTING_SAVED } from "@lib/events/coreEvents";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import { addP2PEventHandlers, type P2PReplicatorLike } from "./addP2PEventHandlers";
 import { P2PLogCollector } from "./P2PLogCollector";
@@ -30,6 +30,22 @@ describe("P2P event hub isolation", () => {
             name: "Device A",
             platform: "test",
         });
+    });
+
+    it("handles a rejected room closure on platform unload", async () => {
+        const events = createLiveSyncEventHub();
+        const closeForLifecycle = vi.fn().mockRejectedValue(new Error("leave failed"));
+        addP2PEventHandlers(
+            {
+                requestStatus: vi.fn(),
+                openAfterDatabaseRebuild: vi.fn(),
+                closeForLifecycle,
+                reconcileAutoStart: vi.fn(),
+            },
+            events
+        );
+        events.emitEvent(EVENT_PLATFORM_UNLOADED);
+        await vi.waitFor(() => expect(closeForLifecycle).toHaveBeenCalledOnce());
     });
 
     it("collects progress from the supplied event hub only", () => {

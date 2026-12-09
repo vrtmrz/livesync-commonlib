@@ -1,8 +1,10 @@
+import { DatabaseResetVetoError } from "./LSError";
 import { describe, expect, it } from "vitest";
 import {
     LiveSyncError,
     LiveSyncFatalError,
     RemoteRequestError,
+    ReplicationReceivePolicyError,
 } from "./LSError";
 
 describe("LiveSyncError", () => {
@@ -150,4 +152,34 @@ describe("typed boundary errors", () => {
         expect("status" in error).toBe(false);
     });
 
+});
+
+it("recognises a wrapped reset veto by its serialised name", () => {
+    const error = { cause: { name: "DatabaseResetVetoError", message: "Refused" } };
+    expect(DatabaseResetVetoError.is(error)).toBe(true);
+    expect(DatabaseResetVetoError.is({ cause: { name: "Error" } })).toBe(false);
+});
+
+it("provides a default message for a receive policy error", () => {
+    expect(new ReplicationReceivePolicyError().message).toBe("Replication was rejected by the receive policy.");
+});
+
+it("provides a default message for a reset veto", () => {
+    expect(new DatabaseResetVetoError().message).toBe("The local database reset was refused.");
+});
+
+it("preserves raw causes in receive policy errors", () => {
+    const cause = { status: 409 };
+    const error = new ReplicationReceivePolicyError("Rejected", { cause });
+    expect(error.cause).toBe(cause);
+    expect(error.status).toBe(409);
+    expect(new ReplicationReceivePolicyError("Rejected", { cause: false }).cause).toBe(false);
+});
+
+it("stops a replication policy lookup when a cause points to an already visited error", () => {
+    const outer = new Error("outer");
+    const inner = new Error("inner", { cause: outer });
+    outer.cause = inner;
+
+    expect(ReplicationReceivePolicyError.findIn(outer)).toBeUndefined();
 });

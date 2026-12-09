@@ -1,4 +1,5 @@
 import { ContentReadError } from "@lib/common/LSError.ts";
+import { withPhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
 import { getUnencryptedContentRejectionMessage } from "@lib/replication/unencryptedContentMessages.ts";
 import {
     getUnencryptedContentRejection,
@@ -559,28 +560,31 @@ export class ChunkFetcher {
         requestClaims: ReadonlyMap<DocumentID, PendingChunkFetch>
     ): Promise<void> {
         try {
-            if (this.options.source) {
-                await this.options.source.storeChunks(chunks);
-            } else {
-                this.log(`Writing fetched chunks (${chunks.length}) to the database...`);
-                const result = await this.chunkManager.write(
-                    chunks,
-                    {
-                        skipCache: true,
-                        force: true, // Force writing to ensure the chunks with existing _rev.
-                    },
-                    "ChunkFetcher" as DocumentID
-                );
-                this.touchClaims(requestedIds, requestClaims);
-                if (result.result === true) {
-                    this.log(`Fetched chunks were stored successfully: ${chunks.length}`, LOG_LEVEL_VERBOSE);
+            await withPhysicalDatabaseWrite(this.chunkManager.database, async () => {
+                if (this.destroyed) return;
+                if (this.options.source) {
+                    await this.options.source.storeChunks(chunks);
                 } else {
-                    this.log(
-                        `Fetched chunks could not be stored: ${chunks.map((chunk) => chunk._id).join(", ")}`,
-                        LOG_LEVEL_VERBOSE
+                    this.log(`Writing fetched chunks (${chunks.length}) to the database...`);
+                    const result = await this.chunkManager.write(
+                        chunks,
+                        {
+                            skipCache: true,
+                            force: true, // Force writing to ensure the chunks with existing _rev.
+                        },
+                        "ChunkFetcher" as DocumentID
                     );
+                    this.touchClaims(requestedIds, requestClaims);
+                    if (result.result === true) {
+                        this.log(`Fetched chunks were stored successfully: ${chunks.length}`, LOG_LEVEL_VERBOSE);
+                    } else {
+                        this.log(
+                            `Fetched chunks could not be stored: ${chunks.map((chunk) => chunk._id).join(", ")}`,
+                            LOG_LEVEL_VERBOSE
+                        );
+                    }
                 }
-            }
+            });
         } catch (error) {
             this.log(`An error occurred while storing fetched chunks!`, LOG_LEVEL_VERBOSE);
             this.log(error, LOG_LEVEL_VERBOSE);

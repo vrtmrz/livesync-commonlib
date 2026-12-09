@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { delay, promiseWithResolvers } from "octagonal-wheels/promises";
 
-import { DOCID_SYNC_PARAMETERS, type FilePathWithPrefix } from "@lib/common/types.ts";
+import { DOCID_SYNC_PARAMETERS, type DocumentID, type FilePathWithPrefix } from "@lib/common/types.ts";
+import { SyncParamsUpdateError } from "@lib/replication/SyncParamsHandler.ts";
 import { DirectFileManipulator } from "./DirectFileManipulatorV2.ts";
 
 type Document = { _id: string; _rev?: string };
@@ -90,6 +91,24 @@ const read = (manipulator: DirectFileManipulator, path: string) => manipulator.g
 describe("DirectFileManipulator synchronisation parameters", () => {
     afterEach(async () => {
         await Promise.all(manipulators.splice(0).map((manipulator) => manipulator.close()));
+    });
+
+    it("writes only the Security Seed outside the shared write lock", async () => {
+        const server = createCouchDB();
+        const manipulator = await connect(server, "vault");
+        const withWrite = vi.spyOn(manipulator.liveSyncLocalDB, "withDatabaseWrite");
+        const params = await manipulator.getInitialSyncParameters(manipulator.settings);
+
+        for (const id of ["_local/other", "other.md"]) {
+            await expect(
+                manipulator.putSyncParameters(manipulator.settings, { ...params, _id: id as DocumentID })
+            ).rejects.toBeInstanceOf(SyncParamsUpdateError);
+            expect(server.database("vault").has(id)).toBe(false);
+        }
+
+        await expect(manipulator.putSyncParameters(manipulator.settings, params)).resolves.toBe(true);
+        expect(server.database("vault").get(DOCID_SYNC_PARAMETERS)).toMatchObject(params);
+        expect(withWrite).not.toHaveBeenCalled();
     });
 
     it("uses the new database's salt after reconnecting", async () => {

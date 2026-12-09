@@ -82,15 +82,14 @@ export function wrapFflateFunc<T, U>(
         });
     };
 }
-export const replicationFilter = (db: PouchDB.Database<EntryDoc>, compress: boolean) => {
-    //@ts-ignore
-    db.transform({
-        //@ts-ignore
+export const replicationFilter = (db: PouchDB.Database, compress: boolean) => {
+    // The transform also receives other document shapes, which the helpers handle by checking for string data.
+    const database = db as PouchDB.Database<EntryDoc>;
+    database.transform<EntryDoc>({
         async incoming(doc) {
             if (!compress) return doc;
             return await compressDoc(doc);
         },
-        //@ts-ignore
         async outgoing(doc) {
             // We should decompress if compression is not configured.
             return await decompressDoc(doc);

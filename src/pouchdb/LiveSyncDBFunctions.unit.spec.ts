@@ -40,6 +40,48 @@ function milestone(preferred: TweakValues): EntryMilestoneInfo {
 }
 
 describe("ensureRemoteIsCompatible", () => {
+    it("advertises Coordinated GC on the first connection without a preferred configuration", async () => {
+        const remote = milestone({});
+        delete remote.tweak_values[DEVICE_ID_PREFERRED];
+        const update = vi.fn(async (_updated: EntryMilestoneInfo) => {});
+
+        await expect(
+            ensureRemoteIsCompatible(
+                remote,
+                { useCoordinatedGC: true } as RemoteDBSettings,
+                "local",
+                VERSION_RANGE,
+                DEVICE_INFO,
+                update
+            )
+        ).resolves.toBe("OK");
+        expect(update).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({
+                tweak_values: expect.objectContaining({
+                    [DEVICE_ID_PREFERRED]: expect.objectContaining({ useCoordinatedGC: true }),
+                    local: expect.objectContaining({ useCoordinatedGC: true }),
+                }),
+            })
+        );
+    });
+
+    it("requires review before connecting with Coordinated GC when a stored preference omits the opt-in", async () => {
+        const remote = milestone({});
+        const update = vi.fn(async () => {});
+
+        await expect(
+            ensureRemoteIsCompatible(
+                remote,
+                { useCoordinatedGC: true } as RemoteDBSettings,
+                "local",
+                VERSION_RANGE,
+                DEVICE_INFO,
+                update
+            )
+        ).resolves.toEqual(["MISMATCHED", {}]);
+        expect(update).not.toHaveBeenCalled();
+    });
+
     it.each([false, true])(
         "rejects document ID modes separately from ordinary tweaks (checks disabled: %s)",
         async (disableCheckingConfigMismatch) => {

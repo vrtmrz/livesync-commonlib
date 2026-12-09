@@ -277,7 +277,11 @@ export class DirectFileManipulator implements LiveSyncLocalDBEnv {
     }
     async putSyncParameters(setting: RemoteDBSettings, params: SyncParameters): Promise<boolean> {
         try {
-            const ret = await this.liveSyncLocalDB.putRaw(params as unknown as EntryDoc);
+            if (params._id !== DOCID_SYNC_PARAMETERS) {
+                throw new SyncParamsUpdateError("The Security Seed document ID is required.");
+            }
+            // The direct-access adapter writes the non-replicated Security Seed outside the shared write turn.
+            const ret = await this.liveSyncLocalDB.putRawUnguarded(params);
             if (ret.ok) {
                 return true;
             }

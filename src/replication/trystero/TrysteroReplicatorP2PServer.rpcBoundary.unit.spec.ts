@@ -1,9 +1,12 @@
+import { GC_PEER_COMPATIBILITY_POLICY, type PeerGCPosition } from "@lib/replication/GC/peerGenerationCompatibility.ts";
+import { LOCAL_GC_POSITION_ID } from "@lib/replication/GC/localGenerationState.ts";
+import { TrysteroReplicator } from "./TrysteroReplicator";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 
-import { AutoAccepting, DEFAULT_SETTINGS, type P2PSyncSetting } from "@lib/common/types";
-import { defaultLogger, setGlobalLogFunction } from "@lib/common/logger";
+import { AutoAccepting, DEFAULT_SETTINGS, type EntryDoc, type P2PSyncSetting } from "@lib/common/types";
+import { defaultLogger, LOG_LEVEL_NOTICE, setGlobalLogFunction } from "@lib/common/logger";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import type { Confirm } from "@lib/interfaces/Confirm";
 import type { SimpleStore } from "@lib/common/utils";
@@ -15,6 +18,7 @@ import {
     RpcPouchDBProxy,
     RpcRoom,
     RpcSession,
+    type JsonLike,
     type RpcEnvelope,
     type RpcWireMessage,
 } from "@lib/rpc";
@@ -87,6 +91,7 @@ class FakeTrysteroRoom {
 }
 
 const hosts: TrysteroReplicatorP2PServer[] = [];
+const gcDatabases: PouchDB.Database<EntryDoc>[] = [];
 
 afterEach(async () => {
     await Promise.all(
@@ -98,6 +103,7 @@ afterEach(async () => {
             }
         })
     );
+    await Promise.all(gcDatabases.splice(0).map((database) => database.destroy()));
 });
 
 function asTrysteroRoom(room: FakeTrysteroRoom): Room {
@@ -236,6 +242,244 @@ function waitForAbort(signal: AbortSignal) {
 function flushQueuedCallbacks() {
     return new Promise<void>((resolve) => setImmediate(resolve));
 }
+
+type GCCheckpoint = PeerGCPosition & { applyingGeneration?: number };
+
+const settledGC = { remoteId: "central", lastAppliedGC: 2 };
+const generationZero = { remoteId: "central", lastAppliedGC: 0 };
+const applyingGC = { ...generationZero, applyingGeneration: 0 };
+const gcRefusal = "Please synchronise with the configured CouchDB remote before using P2P synchronisation";
+
+async function createGCPeer(id: string, position?: GCCheckpoint) {
+    const db = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    gcDatabases.push(db);
+    if (position) {
+        await db.put({
+            _id: LOCAL_GC_POSITION_ID,
+            deviceId: id,
+            databaseId: id,
+            ...position,
+        });
+    }
+    const log = vi.fn();
+    const env: ReplicatorHostEnv = {
+        ...makeEnvironment(id),
+        db,
+        log,
+        replication: { peerCompatibility: GC_PEER_COMPATIBILITY_POLICY },
+    };
+    const room = new FakeTrysteroRoom(id);
+    const host = createHost(env, id, createRoomFactory(room));
+    const replicator = new TrysteroReplicator(env, host);
+    return { db, host, log, replicator, room };
+}
+
+async function connectGCPeers(callerPosition?: GCCheckpoint, targetPosition?: GCCheckpoint, legacyTarget = false) {
+    const caller = await createGCPeer("caller-peer", callerPosition);
+    const target = await createGCPeer("target-peer", targetPosition);
+    caller.room.peer = target.room;
+    target.room.peer = caller.room;
+
+    await caller.host.start([caller.replicator.getCommands()]);
+    const targetCommands = target.replicator.getCommands();
+    await target.host.start([
+        legacyTarget
+            ? {
+                  "!reqAuth": (fromPeerId: string) => target.host.isAcceptablePeer(fromPeerId),
+                  getTweakSettings: targetCommands.getTweakSettings,
+              }
+            : targetCommands,
+    ]);
+    caller.host.sendAdvertisement(target.host.serverPeerId);
+    await flushQueuedCallbacks();
+    return { caller, target };
+}
+
+function requestMethods(room: FakeTrysteroRoom) {
+    return rpcEnvelopes(room).flatMap((envelope) => (envelope.kind === "request" ? [envelope.method] : []));
+}
+
+describe("Coordinated GC peer compatibility over JSON RPC", () => {
+    it.each([
+        [undefined, generationZero, null],
+        [settledGC, settledGC, settledGC],
+    ])("starts transfer after matching peer positions %j and %j", async (local, peer, token) => {
+        const { caller, target } = await connectGCPeers(local, peer);
+        await target.db.put({ _id: "shared.md", type: "plain", children: [] });
+
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).resolves.toMatchObject({
+            status: "completed",
+        });
+        await expect(caller.db.get("shared.md")).resolves.toMatchObject({ _id: "shared.md" });
+
+        const requests = rpcEnvelopes(caller.room).filter((envelope) => envelope.kind === "request");
+        expect(requests.slice(0, 3)).toMatchObject([
+            { method: "legacy/!reqAuth", args: [caller.host.serverPeerId, null] },
+            { method: "legacy/getTweakSettings", args: [expect.stringMatching(/^[0-9a-f]{32}$/)] },
+            { method: "legacy/checkPeerCompatibility", args: [token] },
+        ]);
+        expect(requests.findIndex(({ method }) => method.startsWith("db."))).toBeGreaterThan(2);
+    });
+
+    it.each([
+        [settledGC, generationZero],
+        [generationZero, settledGC],
+        [settledGC, { ...settledGC, remoteId: "other" }],
+        [settledGC, { ...settledGC, lastAppliedGC: 3 }],
+        [generationZero, applyingGC],
+    ])("refuses incompatible positions %j and %j before reading peer data", async (local, peer) => {
+        const { caller, target } = await connectGCPeers(local, peer);
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toThrow(gcRefusal);
+        expect(target.log).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ message: expect.stringContaining(gcRefusal) }),
+            LOG_LEVEL_NOTICE
+        );
+        expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+    });
+
+    it("refuses an unfinished local Catch-up before requesting peer compatibility", async () => {
+        const { caller, target } = await connectGCPeers(applyingGC, generationZero);
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toThrow(gcRefusal);
+        const methods = requestMethods(caller.room);
+        expect(methods).not.toContain("legacy/checkPeerCompatibility");
+        expect(methods.filter((method) => method.startsWith("db."))).toEqual([]);
+        expect(target.log).not.toHaveBeenCalled();
+    });
+
+    it.each([generationZero, settledGC, applyingGC])("pulls from a legacy target only at neutral position %j", async (local) => {
+        const { caller, target } = await connectGCPeers(local, generationZero, true);
+        await target.db.put({ _id: "shared.md", type: "plain", children: [] });
+        const pulling = caller.replicator.replicateFrom(target.host.serverPeerId);
+        if (local === generationZero) {
+            await expect(pulling).resolves.toMatchObject({ status: "completed" });
+            expect(requestMethods(caller.room)).toContain("legacy/checkPeerCompatibility");
+            await expect(caller.db.get("shared.md")).resolves.toMatchObject({ _id: "shared.md" });
+        } else {
+            await expect(pulling).rejects.toThrow(gcRefusal);
+            expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+        }
+    });
+
+    it.each([generationZero, settledGC, applyingGC])("admits one-argument legacy auth only at neutral position %j", async (local) => {
+        const { caller: legacy, target } = await connectGCPeers(generationZero, local);
+        const connection = legacy.host.getConnection(target.host.serverPeerId);
+        const allowed = await connection.invokeRemoteFunction("!reqAuth", [legacy.host.serverPeerId], 1000);
+        expect(allowed).toBe(local === generationZero);
+        if (allowed === true) {
+            expect(target.log).not.toHaveBeenCalled();
+            await target.db.put({ _id: "shared.md", type: "plain", children: [] });
+            await expect(connection.getRemoteDB().get("shared.md")).resolves.toMatchObject({ _id: "shared.md" });
+        } else {
+            expect(target.log).toHaveBeenCalledWith(
+                expect.objectContaining({ message: expect.stringContaining(gcRefusal) }),
+                LOG_LEVEL_NOTICE
+            );
+        }
+    });
+
+    it.each([[], [{}], [applyingGC], [generationZero], [7], [null]] satisfies JsonLike[][])(
+        "validates the incoming token %j without treating missing values as neutral",
+        async (...args) => {
+            const { caller, target } = await connectGCPeers();
+            const checked = caller.host.getConnection(target.host.serverPeerId).invokeRemoteFunction(
+                "checkPeerCompatibility", args, 1000
+            );
+            if (args[0] === null) {
+                await expect(checked).resolves.toBeNull();
+            } else {
+                await expect(checked).rejects.toThrow(gcRefusal);
+            }
+        }
+    );
+
+    it.each([undefined, {}, applyingGC, generationZero])("refuses an invalid reply %j before reading peer data", async (token) => {
+        const { caller, target } = await connectGCPeers();
+        target.host.serveObject({ checkPeerCompatibility: () => token });
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toThrow(gcRefusal);
+        expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+    });
+
+    it("re-reads the caller checkpoint after a successful compatibility response", async () => {
+        const { caller, target } = await connectGCPeers();
+        target.host.serveObject({
+            checkPeerCompatibility: async () => {
+                await caller.db.put({
+                    _id: LOCAL_GC_POSITION_ID,
+                    deviceId: "caller-peer",
+                    databaseId: "caller-peer",
+                    ...settledGC,
+                });
+                return null;
+            },
+        });
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toThrow(gcRefusal);
+        expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+    });
+
+    it("refuses admission if the caller's database handle changes during the check", async () => {
+        const { caller, target } = await connectGCPeers();
+        const replacement = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        gcDatabases.push(replacement);
+        target.host.serveObject({
+            checkPeerCompatibility: () => {
+                caller.replicator._env.db = replacement;
+                return null;
+            },
+        });
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toThrow(
+            "The local database changed during P2P admission."
+        );
+        expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+    });
+
+    it.each([
+        new RpcError("REMOTE_ERROR", "Method not found: legacy/checkPeerCompatibility and another failure"),
+        new RpcError("PROTOCOL_ERROR", "Method not found: legacy/checkPeerCompatibility"),
+    ])("does not treat other errors as an absent legacy method (%j)", async (failure) => {
+        const { caller, target } = await connectGCPeers();
+        target.host.serveObject({
+            checkPeerCompatibility: () => {
+                throw failure;
+            },
+        });
+        await expect(caller.replicator.replicateFrom(target.host.serverPeerId)).rejects.toMatchObject({
+            code: failure.code,
+            message: failure.message,
+        });
+        expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+    });
+
+    it.each(["cancellation", "timeout"] as const)("blocks the transfer after compatibility %s", async (reason) => {
+        const { caller, target } = await connectGCPeers();
+        const entered = deferred();
+        const finish = deferred<null>();
+        target.host.serveObject({
+            checkPeerCompatibility: () => {
+                entered.resolve();
+                return finish.promise;
+            },
+        });
+        const controller = new AbortController();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+        try {
+            const pulling = caller.replicator.replicateFrom(target.host.serverPeerId, false, false, false, controller.signal);
+            const result = reason === "cancellation"
+                ? expect(pulling).resolves.toMatchObject({ status: "cancelled" })
+                : expect(pulling).rejects.toMatchObject({ code: "TIMEOUT" });
+            await entered.promise;
+            if (reason === "cancellation") {
+                controller.abort();
+            } else {
+                await vi.advanceTimersByTimeAsync(5000);
+            }
+            await result;
+            expect(requestMethods(caller.room).filter((method) => method.startsWith("db."))).toEqual([]);
+        } finally {
+            finish.resolve(null);
+            vi.useRealTimers();
+        }
+    });
+});
 
 describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
     it("starts with the session room configuration and registers services before advertising", async () => {

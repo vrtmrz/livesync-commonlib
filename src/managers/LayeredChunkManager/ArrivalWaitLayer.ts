@@ -151,9 +151,21 @@ export class ArrivalWaitLayer implements IReadLayer {
         }
     }
 
-    /** Handle a chunk document becoming available. */
-    onChunkArrived(doc: EntryLeaf, deleted: boolean = false): void {
-        this.settle(doc._id, doc._deleted || deleted ? false : doc);
+    /** Complete a waiting read when a living Chunk becomes available. */
+    onChunkArrived(doc: EntryLeaf): void {
+        this.settle(doc._id, doc);
+    }
+
+    /**
+     * Complete a pending read after observing a deletion without a Chunk body.
+     * @param id - The deleted Chunk's document identifier.
+     */
+    onChunkDeleted(id: DocumentID): void {
+        const queue = this.waitingMap.get(id);
+        if (queue) {
+            this.waitingMap.delete(id);
+            queue.resolver.resolve(false);
+        }
     }
 
     /** Adapt the shared producer event into the waiting read's eventual rejection. */

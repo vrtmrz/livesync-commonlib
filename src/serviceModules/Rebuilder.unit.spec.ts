@@ -1,3 +1,8 @@
+import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
+import { createCouchDBGCTransferParticipant } from "@lib/replication/couchdb/GC/transferCoordinator.ts";
+import { assertLocalGCResetAllowed, LOCAL_GC_POSITION_ID } from "@lib/replication/GC/localGenerationState.ts";
+import { GCRemoteMismatchError, GCSettingsIncompatibleError } from "@lib/replication/GC/errors.ts";
+import { COUCHDB_GC_CONTROL_ID } from "@lib/replication/couchdb/GC/controlDocument.ts";
 import { describe, expect, it, vi } from "vitest";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
@@ -7,7 +12,7 @@ import { ServiceRebuilder } from "./Rebuilder";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import { EVENT_DATABASE_REBUILT } from "@lib/events/coreEvents";
 import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
-import { VERSIONING_DOCID } from "@lib/common/types";
+import { MILESTONE_DOCID, VERSIONING_DOCID } from "@lib/common/types";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import { DEFAULT_SETTINGS, type EntryDoc } from "@lib/common/types";
@@ -63,11 +68,16 @@ function createRebuilder(initialDatabaseSuffix = "") {
         suspendParseReplicationResult: true,
     } as any;
     const remoteDB = {
-        get: vi.fn(async () => ({ _id: VERSIONING_DOCID, type: "versioninfo", version: 12 })),
+        get: vi.fn(async (id: string) => {
+            if (id === VERSIONING_DOCID) return { _id: VERSIONING_DOCID, type: "versioninfo", version: 12 };
+            throw Object.assign(new Error("missing"), { status: 404 });
+        }),
+        id: vi.fn(async () => "couchdb-db"),
         allDocs: vi.fn(async () => ({ rows: [] })),
         info: vi.fn(async () => ({ doc_count: 0 })),
     };
     const localDB = {
+        id: vi.fn(async () => "local-db"),
         get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }),
         info: vi.fn(async () => ({ doc_count: 1 })),
         allDocs: vi.fn(async () => ({ total_rows: 1 })),
@@ -113,6 +123,21 @@ function createRebuilder(initialDatabaseSuffix = "") {
             applySettings: vi.fn(async () => undefined),
         },
         database: {
+            localDatabaseDirect: { dbname: "vault-app", localDatabase: localDB } as
+                | { dbname: string; localDatabase: typeof localDB }
+                | undefined,
+            getActiveDatabaseForSelection: vi.fn((vaultName = "vault-app"): typeof localDB | undefined => {
+                const owner = services.database.localDatabaseDirect;
+                return owner?.dbname === vaultName ? owner.localDatabase : undefined;
+            }),
+            runBeforeResetActiveDatabase: vi.fn(async (vaultName?: string): Promise<typeof localDB> => {
+                const database = services.database.getActiveDatabaseForSelection(vaultName);
+                if (!database) {
+                    throw new Error("Please open the selected local database normally and retry Fetch.");
+                }
+                await services.databaseEvents.onBeforeResetDatabase({ database } as never);
+                return database;
+            }),
             onDatabaseReset: { addHandler: vi.fn() },
             resetDatabase: vi.fn(async () => {
                 resetDatabaseTargets.push(activeDatabaseSuffix);
@@ -131,6 +156,10 @@ function createRebuilder(initialDatabaseSuffix = "") {
             localDatabase: { localDatabase: localDB, findAllDocs: vi.fn(async function* () {}) },
         },
         databaseEvents: {
+            onBeforeResetDatabase: vi.fn(async ({ database }: { database: PouchDB.Database }) => {
+                await assertLocalGCResetAllowed(database);
+                return true;
+            }),
             initialiseDatabase: vi.fn(async () => undefined),
             onDatabaseInitialised: vi.fn(async () => true),
         },
@@ -164,6 +193,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
             onBeforeReplicate: vi.fn(async () => true),
         },
         appLifecycle: {
+            isReady: vi.fn(() => false),
             resetIsReady: vi.fn(),
             markIsReady: vi.fn(),
             performRestart: vi.fn(),
@@ -176,6 +206,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
             },
         },
         remote: {
+            couchDBTransferParticipant: createCouchDBGCTransferParticipant({ suspendPeerTransport: vi.fn() }, undefined, vi.fn()),
             connect: vi.fn(async () => ({ db: remoteDB, close: vi.fn(async () => undefined) })),
         },
         storageAccess: {
@@ -185,6 +216,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
             delete: vi.fn(async () => undefined),
         },
         vault: {
+            vaultName: () => "vault",
             scanVault: vi.fn(async () => true),
             isTargetFile: vi.fn(async () => true),
         },
@@ -243,12 +275,15 @@ describe.each(["Rebuild", "Standard Fetch", "Fast Fetch"] as const)(
                 services.storageAccess.getFileNames.mockResolvedValue(
                     scenario.name.startsWith("both ") ? [] : [composedPath]
                 );
-                remoteDB.get.mockResolvedValue({
-                    _id: VERSIONING_DOCID,
-                    type: "versioninfo",
-                    version: 13,
-                    used_features: ["nfc-path-identity-v1"],
-                } as never);
+                const getRemote = remoteDB.get.getMockImplementation()!;
+                remoteDB.get.mockImplementation((id) => id === VERSIONING_DOCID
+                    ? Promise.resolve({
+                      _id: VERSIONING_DOCID,
+                      type: "versioninfo",
+                      version: 13,
+                      used_features: ["nfc-path-identity-v1"],
+                    } as never)
+                    : getRemote(id));
 
                 const enumerated: EntryDoc[] = [];
                 for await (const entry of subject.findAllDocs()) enumerated.push(entry);
@@ -348,8 +383,9 @@ describe("ServiceRebuilder scheduled restart flags", () => {
 
 describe("ServiceRebuilder NFC path preflight", () => {
     it("does not resume a Fast Fetch checkpoint from a different path identity mode", async () => {
-        const { rebuilder, settings } = createRebuilder();
-        await (rebuilder as any).saveFastFetchCheckpoint("https://example.com/db", "legacy-sequence");
+        const fixture = createRebuilder();
+        const { rebuilder, settings } = fixture;
+        await seedResumeCheckpoint(fixture, "legacy-sequence");
         settings.pathNormalizationVersion = 1;
 
         expect(await (rebuilder as any).getFastFetchCheckpoint("https://example.com/db")).toBeUndefined();
@@ -420,12 +456,15 @@ describe("ServiceRebuilder NFC path preflight", () => {
 
     it("checks remote path identity before Standard Fetch resets local data", async () => {
         const { rebuilder, services, remoteDB } = createRebuilder();
-        remoteDB.get.mockResolvedValueOnce({
-            _id: VERSIONING_DOCID,
-            type: "versioninfo",
-            version: 13,
-            used_features: ["nfc-path-identity-v1"],
-        } as never);
+        const getRemote = remoteDB.get.getMockImplementation()!;
+        remoteDB.get.mockImplementation((id) => id === VERSIONING_DOCID
+            ? Promise.resolve({
+                _id: VERSIONING_DOCID,
+                type: "versioninfo",
+                version: 13,
+                used_features: ["nfc-path-identity-v1"],
+            } as never)
+            : getRemote(id));
 
         await expect(rebuilder.fetchLocal()).rejects.toThrow(/path identity/);
 
@@ -533,13 +572,44 @@ describe("ServiceRebuilder event isolation", () => {
     });
 });
 
+function startWithReflectionEnabled({ services, settings }: ReturnType<typeof createRebuilder>) {
+    settings.suspendFileWatching = false;
+    settings.suspendParseReplicationResult = false;
+    let ready = true;
+    services.appLifecycle.isReady.mockImplementation(() => ready);
+    services.appLifecycle.resetIsReady.mockImplementation(() => { ready = false; });
+    services.appLifecycle.markIsReady.mockImplementation(() => { ready = true; });
+    const savedReflection: boolean[][] = [];
+    services.setting.saveSettingData.mockImplementation(async () => {
+        savedReflection.push([settings.suspendFileWatching, settings.suspendParseReplicationResult]);
+    });
+    return savedReflection;
+}
+
+function seedRemoteMilestone(remoteDB: ReturnType<typeof createRebuilder>["remoteDB"]): string {
+    const getRemote = remoteDB.get.getMockImplementation()!;
+    remoteDB.get.mockImplementation((docId) =>
+        docId === MILESTONE_DOCID ? Promise.resolve({ _id: docId, created: 100 } as never) : getRemote(docId)
+    );
+    return JSON.stringify(["couchdb-db", 100]);
+}
+
+async function seedResumeCheckpoint({ services, remoteDB }: ReturnType<typeof createRebuilder>, sequence: string) {
+    const id = seedRemoteMilestone(remoteDB);
+    await services.setting.config.setValue(
+        "fast-fetch-checkpoint",
+        JSON.stringify({ remote: "https://example.com/db", remoteId: id, sequence })
+    );
+}
+
 describe("ServiceRebuilder fast fetch admission", () => {
     it.each([false, true])(
         "rejects unknown features before changing the local database (resume: %s)",
         async (resume) => {
-            const { rebuilder, services } = createRebuilder();
+            const fixture = createRebuilder();
+            const { rebuilder, services } = fixture;
             if (resume) {
-                (rebuilder as any).saveFastFetchCheckpoint("https://example.com/db", "previous-sequence");
+                await seedResumeCheckpoint(fixture, "previous-sequence");
             }
             fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
             const rejection = new Error("Unknown features are in use: future-feature");
@@ -560,7 +630,8 @@ describe("ServiceRebuilder fast fetch admission", () => {
 
 describe("ServiceRebuilder fast fetch retry", () => {
     it("retries from the latest checkpoint after a transient fast fetch failure", async () => {
-        const { rebuilder, runBoundedRemoteActivity } = createRebuilder();
+        const { rebuilder, remoteDB, runBoundedRemoteActivity } = createRebuilder();
+        seedRemoteMilestone(remoteDB);
 
         fetchChangesForInitialSyncMock
             .mockImplementationOnce(async (...args: any[]) => {
@@ -577,9 +648,34 @@ describe("ServiceRebuilder fast fetch retry", () => {
         expect(fetchChangesForInitialSyncMock).toHaveBeenCalledTimes(2);
         expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("0");
         expect(fetchChangesForInitialSyncMock.mock.calls[1][4]).toBe("10-g1");
+        expect(remoteDB.get.mock.calls.filter(([id]) => id === MILESTONE_DOCID)).toHaveLength(1);
         expect(runBoundedRemoteActivity).toHaveBeenCalledWith(expect.any(Function), {
             label: "fast-fetch",
         });
+    });
+
+    it("discards a Fast Fetch checkpoint when neither attempt can identify the remote", async () => {
+        const { rebuilder, services } = createRebuilder();
+        const checkpointKey = "fast-fetch-checkpoint";
+        fetchChangesForInitialSyncMock.mockReset().mockImplementationOnce(
+            async (...args: Parameters<typeof import("@lib/pouchdb/StreamingFetch").fetchChangesForInitialSync>) => {
+                const saveCheckpoint = args[6]!;
+                await saveCheckpoint("10-g1");
+                expect(JSON.parse(await services.setting.config.getValue(checkpointKey))).toEqual({
+                    remote: "https://example.com/db",
+                    sequence: "10-g1",
+                    pathNormalizationVersion: 0,
+                });
+                throw Object.assign(new Error("connection interrupted"), { retryable: true });
+            }
+        ).mockResolvedValue(undefined);
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toBeInstanceOf(GCRemoteMismatchError);
+
+        expect(fetchChangesForInitialSyncMock).toHaveBeenCalledOnce();
+        expect(services.setting.config.delete).toHaveBeenCalledWith(checkpointKey);
+        expect(await services.setting.config.getValue(checkpointKey)).toBe("");
+        expect(services.replication.markResolved).not.toHaveBeenCalled();
     });
 
     it("does not retry a terminal fast fetch failure or finalise the local database", async () => {
@@ -836,8 +932,9 @@ describe("ServiceRebuilder fast fetch resource ownership", () => {
 
     it("keeps an old resume cursor outside the fresh-import handoff", async () => {
         fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
-        const { rebuilder, services } = createRebuilder();
-        await (rebuilder as any).saveFastFetchCheckpoint("https://example.com/db", "old-cursor");
+        const fixture = createRebuilder();
+        const { rebuilder, services } = fixture;
+        await seedResumeCheckpoint(fixture, "old-cursor");
         const { session, resource } = enableHandoff(services);
         await rebuilder.$fetchLocalDBFast(false);
         expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("old-cursor");
@@ -1079,7 +1176,448 @@ describe("ServiceRebuilder bounded remote activity", () => {
     });
 });
 
+describe("Fetch Coordinated GC admission", () => {
+    const position = {
+        remoteId: JSON.stringify(["couchdb-db", 100]),
+        databaseId: "local-db",
+        deviceId: "device",
+        lastAppliedGC: 1,
+    };
+
+    const fetchTransports = [
+        { transport: "CouchDB", remoteType: REMOTE_COUCHDB, passes: 2 },
+        { transport: "Journal", remoteType: REMOTE_MINIO, passes: 2 },
+        { transport: "P2P", remoteType: REMOTE_P2P, passes: 1 },
+    ];
+
+    it.each(fetchTransports)("allows a healthy $transport Fetch", async ({ remoteType, passes }) => {
+        const { rebuilder, services, settings } = createRebuilder();
+        settings.remoteType = remoteType;
+
+        await rebuilder.fetchLocal(false, true);
+
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+        expect(services.replication.replicateAllFromRemoteForRebuild).toHaveBeenCalledTimes(passes);
+    });
+
+    it.each(fetchTransports)("checks activeRun before changing $transport Fetch settings", async ({ remoteType }) => {
+        const { rebuilder, services, settings } = createRebuilder();
+        settings.remoteType = remoteType;
+        services.database.localDatabase.localDatabase.get.mockResolvedValueOnce({
+            ...position,
+            activeRun: { remoteId: position.remoteId, runId: "run" },
+        });
+
+        await expect(rebuilder.fetchLocal(false, true)).rejects.toThrow("owns an unfinished Coordinated GC run");
+
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+        expect(services.setting.applyPartial).not.toHaveBeenCalled();
+        expect(services.control.applySettings).not.toHaveBeenCalled();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(services.replication.replicateAllFromRemoteForRebuild).not.toHaveBeenCalled();
+    });
+
+    it.each(["standard", "fast"] as const)("checks activeRun before changing %s Fetch settings", async (kind) => {
+        const { rebuilder, services } = createRebuilder();
+        const local = services.database.localDatabase.localDatabase;
+        services.database.localDatabaseDirect = { dbname: "vault-app", localDatabase: local };
+        local.get.mockResolvedValueOnce({
+            ...position,
+            activeRun: { remoteId: position.remoteId, runId: "run" },
+        });
+        const fetch = kind === "standard" ? rebuilder.fetchLocal() : rebuilder.fetchLocalDBFast(false);
+        await expect(fetch).rejects.toThrow("owns an unfinished Coordinated GC run");
+        expect(services.setting.applyPartial).not.toHaveBeenCalled();
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["standard", "unopened"],
+        ["fast", "other owner"],
+    ] as const)("stops %s Fetch before settings when the reset target is %s", async (kind, selection) => {
+        const { rebuilder, services } = createRebuilder("previous");
+        const local = services.database.localDatabase.localDatabase;
+        services.database.localDatabaseDirect = selection === "unopened"
+            ? undefined
+            : { dbname: "vault-previous", localDatabase: local };
+
+        const fetch = kind === "standard" ? rebuilder.fetchLocal() : rebuilder.fetchLocalDBFast(false);
+        await expect(fetch).rejects.toThrow("open the selected local database");
+        expect(services.database.runBeforeResetActiveDatabase).toHaveBeenCalledWith("vault-app");
+        expect(local.get).not.toHaveBeenCalled();
+        expect(services.databaseEvents.onBeforeResetDatabase).not.toHaveBeenCalled();
+        expect(services.database.openDatabase).not.toHaveBeenCalled();
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+        expect(services.setting.applyPartial).not.toHaveBeenCalled();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])("reports the Fast Fetch preflight failure when closing also fails (admission fails: %s)", async (admissionFails) => {
+        const { rebuilder, services, remoteDB } = createRebuilder();
+        const refusal = new GCRemoteMismatchError("Remote changed during Fast Fetch admission");
+        const closeFailure = new Error("Remote close failed");
+        const close = vi.fn().mockRejectedValue(closeFailure);
+        services.remote.connect.mockResolvedValueOnce({ db: remoteDB, close });
+        const prepare = vi.spyOn(services.remote.couchDBTransferParticipant, "prepareFetchConnection");
+        if (admissionFails) {
+            prepare.mockRejectedValueOnce(refusal);
+        }
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toBe(admissionFails ? refusal : closeFailure);
+        expect(prepare).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalledOnce();
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+    });
+
+    it("rejects an incompatible fresh Fast Fetch before changing settings", async () => {
+        const { rebuilder, services, remoteDB } = createRebuilder();
+        const getRemote = remoteDB.get.getMockImplementation()!;
+        remoteDB.get.mockImplementation((id) => id === COUCHDB_GC_CONTROL_ID
+            ? Promise.resolve({ _id: id, _rev: "1-control", state: "open", completedGeneration: 0, members: [] } as never)
+            : getRemote(id));
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow("stored milestone");
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+        expect(services.setting.applyPartial).not.toHaveBeenCalled();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+    });
+
+    it.each(["path check", "settings application"] as const)(
+        "rejects a fresh Fast Fetch if GC is enabled during %s",
+        async (boundary) => {
+            const fixture = createRebuilder();
+            const { rebuilder, services, settings, remoteDB } = fixture;
+            const savedReflection = startWithReflectionEnabled(fixture);
+            settings.readChunksOnline = true;
+            settings.pathNormalizationVersion = 1;
+            const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+            const getRemote = remoteDB.get.getMockImplementation()!;
+            remoteDB.get.mockImplementation((id) =>
+                id === COUCHDB_GC_CONTROL_ID || id === MILESTONE_DOCID ? remote.get(id) as never : getRemote(id)
+            );
+            const enableGC = async () => {
+                await remote.put({ _id: COUCHDB_GC_CONTROL_ID, state: "open", completedGeneration: 0, members: [] });
+            };
+            if (boundary === "path check") {
+                services.storageAccess.getFileNames.mockImplementationOnce(async () => {
+                    await enableGC();
+                    return [];
+                });
+            } else {
+                services.control.applySettings.mockImplementationOnce(enableGC);
+            }
+            try {
+                await remote.put({ _id: MILESTONE_DOCID, created: 100 });
+                await expect(rebuilder.fetchLocalDBFast(false)).rejects.toBeInstanceOf(GCSettingsIncompatibleError);
+                expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+                if (boundary === "path check") {
+                    expect(services.control.applySettings).not.toHaveBeenCalled();
+                } else {
+                    expect(services.control.applySettings).toHaveBeenCalledOnce();
+                    expect(savedReflection).toEqual([[true, true], [false, false]]);
+                    expect(services.vault.scanVault).toHaveBeenCalledExactlyOnceWith(true);
+                    expect(services.vault.scanVault.mock.invocationCallOrder[0]).toBeLessThan(
+                        services.appLifecycle.markIsReady.mock.invocationCallOrder[0]
+                    );
+                }
+                expect(services.appLifecycle.isReady()).toBe(true);
+            } finally {
+                await remote.destroy();
+            }
+        }
+    );
+
+    it.each(["unopened", "other owner"])("stops Fast Fetch resume before settings when %s", async (selection) => {
+        const fixture = createRebuilder();
+        const { rebuilder, services } = fixture;
+        const local = services.database.localDatabase.localDatabase;
+        services.database.localDatabaseDirect = selection === "unopened"
+            ? undefined
+            : { dbname: "other-vault", localDatabase: local };
+        await seedResumeCheckpoint(fixture, "12-g1");
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow("open the selected local database");
+        expect(services.databaseEvents.onBeforeResetDatabase).not.toHaveBeenCalled();
+        expect(local.get).not.toHaveBeenCalled();
+        expect(services.database.openDatabase).not.toHaveBeenCalled();
+        expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+        expect(services.setting.applyPartial).not.toHaveBeenCalled();
+        expect(services.control.applySettings).not.toHaveBeenCalled();
+    });
+
+    it.each(["active run", "different remote"])(
+        "refuses Fast Fetch resume with %s before changing settings",
+        async (reason) => {
+            const { rebuilder, services, remoteDB } = createRebuilder();
+            const local = services.database.localDatabase.localDatabase;
+            services.database.localDatabaseDirect = { dbname: "vault-app", localDatabase: local };
+            local.get.mockResolvedValue({
+                ...position,
+                ...(reason === "active run" ? { activeRun: { remoteId: position.remoteId, runId: "run" } } : {}),
+            });
+            const getRemote = remoteDB.get.getMockImplementation()!;
+            remoteDB.get.mockImplementation((id) =>
+                id === MILESTONE_DOCID
+                    ? Promise.resolve({ _id: MILESTONE_DOCID, created: reason === "active run" ? 100 : 200 } as never)
+                    : getRemote(id)
+            );
+            await services.setting.config.setValue(
+                "fast-fetch-checkpoint",
+                JSON.stringify({ remote: "https://example.com/db", sequence: "12-g1", remoteId: JSON.stringify(["couchdb-db", reason === "active run" ? 100 : 200]) })
+            );
+            fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+
+            await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow(
+                reason === "active run" ? "owns an unfinished Coordinated GC run" : "Please back up unsynchronised edits"
+            );
+            expect(services.setting.suspendExtraSync).not.toHaveBeenCalled();
+            expect(services.setting.applyPartial).not.toHaveBeenCalled();
+            expect(services.control.applySettings).not.toHaveBeenCalled();
+            expect(fetchChangesForInitialSyncMock).not.toHaveBeenCalled();
+        }
+    );
+
+    it("reuses the admitted remote identity for a retry and checks it again on a new resume", async () => {
+        const fixture = createRebuilder();
+        const { rebuilder, services, remoteDB } = fixture;
+        await seedResumeCheckpoint(fixture, "12-g1");
+        const getRemote = remoteDB.get.getMockImplementation()!;
+        const interrupted = Object.assign(new Error("connection interrupted"), { retryable: true });
+        const stopped = new Error("Stream stopped before completing");
+        fetchChangesForInitialSyncMock.mockReset()
+            .mockImplementationOnce(async () => {
+                remoteDB.get.mockImplementation((id) =>
+                    id === MILESTONE_DOCID ? Promise.resolve({ _id: id, created: 200 } as never) : getRemote(id)
+                );
+                throw interrupted;
+            })
+            .mockRejectedValueOnce(stopped);
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toBe(stopped);
+        expect(fetchChangesForInitialSyncMock.mock.calls.map((args) => args[4])).toEqual(["12-g1", "12-g1"]);
+        expect(remoteDB.get.mock.calls.filter(([id]) => id === MILESTONE_DOCID)).toHaveLength(1);
+        expect(services.setting.config.delete).not.toHaveBeenCalledWith("fast-fetch-checkpoint");
+
+        fetchChangesForInitialSyncMock.mockResolvedValueOnce(undefined);
+        await rebuilder.fetchLocalDBFast(false);
+        expect(fetchChangesForInitialSyncMock.mock.calls[2][4]).toBe("0");
+        expect(remoteDB.get.mock.calls.filter(([id]) => id === MILESTONE_DOCID)).toHaveLength(2);
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+    });
+
+    it.each(["resume", "retry", "fresh without a remote identity"] as const)(
+        "refuses a new local GC reservation before a Fast Fetch attempt (%s)",
+        async (boundary) => {
+            const fixture = createRebuilder();
+            const { rebuilder, services, remoteDB } = fixture;
+            const savedReflection = startWithReflectionEnabled(fixture);
+            if (boundary !== "fresh without a remote identity") {
+                await seedResumeCheckpoint(fixture, "12-g1");
+            }
+            const local = services.database.localDatabase.localDatabase;
+            const reserveRun = () => {
+                local.get.mockResolvedValue({
+                    ...position,
+                    activeRun: { remoteId: position.remoteId, runId: "new-run" },
+                });
+            };
+            fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+            if (boundary === "resume") {
+                services.control.applySettings.mockImplementationOnce(async () => reserveRun());
+            } else if (boundary === "retry") {
+                fetchChangesForInitialSyncMock.mockImplementationOnce(async (
+                    ...args: Parameters<typeof import("@lib/pouchdb/StreamingFetch").fetchChangesForInitialSync>
+                ) => {
+                    await args[6]?.("13-g1");
+                    reserveRun();
+                    throw Object.assign(new Error("connection interrupted"), { retryable: true });
+                });
+            } else {
+                services.database.resetDatabaseForCurrentSettings.mockImplementationOnce(async () => {
+                    reserveRun();
+                    return true;
+                });
+            }
+
+            await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow("owns an unfinished Coordinated GC run");
+
+            expect(fetchChangesForInitialSyncMock).toHaveBeenCalledTimes(boundary === "retry" ? 1 : 0);
+            expect(remoteDB.get.mock.calls.filter(([id]) => id === MILESTONE_DOCID)).toHaveLength(1);
+            expect(services.setting.config.delete).not.toHaveBeenCalledWith("fast-fetch-checkpoint");
+            expect(services.replication.markResolved).not.toHaveBeenCalled();
+            if (boundary === "resume") {
+                expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+                expect(savedReflection).toEqual([[true, true], [false, false]]);
+                expect(services.vault.scanVault).toHaveBeenCalledExactlyOnceWith(true);
+                expect(services.appLifecycle.isReady()).toBe(true);
+            } else {
+                expect(savedReflection).toEqual([[true, true]]);
+                expect(services.appLifecycle.isReady()).toBe(false);
+            }
+        }
+    );
+
+    it("restores reflection when a remote mismatch refuses the first resumed Fast Fetch attempt", async () => {
+        const fixture = createRebuilder();
+        const { rebuilder, services, remoteDB } = fixture;
+        const savedReflection = startWithReflectionEnabled(fixture);
+        await seedResumeCheckpoint(fixture, "12-g1");
+        const local = services.database.localDatabase.localDatabase;
+        services.control.applySettings.mockImplementationOnce(async () => {
+            local.get.mockResolvedValue({ ...position, remoteId: JSON.stringify(["couchdb-db", 200]) });
+        });
+        fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toBeInstanceOf(GCRemoteMismatchError);
+
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(fetchChangesForInitialSyncMock).not.toHaveBeenCalled();
+        expect(remoteDB.get.mock.calls.filter(([id]) => id === MILESTONE_DOCID)).toHaveLength(1);
+        expect(services.setting.config.delete).not.toHaveBeenCalledWith("fast-fetch-checkpoint");
+        expect(savedReflection).toEqual([[true, true], [false, false]]);
+        expect(services.vault.scanVault).toHaveBeenCalledExactlyOnceWith(true);
+        expect(services.appLifecycle.isReady()).toBe(true);
+    });
+
+    it("stops Fast Fetch resume if settings application replaces the admitted database", async () => {
+        const fixture = createRebuilder();
+        const { rebuilder, services } = fixture;
+        await seedResumeCheckpoint(fixture, "12-g1");
+        const local = services.database.localDatabase.localDatabase;
+        services.control.applySettings.mockImplementationOnce(async () => {
+            services.database.localDatabaseDirect = { dbname: "vault-app", localDatabase: { ...local } };
+        });
+        fetchChangesForInitialSyncMock.mockClear();
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow("selected local database changed");
+        expect(services.database.openDatabase).not.toHaveBeenCalled();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(fetchChangesForInitialSyncMock).not.toHaveBeenCalled();
+    });
+
+    it.each([0, 1])("preserves the resume checkpoint when a DB with %i entries still owns the run", async (doc_count) => {
+        const { rebuilder, services, remoteDB } = createRebuilder();
+        await services.setting.config.setValue(
+            "fast-fetch-checkpoint",
+            JSON.stringify({ remote: "https://example.com/db", sequence: "12-g1", remoteId: position.remoteId })
+        );
+        const local = services.database.localDatabase.localDatabase;
+        local.info.mockResolvedValue({ doc_count });
+        local.get.mockResolvedValue({
+            ...position,
+            lastAppliedGC: 0,
+            activeRun: { remoteId: position.remoteId, runId: "run" },
+        });
+        const getRemote = remoteDB.get.getMockImplementation()!;
+        remoteDB.get.mockImplementation((id) =>
+            id === MILESTONE_DOCID
+                ? Promise.resolve({ _id: MILESTONE_DOCID, created: 100 } as never)
+                : getRemote(id)
+        );
+        fetchChangesForInitialSyncMock.mockClear();
+
+        await expect(rebuilder.fetchLocalDBFast(false)).rejects.toThrow("owns an unfinished Coordinated GC run");
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(services.setting.config.delete).not.toHaveBeenCalledWith("fast-fetch-checkpoint");
+        expect(fetchChangesForInitialSyncMock).not.toHaveBeenCalled();
+    });
+
+
+    it.each([undefined, JSON.stringify(["couchdb-db", 100])])(
+        "starts fresh after reopening Fast Fetch with a missing or stale remote identity",
+        async (remoteId) => {
+            const { rebuilder, services, remoteDB } = createRebuilder();
+            const getRemote = remoteDB.get.getMockImplementation()!;
+            remoteDB.get.mockImplementation((id) =>
+                id === MILESTONE_DOCID ? Promise.resolve({ _id: id, created: 200 } as never) : getRemote(id)
+            );
+            await services.setting.config.setValue(
+                "fast-fetch-checkpoint",
+                JSON.stringify({ remote: "https://example.com/db", sequence: "12-old", remoteId })
+            );
+            fetchChangesForInitialSyncMock.mockReset().mockImplementationOnce(async (...args: any[]) => {
+                await args[6]("13-new");
+            });
+
+            await rebuilder.fetchLocalDBFast(false);
+
+            expect(services.databaseEvents.onBeforeResetDatabase).toHaveBeenCalled();
+            expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+            expect(services.database.openDatabase).not.toHaveBeenCalled();
+            expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("0");
+            expect(services.setting.config.delete.mock.invocationCallOrder[0]).toBeLessThan(
+                services.setting.suspendExtraSync.mock.invocationCallOrder[0]
+            );
+            expect(services.setting.config.setValue).toHaveBeenCalledWith(
+                "fast-fetch-checkpoint",
+                expect.stringContaining(JSON.stringify(JSON.stringify(["couchdb-db", 200])))
+            );
+        }
+    );
+    it.each(["standard", "fast"] as const)("allows explicit %s Fetch to replace an applied DB", async (kind) => {
+        const { rebuilder, services, remoteDB } = createRebuilder();
+        const local = services.database.localDatabase.localDatabase;
+        services.database.localDatabaseDirect = { dbname: "vault-app", localDatabase: local };
+        local.get.mockResolvedValue(position);
+        const getRemote = remoteDB.get.getMockImplementation()!;
+        remoteDB.get.mockImplementation((id) => {
+            if (id === MILESTONE_DOCID) return Promise.resolve({ _id: MILESTONE_DOCID, created: 200 } as never);
+            if (id === COUCHDB_GC_CONTROL_ID) return Promise.resolve({
+                _id: COUCHDB_GC_CONTROL_ID, _rev: "1-control", state: "open", completedGeneration: 0, members: [],
+            } as never);
+            return getRemote(id);
+        });
+        const reachedReset = new Error("reset boundary");
+        services.database.resetDatabaseForCurrentSettings.mockRejectedValueOnce(reachedReset);
+        const fetch = kind === "standard" ? rebuilder.fetchLocal() : rebuilder.fetchLocalDBFast(false);
+        await expect(fetch).rejects.toBe(reachedReset);
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+    });
+});
+
 describe("ServiceRebuilder readiness boundary", () => {
+    it.each(["standard", "fast"] as const)("restores reflection after a late %s Fetch reset veto", async (kind) => {
+        const fixture = createRebuilder("app");
+        const { rebuilder, services } = fixture;
+        const savedReflection = startWithReflectionEnabled(fixture);
+        const veto = new DatabaseResetVetoError("The reset was refused before teardown.");
+        services.database.resetDatabaseForCurrentSettings.mockRejectedValueOnce(veto);
+
+        const fetch = kind === "standard" ? rebuilder.fetchLocal() : rebuilder.fetchLocalDBFast(false);
+        await expect(fetch).rejects.toBe(veto);
+
+        expect(savedReflection).toEqual([[true, true], [false, false]]);
+        expect(services.vault.scanVault).toHaveBeenCalledExactlyOnceWith(true);
+        expect(services.setting.saveSettingData.mock.invocationCallOrder[1]).toBeLessThan(
+            services.vault.scanVault.mock.invocationCallOrder[0]
+        );
+        expect(services.vault.scanVault.mock.invocationCallOrder[0]).toBeLessThan(
+            services.appLifecycle.markIsReady.mock.invocationCallOrder[0]
+        );
+        expect(services.appLifecycle.isReady()).toBe(true);
+    });
+
+    it("keeps reflection suspended when a reset failure follows physical database replacement", async () => {
+        const fixture = createRebuilder("app");
+        const { rebuilder, services, settings } = fixture;
+        const savedReflection = startWithReflectionEnabled(fixture);
+        const local = services.database.localDatabase.localDatabase;
+        const failure = new DatabaseResetVetoError("A hook failed after replacing the database.");
+        services.database.resetDatabaseForCurrentSettings.mockImplementationOnce(async () => {
+            services.database.localDatabaseDirect = { dbname: "vault-app", localDatabase: { ...local } };
+            throw failure;
+        });
+
+        await expect(rebuilder.fetchLocal()).rejects.toBe(failure);
+
+        expect(savedReflection).toEqual([[true, true]]);
+        expect(settings.suspendFileWatching).toBe(true);
+        expect(settings.suspendParseReplicationResult).toBe(true);
+        expect(services.vault.scanVault).not.toHaveBeenCalled();
+        expect(services.appLifecycle.isReady()).toBe(false);
+    });
+
     it("uses the rebuild-only pull and marks Standard Fetch ready after finalisation", async () => {
         const { rebuilder, services } = createRebuilder();
 

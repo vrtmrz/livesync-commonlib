@@ -56,10 +56,42 @@ interface PreparedSettingSave {
     persisted: PersistedSettings;
     runtime: ObsidianLiveSyncSettings;
     patch: Partial<ObsidianLiveSyncSettings>;
+    coordinatedGCAdjusted: boolean;
     passphrase: string | false;
 }
 
 class ConfigurationPassphraseError extends Error {}
+
+const COORDINATED_GC_ADJUSTMENT_NOTICE =
+    "Coordinated Garbage Collection is enabled. Incompatible settings were turned off.";
+
+function adjustCoordinatedGCSettingsInPlace(
+    settings: Pick<ObsidianLiveSyncSettings, "useCoordinatedGC" | "readChunksOnline" | "useEden">,
+    patch?: Partial<ObsidianLiveSyncSettings>
+): boolean {
+    // Missing or malformed values from older or imported settings leave the opt-in disabled.
+    if (typeof settings.useCoordinatedGC !== "boolean") {
+        settings.useCoordinatedGC = false;
+        if (patch) {
+            patch.useCoordinatedGC = false;
+        }
+    }
+    if (settings.useCoordinatedGC !== true) {
+        return false;
+    }
+    let adjusted = false;
+    for (const key of ["readChunksOnline", "useEden"] as const) {
+        if (!settings[key]) {
+            continue;
+        }
+        settings[key] = false;
+        if (patch) {
+            patch[key] = false;
+        }
+        adjusted = true;
+    }
+    return adjusted;
+}
 
 export abstract class SettingService<T extends ServiceContext = ServiceContext>
     extends ServiceBase<T>
@@ -116,6 +148,15 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
      * @param settings The settings to adjust.
      */
     adjustSettings(settings: ObsidianLiveSyncSettings): Promise<ObsidianLiveSyncSettings> {
+        if (typeof settings.useCoordinatedGC !== "boolean") {
+            settings.useCoordinatedGC = false;
+        }
+        const coordinatedGCSettings = {
+            useCoordinatedGC: settings.useCoordinatedGC,
+            readChunksOnline: settings.readChunksOnline,
+            useEden: settings.useEden,
+        };
+        adjustCoordinatedGCSettingsInPlace(coordinatedGCSettings);
         settings.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(settings.acceptUnencryptedContent);
         if (
             migrateLegacyRemoteConfigurationsInPlace(settings, (message) => {
@@ -156,7 +197,7 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
         } else if (!(settings.chunkSplitterVersion in ChunkAlgorithmNames)) {
             settings.chunkSplitterVersion = "";
         }
-        return Promise.resolve(settings);
+        return Promise.resolve({ ...settings, ...coordinatedGCSettings });
     }
     /**
      * Get the unique name for identify the device.
@@ -322,6 +363,7 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
             Object.assign(settings, patch);
             Object.assign(savedPatch, patch);
         }
+        const coordinatedGCAdjusted = adjustCoordinatedGCSettingsInPlace(settings, savedPatch);
         const runtime = this.cloneSettings(settings);
         const idKey = configuredIdKey(settings);
         const configurationPassphrase = selectedPassphrase ?? (await this.getSavingPassphrase(settings));
@@ -398,7 +440,7 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
             await this.encryptRemoteConfigurationUris(settings, configurationPassphrase);
         }
         const persisted = prepareSettingsForPersistence(settings);
-        return { persisted, runtime, patch: savedPatch, passphrase: configurationPassphrase };
+        return { persisted, runtime, patch: savedPatch, coordinatedGCAdjusted, passphrase: configurationPassphrase };
     }
 
     private async writePreparedSettings(prepared: PreparedSettingSave): Promise<void> {
@@ -416,6 +458,9 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
         this.settings.encryptedIdDerivationKey = prepared.persisted.encryptedIdDerivationKey;
         this._lastPersistedSettings = prepared.runtime;
         if (prepared.passphrase) this.rememberPassphrase(prepared.runtime, prepared.passphrase);
+        if (prepared.coordinatedGCAdjusted) {
+            this._log(COORDINATED_GC_ADJUSTMENT_NOTICE, LOG_LEVEL_NOTICE);
+        }
         void this.onSettingSaved(prepared.persisted);
     }
 
@@ -578,10 +623,15 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
     }
     async applyExternalSettings(partial: Partial<ObsidianLiveSyncSettings>, saveImmediately?: boolean): Promise<void> {
         try {
-            this.settings = await this.adjustSettings({
+            const candidate = {
                 ...this.settings,
                 ...omitP2PRuntimeSettings(partial),
-            });
+            };
+            const coordinatedGCAdjusted = adjustCoordinatedGCSettingsInPlace(candidate);
+            this.settings = await this.adjustSettings(candidate);
+            if (coordinatedGCAdjusted) {
+                this._log(COORDINATED_GC_ADJUSTMENT_NOTICE, LOG_LEVEL_NOTICE);
+            }
         } catch (ex) {
             this._log("Error in applying external settings: ", LOG_LEVEL_URGENT);
             this._log(ex, LOG_LEVEL_VERBOSE);
@@ -868,6 +918,10 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
         // I wonder can we call here.
         this.onDisplayLanguageChanged?.(this.settings.displayLanguage);
 
+        const useCoordinatedGC = this.settings.useCoordinatedGC;
+        const coordinatedGCAdjusted = adjustCoordinatedGCSettingsInPlace(this.settings);
+        const correctedCoordinatedGCSettings =
+            coordinatedGCAdjusted || useCoordinatedGC !== this.settings.useCoordinatedGC;
         await this.adjustSettings(this.settings);
         const migratedLegacyRemoteConfigurations =
             !hadRemoteConfigurations && Object.keys(this.settings.remoteConfigurations ?? {}).length > 0;
@@ -938,9 +992,15 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
 
         if (
             !prepared.isFromFutureSchema &&
-            (prepared.changed || migratedLegacyRemoteConfigurations || migratedP2PActiveRemoteConfiguration)
+            (prepared.changed ||
+                migratedLegacyRemoteConfigurations ||
+                migratedP2PActiveRemoteConfiguration ||
+                correctedCoordinatedGCSettings)
         ) {
             await this.saveSettingData();
+        }
+        if (coordinatedGCAdjusted) {
+            this._log(COORDINATED_GC_ADJUSTMENT_NOTICE, LOG_LEVEL_NOTICE);
         }
 
         this._lastPersistedSettings = this.cloneSettings(this.settings);

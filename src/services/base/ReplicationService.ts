@@ -1,3 +1,4 @@
+import { NOOP_PEER_COMPATIBILITY_POLICY, type PeerCompatibilityPolicy } from "@lib/replication/trystero/peerCompatibility.ts";
 import { UnsupportedEncryptedDocumentFormatError } from "@lib/replication/UnsupportedEncryptedDocumentFormatError.ts";
 import {
     LOG_LEVEL_INFO,
@@ -198,6 +199,17 @@ export abstract class ReplicationService<T extends ServiceContext = ServiceConte
     private _unresolvedErrorManager: UnresolvedErrorManager;
     private readonly _evaluateReadiness: ReplicationReadinessEvaluator;
     private readonly _typedReplication: TypedReplicationCoordinator;
+    private _peerCompatibility = NOOP_PEER_COMPATIBILITY_POLICY;
+
+    /** Return the host's configured peer compatibility policy or the default policy. */
+    get peerCompatibility(): PeerCompatibilityPolicy {
+        return this._peerCompatibility;
+    }
+
+    /** Install the policy for P2P transfers performed by this host. */
+    setPeerCompatibility(policy: PeerCompatibilityPolicy): void {
+        this._peerCompatibility = policy;
+    }
 
     showError(msg: string, max_log_level: LOG_LEVEL = LOG_LEVEL_NOTICE) {
         this._unresolvedErrorManager.showError(msg, max_log_level);
@@ -270,6 +282,9 @@ export abstract class ReplicationService<T extends ServiceContext = ServiceConte
      * Process a synchronisation result document.
      */
     readonly processSynchroniseResult = handlers<IReplicationService>().firstApplicable("processSynchroniseResult");
+
+
+    readonly suspendPeerTransport = handlers<IReplicationService>().dispatchParallel("suspendPeerTransport");
 
     /**
      * Process a synchronisation result document for optional entries i.e., hidden files.

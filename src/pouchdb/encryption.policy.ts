@@ -1,8 +1,5 @@
 import {
-    type AnyEntry,
-    type EntryLeaf,
     type DatabaseEntry,
-    type DocumentID,
     type E2EEAlgorithm,
     E2EEAlgorithms,
     EntryTypes,
@@ -24,14 +21,20 @@ import {
     ENCRYPT_V2_PREFIX,
     ENCRYPT_V3_PREFIX,
 } from "octagonal-wheels/encryption/encryption";
-import { EDEN_ENCRYPTED_KEY, EDEN_ENCRYPTED_KEY_HKDF, shouldDecryptEden } from "./encryption.eden.ts";
+import {
+    EDEN_ENCRYPTED_KEY,
+    EDEN_ENCRYPTED_KEY_HKDF,
+    getEdenRecord,
+    hasInvalidEdenDocument,
+    shouldDecryptEden,
+} from "./encryption.eden.ts";
 
 const METADATA_ONLY_ENTRY_TYPES = new Set<string>([
     EntryTypes.NOTE_BINARY,
     EntryTypes.NOTE_PLAIN,
     EntryTypes.INTERNAL_FILE,
 ]);
-const ENCRYPTED_EDEN_KEYS = new Set([EDEN_ENCRYPTED_KEY, EDEN_ENCRYPTED_KEY_HKDF]);
+const ENCRYPTED_EDEN_KEYS: ReadonlySet<string> = new Set([EDEN_ENCRYPTED_KEY, EDEN_ENCRYPTED_KEY_HKDF]);
 const CONTROL_DOCUMENT_TYPES = new Map<string, string>([
     [DOCID_SYNC_PARAMETERS, EntryTypes.SYNC_PARAMETERS],
     [MILESTONE_DOCID, EntryTypes.MILESTONE_INFO],
@@ -39,6 +42,15 @@ const CONTROL_DOCUMENT_TYPES = new Map<string, string>([
     [SYNCINFO_ID, EntryTypes.SYNC_INFO],
     [VERSIONING_DOCID, EntryTypes.VERSION_INFO],
 ]);
+
+/**
+ * Test for the explicit marker of an encrypted document body.
+ * @param doc - The stored document to inspect.
+ * @returns Whether the encryption marker is true.
+ */
+export function isMarkedEncrypted(doc: DatabaseEntry): boolean {
+    return "e_" in doc && doc.e_ === true;
+}
 
 function hasReadableBody(value: unknown): boolean {
     // Legacy text readers pass JSON values to Blob, which also converts non-string values.
@@ -50,26 +62,29 @@ function isEncryptedEdenKey(key: string, algorithm: E2EEAlgorithm): boolean {
     return key === EDEN_ENCRYPTED_KEY || (key === EDEN_ENCRYPTED_KEY_HKDF && algorithm !== E2EEAlgorithms.ForceV1);
 }
 
-function hasPlaintextEden(record: Record<string, unknown>, algorithm: E2EEAlgorithm): boolean {
-    const eden = record.eden;
-    if (typeof eden !== "object" || eden === null) return false;
+function hasPlaintextEden(doc: DatabaseEntry, algorithm: E2EEAlgorithm): boolean {
+    const eden = getEdenRecord(doc);
+    if (!eden) {
+        return false;
+    }
     const keys = Object.keys(eden);
     return keys.some((key) => !isEncryptedEdenKey(key, algorithm));
 }
 
-function hasUnsupportedEncryptedEden(record: Record<string, unknown>, algorithm: E2EEAlgorithm): boolean {
-    const eden = record.eden;
-    if (typeof eden !== "object" || eden === null) return false;
+function hasUnsupportedEncryptedEden(doc: DatabaseEntry, algorithm: E2EEAlgorithm): boolean {
+    const eden = getEdenRecord(doc);
+    if (!eden) {
+        return false;
+    }
     return Object.keys(eden).some(
-        (key) => ENCRYPTED_EDEN_KEYS.has(key as DocumentID) && !isEncryptedEdenKey(key, algorithm)
+        (key) => ENCRYPTED_EDEN_KEYS.has(key) && !isEncryptedEdenKey(key, algorithm)
     );
 }
 
-function getUnencryptedContentKinds(doc: AnyEntry | EntryLeaf, algorithm: E2EEAlgorithm): UnencryptedContentKind[] {
-    const record = doc as unknown as Record<string, unknown>;
-    const documentId = typeof record._id === "string" ? record._id : "";
-    const type = record.type;
-    if (record._deleted === true || documentId.startsWith("_local/")) return [];
+function getUnencryptedContentKinds(doc: DatabaseEntry, algorithm: E2EEAlgorithm): UnencryptedContentKind[] {
+    const documentId = typeof doc._id === "string" ? doc._id : "";
+    const type = "type" in doc ? doc.type : undefined;
+    if (doc._deleted === true || documentId.startsWith("_local/")) return [];
 
     // Chunk IDs are consumed by the chunk fetch path even if a remote forges a
     // Metadata or control type. A control ID is exempt only with its real type.
@@ -79,11 +94,11 @@ function getUnencryptedContentKinds(doc: AnyEntry | EntryLeaf, algorithm: E2EEAl
     if (!isChunkId && isControlDocument) return [];
 
     const isChunkBody = isChunkId || type === EntryTypes.CHUNK || type === EntryTypes.CHUNK_PACK;
-    if (!isChunkBody && METADATA_ONLY_ENTRY_TYPES.has(type as string) && record.deleted === true) return [];
+    if (!isChunkBody && typeof type === "string" && METADATA_ONLY_ENTRY_TYPES.has(type) && "deleted" in doc && doc.deleted === true) return [];
 
     const kinds: UnencryptedContentKind[] = [];
-    if (hasPlaintextEden(record, algorithm)) kinds.push("eden");
-    if (hasReadableBody(record.data)) kinds.push(isChunkBody ? "chunk" : "inline-note");
+    if (hasPlaintextEden(doc, algorithm)) kinds.push("eden");
+    if ("data" in doc && hasReadableBody(doc.data)) kinds.push(isChunkBody ? "chunk" : "inline-note");
     return kinds;
 }
 
@@ -119,52 +134,64 @@ export function hasForceV1CiphertextHeaderFor(data: unknown): boolean {
     }
 }
 
+function hasUnmarkedForceV1ChunkCiphertext(
+    doc: DatabaseEntry,
+    algorithm: E2EEAlgorithm,
+    hasForceV1CiphertextHeader: boolean
+): boolean {
+    if (algorithm !== E2EEAlgorithms.ForceV1 || !hasForceV1CiphertextHeader) {
+        return false;
+    }
+    if ("e_" in doc && doc.e_) {
+        return false;
+    }
+    return isEncryptedChunkEntry(doc);
+}
+
 export function assertUnencryptedContentPolicy(
-    doc: AnyEntry | EntryLeaf,
+    doc: DatabaseEntry,
     algorithm: E2EEAlgorithm,
     acceptUnencryptedContent: boolean,
     hasForceV1CiphertextHeader = false
 ): void {
+    if (!acceptUnencryptedContent && hasInvalidEdenDocument(doc)) {
+        throw new UnencryptedContentRejectedError(doc._id, "eden");
+    }
     const contentKinds = getUnencryptedContentKinds(doc, algorithm);
     if (contentKinds.length === 0) return;
 
-    const record = doc as unknown as Record<string, unknown>;
-    if (hasUnsupportedEncryptedEden(record, algorithm)) {
-        throw new Error("Encrypted Eden uses a representation which this E2EE reader cannot decrypt.");
+    if (hasUnsupportedEncryptedEden(doc, algorithm)) {
+        throw new UnsupportedEncryptedDocumentFormatError({
+            message: "Encrypted Eden uses a representation which this E2EE reader cannot decrypt.",
+        });
     }
     const dataIsHandledByExistingDecryptor =
-        isEncryptedChunkEntry(doc as DatabaseEntry) || isSyncInfoEntry(doc as DatabaseEntry);
+        isEncryptedChunkEntry(doc) || isSyncInfoEntry(doc);
     const forceV1DecryptsMarkedData =
         algorithm === E2EEAlgorithms.ForceV1 &&
-        (dataIsHandledByExistingDecryptor || isObfuscatedEntry(doc as DatabaseEntry) || shouldDecryptEden(doc));
+        (dataIsHandledByExistingDecryptor || isObfuscatedEntry(doc) || shouldDecryptEden(doc));
     for (const contentKind of contentKinds) {
-        if (contentKind !== "eden" && record.e_ === true) {
+        if (contentKind !== "eden" && isMarkedEncrypted(doc)) {
             if (forceV1DecryptsMarkedData || dataIsHandledByExistingDecryptor) continue;
             // The encryption marker puts this data outside the plaintext
             // policy. Acceptance requires a reader that can decode this shape.
             throw new UnsupportedEncryptedDocumentFormatError();
         }
-        if (
-            contentKind === "chunk" &&
-            algorithm === E2EEAlgorithms.ForceV1 &&
-            !record.e_ &&
-            isEncryptedChunkEntry(doc as DatabaseEntry) &&
-            hasForceV1CiphertextHeader
-        ) {
+        if (contentKind === "chunk" && hasUnmarkedForceV1ChunkCiphertext(doc, algorithm, hasForceV1CiphertextHeader)) {
             continue;
         }
         if (!acceptUnencryptedContent) throw new UnencryptedContentRejectedError(doc._id, contentKind);
     }
 }
 
-type EncryptedEntry = (AnyEntry | EntryLeaf) & { data: string };
+type EncryptedEntry = DatabaseEntry & { data: string };
 
 /** Identify a body handled by the V1 decryptor; authentication remains with the decryptor. */
 export function isEncryptedEntry(
-    doc: AnyEntry | EntryLeaf,
+    doc: DatabaseEntry,
     hasForceV1CiphertextHeader: boolean
 ): doc is EncryptedEntry {
-    const hasMarkedCiphertext = "e_" in doc && doc.e_ === true;
+    const hasMarkedCiphertext = isMarkedEncrypted(doc);
     const shouldDecryptData =
         isEncryptedChunkEntry(doc) || isSyncInfoEntry(doc)
             ? hasMarkedCiphertext || hasForceV1CiphertextHeader

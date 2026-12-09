@@ -22,6 +22,7 @@ describe("ordinary paths containing colons", () => {
         "Poem: Example.md",
         "Folder/i: Example.md",
         "Folder/trailing:",
+        "sys:note.md",
     ])("preserves the complete path %s", async (value) => {
         const path = value as FilePath;
         expect(isFilePath(path)).toBe(true);
@@ -58,6 +59,13 @@ describe("ordinary paths containing colons", () => {
 });
 
 describe("compatibility: established path and document namespaces", () => {
+    it("converts the absolute system namespace without enforcing mutation policy", async () => {
+        await expect(path2id_base("/sys:gc:control-v1" as FilePath, false, false)).resolves.toBe(
+            "/sys:gc:control-v1"
+        );
+        await expect(path2id_base("/SYS:note.md" as FilePath, false, true)).resolves.toBe("/sys:note.md");
+    });
+
     it.each(["note.md", "Folder/note.md", "_private/note.md"])("round-trips %s", async (value) => {
         const id = await path2id_base(value as FilePath, false, false);
         expect(id).toBe(value.startsWith("_") ? `/${value}` : value);

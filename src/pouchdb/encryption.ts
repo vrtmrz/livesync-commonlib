@@ -1,6 +1,7 @@
 import { Logger, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "@lib/common/logger";
 import {
     type EntryDoc,
+    type DatabaseEntry,
     type AnyEntry,
     type EntryLeaf,
     type FilePathWithPrefix,
@@ -18,15 +19,18 @@ import { getPath } from "@lib/string_and_binary/path.ts";
 import { ICHeader, ICXHeader, PSCHeader } from "@lib/common/models/fileaccess.const";
 import { IDPrefixes } from "@lib/common/types";
 import { encryptWorker, decryptWorker, encryptHKDFWorker, decryptHKDFWorker } from "#worker";
+import { UnencryptedContentRejectedError } from "@lib/replication/UnencryptedContentRejectedError.ts";
 import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import {
     assertUnencryptedContentPolicy,
     hasForceV1CiphertextHeaderFor,
     isEncryptedEntry,
+    isMarkedEncrypted,
 } from "./encryption.policy.ts";
 import {
     EDEN_ENCRYPTED_KEY,
     EDEN_ENCRYPTED_KEY_HKDF,
+    hasInvalidEdenDocument,
     shouldEncryptEden,
     shouldEncryptEdenHKDF,
     shouldDecryptEden,
@@ -58,7 +62,7 @@ const EncryptionVersions = {
 type EncryptionVersion = (typeof EncryptionVersions)[keyof typeof EncryptionVersions];
 
 function getEncryptionVersion(data: EntryLeaf): EncryptionVersion {
-    if ("e_" in data && data.e_ === true) {
+    if (isMarkedEncrypted(data)) {
         if (data.data.startsWith(Encrypt_HKDF_Header)) {
             return EncryptionVersions.HKDF;
         } else if (data.data.startsWith(Encrypt_OLD_Header)) {
@@ -98,7 +102,7 @@ const ENCRYPTED_META_PREFIX = "/\\:";
 export function isEncryptedMeta<T extends AnyEntry>(doc: T) {
     return "path" in doc && doc.path.startsWith(ENCRYPTED_META_PREFIX);
 }
-function isInternalObfuscatedEntry(doc: AnyEntry | EntryLeaf): doc is AnyEntry {
+function isInternalObfuscatedEntry(doc: DatabaseEntry): doc is AnyEntry {
     return [ICHeader, ICXHeader, PSCHeader].some((prefix) => doc._id.startsWith(`${prefix}${IDPrefixes.Obfuscated}`));
 }
 type EncryptProps = {
@@ -147,6 +151,11 @@ const ENCRYPTION_HKDF_FAILED = "Encryption with HKDF failed.";
 const DECRYPTION_HKDF_FAILED = "Decryption with HKDF failed.";
 const DECRYPTION_FALLBACK_FAILED = "Decryption with fallback failed.";
 
+/** A bodyless tombstone has no data to encrypt, though it may still carry Eden. */
+function hasEncryptableChunkBody(doc: AnyEntry | EntryLeaf): doc is EntryLeaf {
+    return isEncryptedChunkEntry(doc) && !(doc._deleted === true && doc.data === undefined);
+}
+
 // requires transform-pouch
 async function incomingEncryptHKDF(
     doc: AnyEntry | EntryLeaf,
@@ -155,11 +164,13 @@ async function incomingEncryptHKDF(
     getPBKDF2Salt: () => Promise<Uint8Array<ArrayBuffer>>,
     encryptInternalMetadata: boolean
 ): Promise<EntryLeaf | AnyEntry> {
-    const saveDoc = {
-        ...doc,
-    } as EncryptedDocument<EntryLeaf | AnyEntry>;
+    const saveDoc: EncryptedDocument<EntryLeaf | AnyEntry> = { ...doc };
 
-    if (isEncryptedChunkEntry(saveDoc) || isSyncInfoEntry(saveDoc)) {
+    if (hasInvalidEdenDocument(saveDoc)) {
+        throw new UnencryptedContentRejectedError(doc._id, "eden");
+    }
+
+    if (hasEncryptableChunkBody(saveDoc) || isSyncInfoEntry(saveDoc)) {
         try {
             const encryptionVersion = getEncryptionVersion(saveDoc);
             if (encryptionVersion === EncryptionVersions.ENCRYPTED) {
@@ -214,7 +225,7 @@ async function incomingEncryptHKDF(
                     saveDoc,
                     passphrase,
                     pbkdf2salt
-                )) as unknown as FilePathWithPrefix;
+                )) as FilePathWithPrefix;
                 saveDoc.mtime = 0;
                 saveDoc.ctime = 0;
                 saveDoc.size = 0;
@@ -239,10 +250,8 @@ async function outgoingDecryptHKDF(
     log: LogFunction,
     algorithm: E2EEAlgorithm,
     acceptUnencryptedContent: boolean
-): Promise<AnyEntry | EntryLeaf> {
-    const loadDoc = {
-        ...doc,
-    } as EncryptedDocument<AnyEntry | EntryLeaf>;
+): Promise<EntryDoc> {
+    const loadDoc: EncryptedDocument<EntryDoc> = { ...doc };
     assertUnencryptedContentPolicy(loadDoc, algorithm, acceptUnencryptedContent);
     //TODO
 
@@ -283,9 +292,7 @@ async function outgoingDecryptHKDF(
             const pbkdf2salt = await getPBKDF2Salt();
             try {
                 const metadata = await decryptMetaWithHKDF(loadDoc.path, passphrase, pbkdf2salt);
-                for (const key of Object.keys(metadata)) {
-                    (loadDoc as unknown as Record<string, unknown>)[key] = metadata[key as keyof EncryptProps];
-                }
+                Object.assign(loadDoc, metadata);
             } catch (ex) {
                 log(`${DECRYPTION_HKDF_FAILED} on Path`, LOG_LEVEL_NOTICE);
                 log(ex);
@@ -349,7 +356,7 @@ async function outgoingDecryptHKDF(
         }
     }
     if (edenDecrypted) {
-        (loadDoc as unknown as Record<string, unknown>).eden = readEden;
+        Object.assign(loadDoc, { eden: readEden });
     } else {
         // If Eden is not decrypted, NO OP.
     }
@@ -361,15 +368,17 @@ async function incomingEncryptV1(
     passphrase: string,
     useDynamicIterationCount: boolean
 ): Promise<EntryLeaf | AnyEntry> {
-    const saveDoc = {
-        ...doc,
-    } satisfies EntryLeaf | AnyEntry;
+    const saveDoc: EncryptedDocument<EntryLeaf | AnyEntry> = { ...doc };
 
-    if (isEncryptedChunkEntry(saveDoc) || isSyncInfoEntry(saveDoc)) {
+    if (hasInvalidEdenDocument(saveDoc)) {
+        throw new UnencryptedContentRejectedError(doc._id, "eden");
+    }
+
+    if (hasEncryptableChunkBody(saveDoc) || isSyncInfoEntry(saveDoc)) {
         try {
             if (!("e_" in saveDoc)) {
                 saveDoc.data = await encrypt(saveDoc.data, passphrase, useDynamicIterationCount);
-                (saveDoc as unknown as Record<string, unknown>).e_ = true;
+                saveDoc.e_ = true;
             }
         } catch (ex) {
             Logger("Encryption failed.", LOG_LEVEL_NOTICE);
@@ -394,7 +403,7 @@ async function incomingEncryptV1(
                     path,
                     passphrase,
                     useDynamicIterationCount
-                )) as unknown as FilePathWithPrefix;
+                )) as FilePathWithPrefix;
             }
         } catch (ex) {
             Logger("Encryption failed.", LOG_LEVEL_NOTICE);
@@ -412,14 +421,12 @@ async function outgoingDecryptV1(
     useDynamicIterationCount: boolean,
     log: LogFunction,
     acceptUnencryptedContent: boolean
-): Promise<AnyEntry | EntryLeaf> {
-    const loadDoc = {
-        ...doc,
-    } as AnyEntry | EntryLeaf;
+): Promise<EntryDoc> {
+    const loadDoc: EncryptedDocument<EntryDoc> = { ...doc };
     const _isChunkOrSyncInfo = isEncryptedChunkEntry(loadDoc) || isSyncInfoEntry(loadDoc);
     const _isObfuscatedEntry = isObfuscatedEntry(loadDoc);
     const _shouldDecryptEden = shouldDecryptEden(loadDoc);
-    const hasMarkedCiphertext = "e_" in loadDoc && loadDoc.e_ === true;
+    const hasMarkedCiphertext = isMarkedEncrypted(loadDoc);
     // Classify markerless content once for both the policy guard and the decrypt branch.
     // Marked ciphertext goes directly to authenticated decryption.
     const hasForceV1CiphertextHeader =
@@ -447,7 +454,7 @@ async function outgoingDecryptV1(
                         path,
                         passphrase,
                         useDynamicIterationCount
-                    )) as unknown as FilePathWithPrefix;
+                    )) as FilePathWithPrefix;
                 }
             }
             if (_shouldDecryptEden) {
@@ -467,7 +474,7 @@ async function outgoingDecryptV1(
                     if (_isObfuscatedEntry) {
                         const path = getPath(loadDoc);
                         if (isPathProbablyObfuscated(path)) {
-                            loadDoc.path = (await decrypt(path, passphrase, false)) as unknown as FilePathWithPrefix;
+                            loadDoc.path = (await decrypt(path, passphrase, false)) as FilePathWithPrefix;
                         }
                     }
                     if (_shouldDecryptEden) {
@@ -504,6 +511,11 @@ export let preprocessIncoming: (doc: EntryDoc) => Promise<EntryDoc> = async (doc
     return await Promise.resolve(doc);
 };
 
+interface EncryptionTransforms {
+    incoming(doc: AnyEntry | EntryLeaf): Promise<AnyEntry | EntryLeaf>;
+    outgoing(doc: EntryDoc): Promise<EntryDoc>;
+}
+
 export function getConfiguredFunctionsForEncryption(
     passphrase: string,
     useDynamicIterationCount: boolean,
@@ -513,16 +525,14 @@ export function getConfiguredFunctionsForEncryption(
     encryptInternalMetadata = false,
     log: LogFunction = Logger,
     acceptUnencryptedContent: boolean = false
-): {
-    incoming: (doc: AnyEntry | EntryLeaf) => Promise<AnyEntry | EntryLeaf>;
-    outgoing: (doc: EntryDoc) => Promise<AnyEntry | EntryLeaf>;
-} {
+): EncryptionTransforms {
     const decryptedCache = new Map();
     const acceptUnencrypted = normaliseAcceptUnencryptedContent(acceptUnencryptedContent);
-    const incoming = (doc: AnyEntry | EntryLeaf) =>
-        algorithm === E2EEAlgorithms.V2
+    const incoming = async (doc: AnyEntry | EntryLeaf) => {
+        return algorithm === E2EEAlgorithms.V2
             ? incomingEncryptHKDF(doc, passphrase, useDynamicIterationCount, getPBKDF2Salt, encryptInternalMetadata)
             : incomingEncryptV1(doc, passphrase, useDynamicIterationCount);
+    };
     // If unless specified algorithm is ForceV1, then use HKDF decryption for forward compatibility.
     const outgoing = (doc: EntryDoc) =>
         algorithm !== E2EEAlgorithms.ForceV1
@@ -552,8 +562,21 @@ export function getConfiguredFunctionsForEncryption(
     };
 }
 
+/** Preserve a decoded body when bulkGetShim routes it through the outgoing transform twice. */
+function dedupeOutgoingTransform(outgoing: EncryptionTransforms["outgoing"]): EncryptionTransforms["outgoing"] {
+    const decoded = new WeakSet<EntryDoc>();
+    return async (doc) => {
+        if (decoded.has(doc)) {
+            return doc;
+        }
+        const decodedDocument = await outgoing(doc);
+        decoded.add(decodedDocument);
+        return decodedDocument;
+    };
+}
+
 export const enableEncryption = (
-    db: PouchDB.Database<EntryDoc>,
+    db: PouchDB.Database,
     passphrase: string,
     useDynamicIterationCount: boolean,
     migrationDecrypt: boolean,
@@ -573,10 +596,7 @@ export const enableEncryption = (
         acceptUnencryptedContent
     );
     //@ts-ignore
-    db.transform({
-        incoming,
-        outgoing,
-    });
+    db.transform({ incoming, outgoing: dedupeOutgoingTransform(outgoing) });
 };
 
 export function disableEncryption() {

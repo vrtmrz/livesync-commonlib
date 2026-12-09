@@ -1,4 +1,6 @@
+import { DatabaseTargetChangedError } from "@lib/common/LSError.ts";
 import type { LocalDatabaseReadScope } from "@lib/pouchdb/LocalDatabaseReadScope.ts";
+import { withPhysicalDatabaseWrite } from "@lib/pouchdb/physicalDatabaseLock.ts";
 import {
     type FilePathWithPrefix,
     type FilePath,
@@ -126,31 +128,34 @@ export class EntryManager {
     }
 
     async deleteDBEntry(path: FilePathWithPrefix | FilePath, opt?: PouchDB.Core.GetOptions): Promise<boolean> {
-        await this.checkPathIdentity();
-        return await deleteDBEntryByPath(this.serviceHost, this, path, opt);
+        return await this.writeMetadata(() => deleteDBEntryByPath(this.serviceHost, this, path, opt));
     }
 
     async storeDeletionAtRevision(path: FilePathWithPrefix | FilePath, baseRevision: string) {
-        await this.checkPathIdentity();
-        return await storeDeletionByPathAtRevision(this.serviceHost, this, path, baseRevision);
+        return await this.writeMetadata(() => storeDeletionByPathAtRevision(this.serviceHost, this, path, baseRevision));
     }
 
     async putDBEntry(note: SavingEntry, onlyChunks?: boolean, conflictBaseRev?: string) {
-        await this.checkPathIdentity();
-        return await putDBEntry(this.serviceHost, this, note, onlyChunks, conflictBaseRev);
+        return await this.writeMetadata(() => putDBEntry(this.serviceHost, this, note, onlyChunks, conflictBaseRev));
     }
 
     async putDBEntryWithLiveBaseRevision(note: SavingEntry, baseRevision: string, onlyChunks?: boolean) {
-        await this.checkPathIdentity();
-        return await putDBEntryWithLiveBaseRevision(this.serviceHost, this, note, baseRevision, onlyChunks);
+        return await this.writeMetadata(() => putDBEntryWithLiveBaseRevision(this.serviceHost, this, note, baseRevision, onlyChunks));
     }
     /** Store unknown ancestry as a fresh root; return the Metadata write result or `false`. */
     async putDBEntryAsIndependentRoot(note: SavingEntry) {
-        await this.checkPathIdentity();
-        return await putDBEntryAsIndependentRoot(this.serviceHost, this, note);
+        return await this.writeMetadata(() => putDBEntryAsIndependentRoot(this.serviceHost, this, note));
     }
 
-    private async checkPathIdentity(): Promise<void> {
-        await assertDatabasePathIdentity(this.localDatabase, this.options.settingService.currentSettings(), true);
+    /** Check the path identity inside the shared write turn so a transition cannot split the check from the write. */
+    private writeMetadata<T>(operation: () => Promise<T>): Promise<T> {
+        const database = this.options.database;
+        return withPhysicalDatabaseWrite(database, async () => {
+            if (database !== this.localDatabase) {
+                throw new DatabaseTargetChangedError("The local database changed before the Metadata write.");
+            }
+            await assertDatabasePathIdentity(database, this.options.settingService.currentSettings(), true);
+            return await operation();
+        });
     }
 }

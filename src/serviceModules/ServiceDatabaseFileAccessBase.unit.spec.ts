@@ -361,6 +361,31 @@ describe("ServiceDatabaseFileAccessBase.hasContentInRevisionHistory", () => {
     });
 });
 
+describe("ServiceDatabaseFileAccessBase.deleteFromDBbyPath", () => {
+    it.each([false, true])("emits the saved event only when the deletion succeeds (%s)", async (deleted) => {
+        const path = "note.md" as FilePathWithPrefix;
+        const events = createLiveSyncEventHub();
+        const emitEvent = vi.spyOn(events, "emitEvent");
+        const deleteDBEntry = vi.fn().mockResolvedValue(deleted);
+        const service = new ServiceDatabaseFileAccessBase({
+            events,
+            API: { addLog: vi.fn() },
+            vault: { isTargetFile: vi.fn().mockResolvedValue(true) },
+            storageAccess: {},
+            path: {},
+            database: { localDatabase: { deleteDBEntry } },
+        } as unknown as ServiceDatabaseFileAccessDependencies);
+
+        await expect(service.deleteFromDBbyPath(path, "1-base")).resolves.toBe(deleted);
+
+        expect(deleteDBEntry).toHaveBeenCalledWith(path, { rev: "1-base" });
+        expect(emitEvent).toHaveBeenCalledTimes(deleted ? 1 : 0);
+        if (deleted) {
+            expect(emitEvent).toHaveBeenCalledWith(EVENT_FILE_SAVED);
+        }
+    });
+});
+
 describe("ServiceDatabaseFileAccessBase.storeWithLiveBaseRevision", () => {
     it("returns the exact child revision and emits the saved event only after a successful conditional write", async () => {
         const path = "restored.md" as FilePathWithPrefix;

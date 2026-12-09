@@ -61,6 +61,9 @@ function harness() {
         trace.push("tweaks");
         return true;
     });
+    const checkPeerCompatibility = vi.fn(async (..._args: Parameters<TransferDependencies["checkPeerCompatibility"]>) => {
+        trace.push("compatibility");
+    });
     const replicateFrom = vi.fn(
         async (..._args: Parameters<TransferDependencies["replicateFrom"]>) =>
             P2P_REPLICATION_COMPLETED as P2PReplicationResult
@@ -89,6 +92,7 @@ function harness() {
         canStartOrdinaryReplication,
         requestAuthenticate,
         checkTweakValues,
+        checkPeerCompatibility,
         replicateFrom,
         requestSynchroniseToPeer,
         dispatchStatus: () => {
@@ -241,7 +245,7 @@ describe("transfer state and orchestration", () => {
             });
             expect(h.notify).toHaveBeenCalledExactlyOnceWith("peer");
             expect(h.trace.indexOf("processed")).toBeLessThan(h.trace.indexOf("notify"));
-            expect(h.trace.slice(0, 5)).toEqual(["auth", "tweaks", "active", "progress-active", "ack"]);
+            expect(h.trace.slice(0, 6)).toEqual(["auth", "tweaks", "compatibility", "active", "progress-active", "ack"]);
             expect(h.trace.slice(-3)).toEqual(["progress-end", "ack", "released"]);
             expect(h.acknowledgement).toHaveBeenLastCalledWith("peer", undefined, {
                 attempt: 7,
@@ -560,17 +564,19 @@ describe("transfer operations with function-specific capabilities", () => {
         expect(requestSynchroniseToPeer).toHaveBeenCalledExactlyOnceWith("peer", controller.signal);
     });
 
-    it("rejects admission with only the two agreement capabilities", async () => {
+    it("skips tweak and compatibility checks when authentication is refused", async () => {
         const requestAuthenticate = vi.fn(async () => false);
         const checkTweakValues = vi.fn(async () => true);
+        const checkPeerCompatibility = vi.fn(async () => {});
         const result = await checkPeerForReplication(
-            { deps: { requestAuthenticate, checkTweakValues } },
+            { deps: { requestAuthenticate, checkTweakValues, checkPeerCompatibility } },
             "peer",
             LOG_LEVEL_INFO
         );
         expect(result).toMatchObject({ status: "failed" });
         expect(requestAuthenticate).toHaveBeenCalledExactlyOnceWith("peer");
         expect(checkTweakValues).not.toHaveBeenCalled();
+        expect(checkPeerCompatibility).not.toHaveBeenCalled();
     });
 
     it("does not need progress, database, or discovery capabilities to refuse a reverse request", async () => {

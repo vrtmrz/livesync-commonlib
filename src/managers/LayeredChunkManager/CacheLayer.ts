@@ -91,9 +91,14 @@ export class CacheLayer implements IReadLayer, IWriteLayer {
     }
 
     /**
-     * Delete a cached chunk
+     * Retire cached content even when a deletion arrives without a body.
+     * @param id - The deleted Chunk's document identifier.
      */
-    deleteCachedChunk(id: DocumentID): void {
+    onChunkDeleted(id: DocumentID): void {
+        this.deleteCachedChunk(id);
+    }
+
+    private deleteCachedChunk(id: DocumentID): void {
         if (this.caches.has(id)) {
             this.caches.delete(id);
         }

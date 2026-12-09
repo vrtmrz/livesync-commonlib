@@ -1,8 +1,24 @@
 import type { LocalDatabaseReadScope } from "@lib/pouchdb/LocalDatabaseReadScope.ts";
 import { ContentReadError } from "@lib/common/LSError";
+import { isErrorOfMissingDoc, isTombstoneRevision } from "@lib/common/utils.doc.ts";
 import type { EntryLeaf, DocumentID, EntryDoc } from "@lib/common/types";
 import type { IReadLayer } from "./ChunkLayerInterfaces";
 import type { ChunkReadOptions } from "./types.ts";
+
+type ChunkReadRow = PouchDB.Core.AllDocsWithKeysResponse<EntryDoc>["rows"][number];
+type ChunkDocumentRow = Extract<ChunkReadRow, { value: unknown }>;
+
+function isDocumentRow(row: ChunkReadRow): row is ChunkDocumentRow {
+    return "value" in row;
+}
+
+/** A stored tombstone is definitive even when the adapter omits its body. */
+function isDeletedDocumentRow(row: ChunkDocumentRow): boolean {
+    if (row.value.deleted) {
+        return true;
+    }
+    return row.doc != null && isTombstoneRevision(row.doc);
+}
 
 /**
  * Database read layer - reads chunks from the database
@@ -22,7 +38,7 @@ export class DatabaseReadLayer implements IReadLayer {
         if (typeof error !== "object" || error === null) {
             return false;
         }
-        if ("status" in error && error.status === 404) {
+        if (isErrorOfMissingDoc(error)) {
             return true;
         }
         if ("error" in error && error.error === "not_found") {
@@ -73,17 +89,22 @@ export class DatabaseReadLayer implements IReadLayer {
         }
 
         for (const row of results.rows) {
-            if ("doc" in row && row.doc && this.isChunkDoc(row.doc)) {
-                const chunk = row.doc;
-                resultMap.set(chunk._id, chunk);
-            } else if (!this.isMissingError(row)) {
-                throw new ContentReadError({ documentId: row.key as DocumentID, resources: [], cause: row });
-            } else {
+            if (isDocumentRow(row)) {
+                if (isDeletedDocumentRow(row)) {
+                    continue;
+                }
+                if (row.doc && this.isChunkDoc(row.doc)) {
+                    resultMap.set(row.doc._id, row.doc);
+                    continue;
+                }
+            } else if (this.isMissingError(row)) {
                 const idFromRow = typeof row.key === "string" ? (row.key as DocumentID) : undefined;
                 if (idFromRow) {
                     remainingIds.push(idFromRow);
                 }
+                continue;
             }
+            throw new ContentReadError({ documentId: row.key as DocumentID, resources: [], cause: row });
         }
 
         // If all chunks were found, return immediately

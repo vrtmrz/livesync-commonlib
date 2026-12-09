@@ -200,6 +200,9 @@ export const SettingInformation: Partial<Record<keyof AllSettings, Configuration
         name: "Batch database updates in LiveSync mode",
         desc: "Wait for a bounded local quiet period before processing file updates in LiveSync mode, reducing intermediate database updates while delaying their reflection to remote devices.",
     },
+    useCoordinatedGC: {
+        name: "Use Coordinated Garbage Collection",
+    },
     readChunksOnline: {
         name: "Fetch chunks on demand",
         desc: "(ex. Read chunks online) If this option is enabled, LiveSync reads chunks online directly instead of replicating them locally. Increasing Custom chunk size is recommended.",

@@ -42,7 +42,10 @@ function isServiceEventTarget(target: P2PEventTarget): target is P2PServiceEvent
  * Add event handlers for P2P replication related events.
  * @param source A fixed compatibility instance or a provider for a replaceable replicator.
  */
-export function addP2PEventHandlers(source: P2PEventTarget | P2PReplicatorProvider, events: LiveSyncEventHub) {
+export function addP2PEventHandlers(
+    source: P2PEventTarget | P2PReplicatorProvider,
+    events: LiveSyncEventHub
+) {
     const current = (): P2PEventTarget => (typeof source === "function" ? source() : source);
     events.onEvent(EVENT_ADVERTISEMENT_RECEIVED, (peer) => {
         const target = current();
@@ -62,7 +65,7 @@ export function addP2PEventHandlers(source: P2PEventTarget | P2PReplicatorProvid
     });
     events.onEvent(EVENT_PLATFORM_UNLOADED, () => {
         const target = current();
-        void (isServiceEventTarget(target) ? target.closeForLifecycle() : target.close());
+        void (isServiceEventTarget(target) ? target.closeForLifecycle() : target.close()).catch(() => {});
     });
     events.onEvent(EVENT_SETTING_SAVED, async (settings: P2PSyncSetting) => {
         const target = current();

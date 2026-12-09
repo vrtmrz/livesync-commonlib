@@ -6,7 +6,7 @@ import { ChunkManager } from "./ChunkManager.ts";
 import { createDirectChunkFetchSource } from "./chunkFetchSource.ts";
 
 const id = "h:late" as DocumentID;
-const chunk: EntryLeaf = { _id: id, type: "leaf", data: "late" };
+const chunk: EntryLeaf & PouchDB.Core.RevisionIdMeta = { _id: id, _rev: "1-late", type: "leaf", data: "late" };
 
 describe("direct chunk source with the shared fetcher", () => {
     let manager: ChunkManager;
@@ -21,7 +21,7 @@ describe("direct chunk source with the shared fetcher", () => {
         available = false;
         allDocs = vi.fn(async ({ keys }: { keys: DocumentID[] }) => ({
             rows: keys.map((key) => available
-                ? { id: key, key, doc: chunk }
+                ? { id: key, key, value: { rev: chunk._rev }, doc: chunk }
                 : { key, error: "not_found" }),
         }));
         const database = { allDocs } as unknown as PouchDB.Database<EntryDoc>;

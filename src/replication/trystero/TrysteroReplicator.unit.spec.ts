@@ -22,6 +22,7 @@ import { toRpcMethodName } from "./rpcCompat";
 import { fromP2PReplicationWireResult } from "./P2PReplicationWire";
 import { TrysteroReplicatorP2PClient } from "./TrysteroReplicatorP2PClient";
 import { VERSIONING_DOCID } from "@lib/common/models/db.const.ts";
+import { PouchDB } from "@lib/pouchdb/pouchdb-test.ts";
 import { NFC_PATH_IDENTITY_FEATURE } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
 import { decryptWithEphemeralSalt, encryptWithEphemeralSalt } from "octagonal-wheels/encryption/hkdf";
 
@@ -67,6 +68,7 @@ function createReplicator(settings: Record<string, unknown> = {}, options: Tryst
     const server = {
         _knownAdvertisements: new Map(),
         evaluatePeerAcceptance: vi.fn(async () => "accepted"),
+        getConnection: vi.fn(() => ({ invokeRemoteObjectFunction: vi.fn(async () => null) })),
         isServing: false,
     };
     const replicator = new TrysteroReplicator(
@@ -75,7 +77,11 @@ function createReplicator(settings: Record<string, unknown> = {}, options: Tryst
             translate: (key: string) => key,
             settings: sessionSettings,
             currentSettings: () => currentSettings,
-            db: {},
+            db: {
+                get: vi.fn(async () => {
+                    throw Object.assign(new Error("missing"), { status: 404 });
+                }),
+            },
             simpleStore: {},
             deviceName: "device-a",
             platform: "test",
@@ -267,6 +273,76 @@ describe("TrysteroReplicator facade lifecycle", () => {
             ).toThrow(message);
         } finally {
             logs.restore();
+        }
+    });
+
+    it("answers a tweak request when a direct host omits peer compatibility", async () => {
+        const host = createFacadeLifecycleEnvironment({
+            P2P_Enabled: false,
+            pathNormalizationVersion: 0,
+        });
+        const replicator = new TrysteroReplicator(host, undefined, undefined, {
+            relayControl: createTestRelayControl(),
+        });
+        try {
+            const challenge = "legacy-peer";
+            const tweaks = await replicator.getTweakSettings(challenge);
+            await expect(replicator.getCommands().getTweakSettings(challenge)).resolves.toEqual(tweaks);
+        } finally {
+            await replicator.dispose();
+        }
+    });
+
+    it("agrees with a peer and passes committed documents to a legacy host's prototype method", async () => {
+        const local = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+        const remote = new PouchDB(crypto.randomUUID(), { adapter: "memory" });
+        const settings = { pathNormalizationVersion: 0 } satisfies Partial<P2PSyncSetting>;
+        const {
+            processReplicatedDocs: _processReplicatedDocs,
+            ...hostFields
+        } = createFacadeLifecycleEnvironment(settings);
+        class LegacyHost {
+            readonly received: string[] = [];
+
+            processReplicatedDocs(docs: Parameters<ReplicatorHostEnv["processReplicatedDocs"]>[0]) {
+                this.received.push(...docs.map((doc) => doc._id));
+            }
+        }
+        const host = Object.assign(new LegacyHost(), hostFields, { db: local });
+        const options = { relayControl: createTestRelayControl() };
+        const replicator = new TrysteroReplicator(host, undefined, undefined, options);
+        const peer = new TrysteroReplicator(createFacadeLifecycleEnvironment(settings), undefined, undefined, options);
+        const { roomA, roomB } = createRpcRoomPair();
+        try {
+            const server = replicator.server;
+            if (!server) {
+                throw new Error("Expected an idle P2P host");
+            }
+            server._rpcRoom = roomA;
+            server._knownAdvertisements.set("peer-b", { peerId: "peer-b", platform: "test", name: "peer" });
+            const client = server.getConnection("peer-b");
+            vi.spyOn(client, "getRemoteDB").mockReturnValue(remote);
+            const authenticate = vi.fn(() => true);
+            roomB.register(toRpcMethodName("!reqAuth"), authenticate);
+            const getTweaks = vi.fn((_peerId: string, challenge: string) => peer.getCommands().getTweakSettings(challenge));
+            roomB.register(toRpcMethodName("getTweakSettings"), getTweaks);
+            roomB.register(toRpcMethodName("onProgressAcknowledged"), () => {});
+            roomB.register(toRpcMethodName("onProgress"), () => {});
+
+            const { id } = await remote.put({ _id: "shared.md", type: "plain", children: [] });
+            await expect(replicator.replicateFrom("peer-b")).resolves.toMatchObject({ status: "completed" });
+            expect(authenticate).toHaveBeenCalledExactlyOnceWith("peer-a", server.serverPeerId, null);
+            expect(getTweaks).toHaveBeenCalledOnce();
+            await expect(local.get(id)).resolves.toMatchObject({ _id: id });
+            expect(host.received).toEqual([id]);
+            expect(replicator._env).toBe(host);
+            expect("replication" in host).toBe(false);
+        } finally {
+            await replicator.dispose();
+            await peer.dispose();
+            roomA.close();
+            roomB.close();
+            await Promise.all([local.destroy(), remote.destroy()]);
         }
     });
 
@@ -682,6 +758,7 @@ describe("TrysteroReplicator tweak compatibility", () => {
             serverPeerId: "local-peer",
             getConnection: vi.fn(() => ({
                 invokeRemoteFunction: vi.fn(async () => undefined),
+                invokeRemoteObjectFunction: vi.fn(async () => null),
                 getRemoteDB: vi.fn(() => remoteDB),
             })),
         };
@@ -917,7 +994,7 @@ describe("TrysteroReplicator path identity database compatibility", () => {
                 used_features: usesNfc ? [NFC_PATH_IDENTITY_FEATURE] : [],
             });
             const createDatabase = (name: string, identity: ReturnType<typeof versionInfo>) => {
-                const missing = () => new Error("missing");
+                const missing = () => Object.assign(new Error("missing"), { status: 404 });
                 const db = {
                     info: vi.fn(async () => ({ db_name: name, update_seq: 0, doc_count: 1 })),
                     get: vi.fn(async (id: string) => {
@@ -959,8 +1036,8 @@ describe("TrysteroReplicator path identity database compatibility", () => {
                 serverPeerId: "local-peer",
                 getConnection: vi.fn(() => ({
                     invokeRemoteFunction: vi.fn(async () => undefined),
-                    invokeRemoteObjectFunction: vi.fn(async (_name: string, args: string[]) =>
-                        remote.getTweakSettings(args[0])
+                    invokeRemoteObjectFunction: vi.fn(async (name: string, args: string[]) =>
+                        name === "checkPeerCompatibility" ? null : remote.getTweakSettings(args[0])
                     ),
                     getRemoteDB: vi.fn(() => remoteDB),
                 })),
@@ -1028,8 +1105,8 @@ describe("TrysteroReplicator path identity database compatibility", () => {
                 serverPeerId: "local-peer",
                 getConnection: vi.fn(() => ({
                     invokeRemoteFunction: vi.fn(async () => undefined),
-                    invokeRemoteObjectFunction: vi.fn(async (_name: string, args: string[]) =>
-                        remote.getTweakSettings(args[0])
+                    invokeRemoteObjectFunction: vi.fn(async (name: string, args: string[]) =>
+                        name === "checkPeerCompatibility" ? null : remote.getTweakSettings(args[0])
                     ),
                     getRemoteDB: vi.fn(() => remoteDB),
                 })),
@@ -1108,8 +1185,8 @@ describe("TrysteroReplicator path identity database compatibility", () => {
                 serverPeerId: "local-peer",
                 getConnection: vi.fn(() => ({
                     invokeRemoteFunction: vi.fn(async () => undefined),
-                    invokeRemoteObjectFunction: vi.fn(async (_name: string, args: string[]) =>
-                        remote.getTweakSettings(args[0])
+                    invokeRemoteObjectFunction: vi.fn(async (name: string, args: string[]) =>
+                        name === "checkPeerCompatibility" ? null : remote.getTweakSettings(args[0])
                     ),
                     getRemoteDB: vi.fn(() => remoteDB),
                 })),
@@ -1197,10 +1274,7 @@ describe("TrysteroReplicator path identity database compatibility", () => {
             (replicator as any).server = {
                 knownAdvertisements: [{ peerId: "peer-id", platform: "test" }],
                 serverPeerId: "local-peer",
-                getConnection: vi.fn(() => ({
-                    invokeRemoteFunction: vi.fn(async () => undefined),
-                    getRemoteDB: vi.fn(() => remoteDB),
-                })),
+                getConnection: vi.fn(() => remoteClient),
             };
 
             const result = await replicator.replicateFrom("peer-id");
@@ -1238,8 +1312,8 @@ describe("TrysteroReplicator path identity database compatibility", () => {
             serverPeerId: "local-peer",
             getConnection: vi.fn(() => ({
                 invokeRemoteFunction: vi.fn(async () => undefined),
-                invokeRemoteObjectFunction: vi.fn(async (_name: string, args: string[]) =>
-                    remote.getTweakSettings(args[0])
+                invokeRemoteObjectFunction: vi.fn(async (name: string, args: string[]) =>
+                    name === "checkPeerCompatibility" ? null : remote.getTweakSettings(args[0])
                 ),
                 getRemoteDB: vi.fn(() => remoteDB),
             })),
@@ -1342,6 +1416,10 @@ describe("TrysteroReplicator replication failure boundaries", () => {
             order.push(replicator._replicateFromPeers.has("peer-id") ? "active" : "released");
         });
         replicator.server!.getConnection = vi.fn(() => ({
+            invokeRemoteObjectFunction: async () => {
+                order.push("compatibility");
+                return null;
+            },
             getRemoteDB: (signal: AbortSignal) => {
                 expect(signal).toBe(controller.signal);
                 order.push("database");
@@ -1353,7 +1431,7 @@ describe("TrysteroReplicator replication failure boundaries", () => {
         const result = await replicator.replicateFrom("peer-id", false, false, false, controller.signal);
 
         expect(result).toEqual(abort ? { status: "cancelled" } : { status: "failed", error: failure });
-        expect(order).toEqual(["authentication", "tweaks", "active", "database", "released"]);
+        expect(order).toEqual(["authentication", "tweaks", "compatibility", "active", "database", "released"]);
         expect(replicator._replicateFromPeers.size).toBe(0);
     });
 });
@@ -1951,7 +2029,11 @@ describe("P2P transfer statistics lifecycle", () => {
             replicator.server = {
                 serverPeerId: "local-peer",
                 _knownAdvertisements: new Map(),
-                getConnection: () => ({ getRemoteDB: () => remote, invokeRemoteFunction }),
+                getConnection: () => ({
+                    getRemoteDB: () => remote,
+                    invokeRemoteFunction,
+                    invokeRemoteObjectFunction: async () => null,
+                }),
             } as unknown as P2PHost;
             vi.spyOn(replicator as any, "canStartOrdinaryReplication").mockResolvedValue(true);
             vi.spyOn(replicator, "requestAuthenticate").mockResolvedValue(true);
@@ -2093,7 +2175,7 @@ describe("P2P diagnostic observations preserve control flow", () => {
             getConnection: () => ({ invokeRemoteObjectFunction: invoke }),
         } as any;
         await expect(replicator.requestAuthenticate("remote-peer")).resolves.toBe(result);
-        expect(invoke).toHaveBeenCalledExactlyOnceWith("!reqAuth", ["local-peer"], 20000, undefined);
+        expect(invoke).toHaveBeenCalledExactlyOnceWith("!reqAuth", ["local-peer", null], 20000, undefined);
         expect(report).toHaveBeenCalledExactlyOnceWith({
             category: "peer",
             code,
@@ -2131,6 +2213,7 @@ describe("P2P diagnostic observations preserve control flow", () => {
             replicator.server!.getConnection = vi.fn(() => ({
                 getRemoteDB,
                 invokeRemoteFunction: vi.fn(async () => undefined),
+                invokeRemoteObjectFunction: async () => null,
             })) as never;
 
             const result = await replicator.replicateFrom("remote-peer", false, false, false, controller.signal);

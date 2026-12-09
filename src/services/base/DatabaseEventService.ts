@@ -36,6 +36,8 @@ export abstract class DatabaseEventService<T extends ServiceContext = ServiceCon
     /**
      * Event triggered when the database is being reset.
      */
+    readonly onBeforeResetDatabase = handlers<IDatabaseEventService>().allOrThrow("onBeforeResetDatabase");
+
     readonly onResetDatabase = handlers<IDatabaseEventService>().bailFirstFailure("onResetDatabase");
 
     /**
