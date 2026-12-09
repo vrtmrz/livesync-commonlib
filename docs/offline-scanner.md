@@ -38,7 +38,7 @@ The tables below cover only paths which remain after identity validation, the ho
 2. read the scanner's `initialized` marker;
 3. when the marker is present, load and complete the stored storage-event operations from the previous runtime;
 4. process expired logical deletion history;
-5. collect and process the selected storage and database entries;
+5. collect the selected storage and database entries, stop if they exceed the [offline deletion limit](#offline-deletion-limit), and otherwise process them;
 6. after the first permitted invocation reaches its aggregate-result boundary, record `initialized = true`; and
 7. return the aggregate pair result under the caller's selected handling of file failures.
 
@@ -78,7 +78,7 @@ The hint is considered only when the normal freshness comparison reaches `EVEN`,
 
 A local edit which preserves the tracked modification time and byte size may be missed by a scan using explicit `false`. Existing same-stat edit checks exercise the omitted-option strict path.
 
-The `initialized` marker records that a full-scan invocation has reached its aggregate-result boundary and that later invocations may restore stored storage-event operations. It is not a successful-scan marker: the first invocation records it after an aggregate `false` result, `true`, or an accepted partial result. An interruption due to database availability or an exception before the aggregate result is produced does not reach that write.
+The `initialized` marker records that a full-scan invocation has reached its aggregate-result boundary and that later invocations may restore stored storage-event operations. It is not a successful-scan marker: the first invocation records it after an aggregate `false` result, `true`, or an accepted partial result. An interruption due to database availability or an exception before the aggregate result is produced does not reach that write, and neither does an attempt which stopped because of the [offline deletion limit](#offline-deletion-limit), although it returns `false`.
 
 Storage-event restoration is a bounded start-up recovery step. Restored events bypass their former batch delay, but `restoreState()` waits for their actual handler outcomes and snapshot ordering before the file collections are compared. Saved events run first because a deletion or rename can carry operation intent which is no longer visible in the current storage listing. An individual restored operation failure remains in the pending snapshot and is logged; it does not prevent the scan from examining current state or independent paths. The following full scan then makes the final reconciliation decision.
 
@@ -149,9 +149,33 @@ These names explain the table only. The source constants remain the API.
 | `both-db-deleted` | `delete-local` when `delete-when-remote-deleted`; otherwise `skip` | `delete-local` when `delete-when-remote-deleted`; otherwise `update-db` when `append-storage-only`, or `skip` |
 | `db-only-deleted` | `skip`                                                             | `skip`                                                                                                        |
 
-`NEWER_WINS` changes a `db-only` action to `delete-db` only when the device-local last-seen map proves that the file existed on an earlier scan and that observed storage mtime is not older than the database mtime under `compareMTime`. This represents a file deleted while the scanner was offline. A database mtime copied from a failed reflection is not such evidence.
+`NEWER_WINS` changes a `db-only` action to `delete-db` only when the device-local last-seen map proves that the file existed on an earlier scan and that observed storage mtime is not older than the database mtime under `compareMTime`. This represents a file deleted while the scanner was offline. A database mtime copied from a failed reflection is not such evidence. A full scan stops instead of recording more of these deletions than its limit, as described under [Offline deletion limit](#offline-deletion-limit).
 
 The Cartesian `resolveFilePairAction` unit test is the executable counterpart of this matrix. Change the implementation, table, and test together.
+
+### Offline deletion limit
+
+This section was reviewed against Commonlib 0.9.1 and Self-hosted LiveSync 1.0.54, and is not yet published.
+
+Storage which is only partly visible, for example while a backup is still being restored or before a mount is ready, makes every missing file look like an offline local deletion, and a recorded deletion replicates to every device. A full scan therefore counts these deletions once it has collected its pairs, before deletion recovery is planned and before any pair is processed. Stored storage-event operations and expired deletion history, which precede the collection, have been handled by then. Counting and pair processing share `isOfflineLocalDeletion`, so the deletions which a scan would record are the ones which it counts.
+
+The limit is `max(10, ceil(live pairs * 0.1))`. A live pair holds a storage file or a live Metadata entry. A `db-only-deleted` pair is retained history rather than Vault content, so it does not raise the limit as deletions accumulate. The limit never falls below ten, so a Vault of ten files or fewer is not protected by it.
+
+Up to the limit, the scan proceeds as before. Above it, the scan processes no pair and returns `VaultScanResults.FAILED`, whatever `continueOnFileFailure` says. The scan which `useOfflineScanner` registers does not write the `initialized` marker for such an attempt, and `prepareDatabaseForUse` reports the failure without marking the application ready. Through its deferred report, the stopped scan:
+
+- logs each path at `LOG_LEVEL_INFO`;
+- logs the notice `offlineScanner.msgOfflineDeletionLimitExceeded`, which gives the number of files and the limit, names the first ten paths, says where all of them are, and says what to check before scanning again; and
+- calls `VaultScanOptions.onOfflineDeletionLimitExceeded` with the paths and the limit, so that the host can present them. The scan does not wait for the host, and a callback which throws, or whose promise rejects, does not change the result.
+
+A host can hide information-level lines or keep only the latest of them, and a notice is transient. The notice therefore names the first paths itself, and the registered scan also keeps a short reason among the unresolved errors until a scan gets past the limit. A host which has to show every path uses the callback.
+
+A stopped scan remembers nothing else. The next scan counts again: it stops again while more files than the limit are missing, and it records the deletions as before once their number is within the limit. A host which restarts by itself therefore records the remaining deletions once enough files have returned.
+
+`VaultScanOptions.ignoreOfflineDeletionLimit` lets one scan record every offline local deletion. It belongs to that scan call and is not a setting: a host sets it once a person has reviewed the reported paths and confirmed that the deletions are intended, for example through a start-up option. The files of a folder which was moved or renamed while the application was not running are such deletions too. The option does not check that the scan finds the same files which the person reviewed.
+
+The limit applies to every `NEWER_WINS` scan through `synchroniseFilePairs`, which both `synchroniseAllFilesBetweenDBandStorage` and the registered scan use. Other modes record no offline local deletion and are not limited, and neither is a standalone `processFilePair` call.
+
+The offline deletion limit unit tests are the executable counterpart of this section. Change the implementation, this section, and those tests together. They verify the boundary at the limit, that retained logical deletions do not raise it, and that only entries which the scan would record as deleted are counted. For a scan above the limit, they verify that no pair is processed, that deletion recovery is not planned, that nothing is written to the key-value store, including the `initialized` marker of the registered scan, and that the result is a failure also when the caller tolerates file failures or adds an extra-file policy. They verify that the report waits until readiness is confirmed, lists every path, names the number, the limit, and the first ten paths, also when a path contains a dollar sign, and reaches the host callback, also when that callback throws or rejects later. They verify that the registered scan keeps its reason among the unresolved errors until a scan gets past the limit, and that `prepareDatabaseForUse` leaves the application not ready. They verify that `ignoreOfflineDeletionLimit` records every deletion for that scan only, that a later scan proceeds once enough files have returned, that a repeated collection reports once, that comparison keys are used when filename case is not significant, and that other scan modes and a standalone pair are not limited.
 
 ## Pair processing result
 

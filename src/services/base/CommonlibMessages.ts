@@ -415,6 +415,9 @@ export const commonlibEnglishMessages = {
     "moduleCheckRemoteSize.titleDatabaseSizeNotify": "Setting up database size notification",
     "moduleLiveSyncMain.logUnloadingPlugin": "Unloading plugin...",
     "moduleLocalDatabase.logWaitingForReady": "Waiting for ready...",
+    "offlineScanner.msgMoreOfflineDeletions": "…and ${count} more",
+    "offlineScanner.msgOfflineDeletionLimitExceeded":
+        "The scan stopped before reconciling any file. ${count} files are in the local database but missing from storage, and recording them as deleted would delete them on every device. A scan records up to ${limit} such deletions without confirmation.\n\n${paths}\n\nEvery path is logged at the information level. Before scanning again, check that the vault folder is complete: a restore from a backup has finished, a network or cloud folder is fully available, and no other tool is still rewriting the folder. If the files were deleted, moved, or renamed on purpose, allow the deletions for one scan.",
     password: "password",
     username: "username",
     "xxhash64 is the current default.": "xxhash64 is the current default.",
