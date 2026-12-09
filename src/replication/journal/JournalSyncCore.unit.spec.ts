@@ -432,6 +432,36 @@ describe("JournalSyncCore", () => {
     });
 
     describe("receiveRemoteJournal", () => {
+        it("fetches a Journal whose key sorts before the newest received key but appears later", async () => {
+            // The receiver has already processed a newer Journal, but the older-keyed
+            // Journal only becomes visible afterwards (slow upload or clock behind).
+            const newerKey = "1796192868876-docs.jsonl.gz";
+            const olderKey = "1796192868825-docs.jsonl.gz";
+            const chunkId = `h:late-journal-${dbCounter}`;
+            let checkpoint: CheckPointInfo = {
+                ...CheckPointInfoDefault,
+                receivedFiles: new Set([newerKey]),
+                sentFiles: new Set([newerKey]),
+            };
+            vi.spyOn(core.store, "get").mockImplementation(async () => checkpoint);
+            vi.spyOn(core.store, "set").mockImplementation(async (_key, value) => {
+                checkpoint = value;
+            });
+
+            virtualStorage.set(newerKey, new Uint8Array([0]));
+            virtualStorage.set(
+                olderKey,
+                await wrappedDeflate(new TextEncoder().encode(`~${chunkId}\u001fpayload\n`), {})
+            );
+            core.processReplication = async () => true;
+
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+
+            expect(mockStorage.downloadWithResult).toHaveBeenCalledWith(olderKey, true);
+            expect((await localDB.get<EntryLeaf>(chunkId)).data).toBe("payload");
+            expect(checkpoint.receivedFiles.has(olderKey)).toBe(true);
+        });
+
         it("rejects a chunk record without its ID separator without acknowledging the batch", async () => {
             virtualStorage.set(
                 `malformed-${dbCounter}.jsonl.gz`,
