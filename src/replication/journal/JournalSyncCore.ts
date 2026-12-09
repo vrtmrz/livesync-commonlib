@@ -87,6 +87,19 @@ function isJournalKey(key: string): boolean {
     return !key.startsWith("_");
 }
 
+// Journal names carry the upload start time (Date.now()). A slow upload, or a
+// sender whose clock runs behind, can publish a name below the newest key this
+// device has already received. List a window behind that key so such journals
+// are still seen; receivedFiles and sentFiles skip whatever was processed before.
+const REMOTE_JOURNAL_RESCAN_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+
+function journalListingCursor(newestReceived: string | undefined): string {
+    if (!newestReceived) return "";
+    const timestamp = Number.parseInt(newestReceived, 10);
+    if (!Number.isFinite(timestamp)) return "";
+    return String(timestamp - REMOTE_JOURNAL_RESCAN_WINDOW_MS);
+}
+
 export class JournalSyncCore {
     _settings: BucketSyncSetting;
     storage: IJournalStorage;
@@ -757,9 +770,10 @@ export class JournalSyncCore {
 
     async _getRemoteJournals() {
         const checkPointInfo = await this.getCheckpointInfo();
-        const StartAfter = [...checkPointInfo.receivedFiles.keys()].sort((a, b) =>
+        const newestReceived = [...checkPointInfo.receivedFiles.keys()].sort((a, b) =>
             b.localeCompare(a, undefined, { numeric: true })
         )[0];
+        const StartAfter = journalListingCursor(newestReceived);
         const files = (await this.storage.listFiles(StartAfter)).filter(isJournalKey);
         if (!files) return [];
         return files.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
