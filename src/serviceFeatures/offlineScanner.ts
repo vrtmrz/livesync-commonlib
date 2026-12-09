@@ -10,7 +10,7 @@ import { synchroniseFilePairs } from "./offlineScanner/scan";
 import { FullScanModes, type FullScanOptions } from "./offlineScanner/types";
 
 export { isVaultScanCompleted, VaultScanResults } from "@lib/services/base/VaultScanResult";
-export type { VaultScanResult } from "@lib/services/base/VaultScanResult";
+export type { OfflineDeletionLimitReport, VaultScanResult } from "@lib/services/base/VaultScanResult";
 export {
     FilePairProcessResults,
     MetadataDocumentNamespaces,
@@ -131,7 +131,9 @@ export function normaliseFullScanOptions(
  * @param options - Scan policy, including suspension, freshness, and partial failure handling.
  * @returns The aggregate scan outcome, including accepted individual file failures.
  * @remarks Policy blockers remain visible through the unresolved error manager. After admission, the scan
- * waits for database readiness and can repeat collection once after recovery of the same selection.
+ * waits for database readiness and can repeat collection once after recovery of the same selection. A scan which
+ * finds more offline local deletions than its limit fails before it processes any pair, unless
+ * `ignoreOfflineDeletionLimit` is set for it.
  */
 export async function performFullScan(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -161,17 +163,24 @@ export async function performFullScan(
     if (!canProceedScan(host, errorManager, log, showingNotice, shouldIgnoreSuspending)) {
         return false;
     }
-    return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, options, attempt));
+    return await runOfflineScan(host, log, (attempt) => scanFullVault(host, log, errorManager, options, attempt));
 }
+
+/** Kept among the unresolved errors while the latest full scan stopped because of the offline deletion limit. */
+const ERR_OFFLINE_DELETION_LIMIT =
+    "Many files are missing from storage, so the scan stopped instead of recording them as deleted. Synchronising between the storage and the local database is now prevented.";
 
 /**
  * Restore persisted events, expire old deletion history, and reconcile one attempt's files.
  * @remarks The caller holds the scan lock. Recheck readiness before each database stage and before writing
- * the initialisation marker or reporting completion. An interrupted attempt never reaches later stages.
+ * the initialisation marker or reporting completion. An interrupted attempt never reaches later stages. An
+ * attempt which stopped because of the offline deletion limit reports why and fails without writing the marker.
+ * Its notice is transient, so the reason also stays among the unresolved errors until a scan passes the limit.
  */
 async function scanFullVault(
     host: NecessaryServices<"setting" | "vault" | "path" | "database" | "keyValueDB", "storageAccess" | "fileHandler">,
     log: LogFunction,
+    errorManager: UnresolvedErrorManager,
     options: FullScanOptions,
     attempt: ScanAttemptContext
 ): Promise<VaultScanResult> {
@@ -193,6 +202,15 @@ async function scanFullVault(
     log("Checking deleted files");
     await runOnDatabase(() => collectDeletedFilesWithRunner(host, log, runOnDatabase));
     const outcome = await synchroniseFilePairs(host, log, options, attempt);
+    if (outcome.stoppedByOfflineDeletionLimit) {
+        return await runOnDatabase(() => {
+            outcome.report();
+            // The report has raised the notice, so this is recorded without a second one.
+            errorManager.showError(ERR_OFFLINE_DELETION_LIMIT, LOG_LEVEL_INFO);
+            return outcome.result;
+        });
+    }
+    errorManager.clearError(ERR_OFFLINE_DELETION_LIMIT);
 
     if (!isInitialized) {
         await runOnDatabase(() => kvDB.set("initialized", true));
@@ -235,6 +253,8 @@ export function useOfflineScanner(
             strictContentCheck: scanOptions?.strictContentCheck,
             onReflectionFailed: scanOptions?.onReflectionFailed,
             reflectionOperation: scanOptions?.reflectionOperation,
+            ignoreOfflineDeletionLimit: scanOptions?.ignoreOfflineDeletionLimit,
+            onOfflineDeletionLimitExceeded: scanOptions?.onOfflineDeletionLimitExceeded,
         });
     };
     // Bind handlers to lifecycle events

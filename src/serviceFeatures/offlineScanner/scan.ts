@@ -11,7 +11,11 @@ import {
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { LogFunction } from "@lib/services/lib/logUtils";
 import type { UnresolvedErrorManager } from "@lib/services/base/UnresolvedErrorManager";
-import { VaultScanResults, type VaultScanResult } from "@lib/services/base/VaultScanResult";
+import {
+    VaultScanResults,
+    type OfflineDeletionLimitReport,
+    type VaultScanResult,
+} from "@lib/services/base/VaultScanResult";
 import {
     runOfflineScan,
     ScanInterruptedError,
@@ -21,13 +25,19 @@ import {
 } from "./database";
 import { loadFileStatus, flushFileStatus, saveFileStatus, type FileStatusContext } from "./fileStatus";
 import { collectFilesOnStorage, collectDatabaseFiles } from "./files";
+import { getPathFromEntry } from "./paths";
 import {
     planDeletionRecovery,
     processDeletionRecoveryPair,
     type DeletionRecoveryContext,
     type DeletionRecoveryProgress,
 } from "./scan.deletionRecovery";
-import { processFilePairWithContext } from "./scan.filePair";
+import {
+    collectOfflineLocalDeletions,
+    countLiveFilePairs,
+    getOfflineDeletionLimit,
+    processFilePairWithContext,
+} from "./scan.filePair";
 import { FilePairProcessResults, type FullScanOptions, type FilePair, type FilePairProcessResult } from "./types";
 
 /**
@@ -40,7 +50,8 @@ import { FilePairProcessResults, type FullScanOptions, type FilePair, type FileP
  * @remarks File processing retains ten scanner slots; deletion recovery shares
  * its separate three-file admission limit. Each attempt reuses one collection.
  * Enabled recovery awaits the final map write; other policies retain their
- * existing scheduled-save contract.
+ * existing scheduled-save contract. A scan which finds more offline local deletions than its limit stops before
+ * it processes any pair, as {@link synchroniseFilePairs} describes, and fails.
  * @throws If preparation or collection fails on the current connection before a per-file result can be reported.
  */
 export async function synchroniseAllFilesBetweenDBandStorage(
@@ -244,11 +255,92 @@ function reportScanResult(
     }
 }
 
+/** The result of one attempt, and the report which its caller emits after confirming readiness. */
+export type ScanOutcome = {
+    readonly result: VaultScanResult;
+    readonly report: () => void;
+    /** True when the attempt stopped because of the offline deletion limit, before it processed any pair. */
+    readonly stoppedByOfflineDeletionLimit?: true;
+};
+
+/**
+ * Compare the offline local deletions which a scan would record with its limit.
+ * @returns The report of a scan which has to stop, or `undefined` when the scan may proceed.
+ * @remarks Storage which is only partly visible makes every missing file look like a deletion made while the
+ * application was not running, and a recorded deletion replicates to every device. No I/O is performed.
+ */
+function findOfflineDeletionsOverLimit(
+    host: NecessaryServices<"setting" | "path", never>,
+    pairs: readonly FilePair[],
+    fileStatus: FileStatusContext,
+    options: FullScanOptions,
+    log: LogFunction
+): OfflineDeletionLimitReport | undefined {
+    const deletions = collectOfflineLocalDeletions(host, pairs, fileStatus, options);
+    const limit = getOfflineDeletionLimit(countLiveFilePairs(pairs));
+    if (deletions.length <= limit) {
+        return undefined;
+    }
+    if (options.ignoreOfflineDeletionLimit === true) {
+        log(
+            `Recording ${deletions.length} offline deletions, above the limit of ${limit}, because this scan was asked to ignore the limit.`,
+            LOG_LEVEL_INFO
+        );
+        return undefined;
+    }
+    return { paths: deletions.map((pair) => getPathFromEntry(host, pair.doc!)), limit };
+}
+
+/** The number of paths which the notice of a stopped scan names. Every path is in the log. */
+const OFFLINE_DELETION_PREVIEW_COUNT = 10;
+
+/**
+ * Tell a person and the host why a scan stopped, and what the person can check.
+ * @remarks The notice names the first paths, because a host can hide or truncate the information-level lines which
+ * list all of them. A host which fails in its callback, at once or later, does not change the outcome of the scan.
+ */
+function reportOfflineDeletionsOverLimit(
+    host: NecessaryServices<never, never>,
+    { paths, limit }: OfflineDeletionLimitReport,
+    options: FullScanOptions,
+    log: LogFunction
+): void {
+    const translate = host.services.context.translate;
+    for (const path of paths) {
+        log(`Offline deletion not recorded: ${path}`, LOG_LEVEL_INFO);
+    }
+    const named = paths.slice(0, OFFLINE_DELETION_PREVIEW_COUNT).map((path) => `- ${path}`);
+    if (paths.length > named.length) {
+        named.push(translate("offlineScanner.msgMoreOfflineDeletions", { count: `${paths.length - named.length}` }));
+    }
+    // The paths are inserted afterwards, so that a `$` in a file name is not read as a replacement pattern.
+    const notice = translate("offlineScanner.msgOfflineDeletionLimitExceeded", {
+        count: `${paths.length}`,
+        limit: `${limit}`,
+    }).replace("${paths}", () => named.join("\n"));
+    log(notice, LOG_LEVEL_NOTICE);
+
+    const logHostFailure = (error: unknown) => {
+        log("The host could not handle the report of offline deletions above the limit.", LOG_LEVEL_VERBOSE);
+        log(error, LOG_LEVEL_VERBOSE);
+    };
+    try {
+        // A host may pass an asynchronous function. The scan does not wait for it, but observes its rejection.
+        const handled: unknown = options.onOfflineDeletionLimitExceeded?.({ paths, limit });
+        void Promise.resolve(handled).catch(logHostFailure);
+    } catch (error) {
+        logHostFailure(error);
+    }
+}
+
 /**
  * Finish interrupted cleanup before reconciling the remaining collected pairs.
  * @param options - File reconciliation policy and handling of partial failures.
  * @returns The aggregate result and a deferred report, which the caller emits after confirming readiness.
  * @remarks The attempt's last-seen state is shared with its scan lock. Both phases finish before the final write.
+ * A scan which would record more offline local deletions than its limit stops after collection, before deletion
+ * recovery is planned and before any pair is processed. It fails, and its deferred report lists the paths, explains
+ * what to check, and calls `onOfflineDeletionLimitExceeded`. `ignoreOfflineDeletionLimit` lets one scan proceed.
  * @throws A scan interruption if the selection or physical connection can no longer admit work.
  */
 export async function synchroniseFilePairs(
@@ -256,12 +348,21 @@ export async function synchroniseFilePairs(
     log: LogFunction,
     options: FullScanOptions,
     { fileStatus, runOnDatabase, runFile }: ScanAttemptContext
-): Promise<{ result: VaultScanResult; report: () => void }> {
+): Promise<ScanOutcome> {
     const settings = host.services.setting.currentSettings();
     const showingNotice = options.showingNotice ?? false;
     await runOnDatabase(() => loadFileStatus(fileStatus));
     const pairs = await collectScanPairs(host, settings, log, showingNotice, runOnDatabase);
     log(`Total files to synchronise: ${pairs.length}`, LOG_LEVEL_VERBOSE, "syncAll");
+
+    const overLimit = findOfflineDeletionsOverLimit(host, pairs, fileStatus, options, log);
+    if (overLimit) {
+        return {
+            result: VaultScanResults.FAILED,
+            report: () => reportOfflineDeletionsOverLimit(host, overLimit, options, log),
+            stoppedByOfflineDeletionLimit: true,
+        };
+    }
 
     const progress: ScanProgress = {
         total: pairs.length,
