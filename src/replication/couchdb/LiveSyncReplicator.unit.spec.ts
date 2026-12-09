@@ -57,7 +57,7 @@ import {
 } from "@lib/replication/CentralCompatibility.ts";
 import type { InitialFetchFastForward } from "./fastForward.ts";
 import { couchDBPushOptions, readCouchDBGCRemoteId } from "./GC/remoteAcceptance.ts";
-import { enforceChunkDeletionGeneration, attachChunkDeletionGate } from "./GC/chunkDeletionGate.ts";
+import { enforceChunkDeletionGeneration, installChunkDeletionGate } from "./GC/chunkDeletionGate.ts";
 
 PouchDB.plugin(MemoryAdapter);
 PouchDB.plugin(HttpAdapter);
@@ -3579,7 +3579,7 @@ it("stops a retrying live Pull before a marked GC tombstone reaches local storag
         const unrelated = await remote.put({ _id: "h:loser", type: "leaf", data: "loser" });
         await local.replicate.from(remote);
         await local.put({ _id: "unsent.md", type: "plain", children: [needed.id] });
-        const setGuard = attachChunkDeletionGate(remote);
+        const setGuard = installChunkDeletionGate(remote);
         const native = local.sync(remote, { live: true, retry: true, back_off_function: () => 50,
             push: { filter: () => false } });
         enforceChunkDeletionGeneration(setGuard, native, 0);

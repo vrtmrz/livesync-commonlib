@@ -77,7 +77,8 @@ function validateContributors(
     results: readonly (GCRetainedRefContribution | Error)[]
 ): { contribution: GCRetainedRefContribution; required: boolean }[] {
     const complete = new Set<string>();
-    const validated = results.map((contribution) => {
+    const validated: { contribution: GCRetainedRefContribution; required: boolean }[] = [];
+    for (const contribution of results) {
         if (contribution instanceof Error) {
             throw contribution;
         }
@@ -88,8 +89,8 @@ function validateContributors(
         if (required) {
             complete.add(contribution.source);
         }
-        return { contribution, required };
-    });
+        validated.push({ contribution, required });
+    }
     for (const source of GC_REQUIRED_REF_SOURCES) {
         if (!complete.has(source)) {
             throw new GCStateError(`Missing Coordinated GC contribution from ${source}.`);
@@ -108,7 +109,7 @@ function mergePendingRefs(
     for (const ref of contribution.metadataRefs ?? []) {
         if (!isGCMetadataRef(ref)) {
             if (required) {
-                throw new GCStateError("Invalid required Coordinated GC Metadata reference.");
+                throw new GCStateError("Invalid Metadata reference required for Coordinated GC.");
             }
             continue;
         }
@@ -161,7 +162,7 @@ async function protectBatchedRefs(remote: PouchDB.Database, pending: PendingRef[
         for (const { ref, required } of batch) {
             const children = resolved.get(gcMetadataRefKey(ref));
             if (!children && required) {
-                throw new GCStateError("Could not resolve a required Coordinated GC Metadata revision.");
+                throw new GCStateError("Could not resolve a Metadata revision required for Coordinated GC.");
             }
             for (const id of children ?? []) {
                 chunks.add(id);

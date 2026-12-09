@@ -38,6 +38,7 @@ export function shouldEncryptEden(doc: DatabaseEntry): doc is AnyEntry {
     const eden = getEdenRecord(doc);
     return !!eden && !(EDEN_ENCRYPTED_KEY in eden);
 }
+/** Leave an empty Eden record unencrypted. */
 export function shouldEncryptEdenHKDF(doc: DatabaseEntry): doc is AnyEntry {
     const eden = getEdenRecord(doc);
     return !!eden && !(EDEN_ENCRYPTED_KEY_HKDF in eden) && Object.keys(eden).length > 0;

@@ -8,7 +8,7 @@ import {
     COUCHDB_GC_CONTROL_ID,
     isGCDeviceIdentity,
     readCouchDBGCControl,
-    sameGCMember,
+    isSameGCMember,
     type CouchDBGCControl,
     type GCControlExpectation,
 } from "./controlDocument.ts";
@@ -49,7 +49,7 @@ function nextMembership(
     operation: MembershipOperation
 ): GCDeviceIdentity[] | undefined {
     const existing = members.find(({ deviceId }) => deviceId === member.deviceId);
-    const exact = existing && sameGCMember(existing, member);
+    const exact = existing && isSameGCMember(existing, member);
     if (operation === "remove") {
         if (!exact) {
             throw new GCStateError("This Coordinated GC member is no longer enrolled.");

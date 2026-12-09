@@ -18,15 +18,17 @@ type Leaf = PouchDB.Core.ExistingDocument<MetadataRevisionFields> & {
     _revisions?: { start: number; ids: string[] };
 };
 
-async function leaves(database: PouchDB.Database, id: string): Promise<Leaf[]> {
+async function readDocumentLeaves(database: PouchDB.Database, id: string): Promise<Leaf[]> {
     try {
         const result = await database.get<MetadataRevisionFields>(id, { open_revs: "all", revs: true });
-        return result.map((row) => {
+        const leaves: Leaf[] = [];
+        for (const row of result) {
             if (!("ok" in row)) {
-                throw new GCStateError("Could not read a Coordinated GC Metadata leaf.");
+                throw new GCStateError("Could not read a Metadata leaf during Coordinated GC.");
             }
-            return row.ok;
-        });
+            leaves.push(row.ok);
+        }
+        return leaves;
     } catch (error) {
         if (isErrorOfMissingDoc(error)) {
             return [];
@@ -59,13 +61,13 @@ async function readMergeBaseChildren(local: PouchDB.Database, remote: PouchDB.Da
     return [];
 }
 
-function protect(document: MetadataRevisionFields, chunks: Set<DocumentID>): void {
+function addMetadataChunkIds(document: MetadataRevisionFields, chunks: Set<DocumentID>): void {
     if (!isFileMetadata(document) || isDeletedEntry(document)) {
         return;
     }
     const children = readMetadataChunkIds(document);
     if (!children) {
-        throw new GCStateError("Invalid Coordinated GC Metadata children.");
+        throw new GCStateError("Invalid Metadata children during Coordinated GC.");
     }
     for (const child of children) {
         chunks.add(child);
@@ -113,21 +115,21 @@ const CHANGES_PAGE_SIZE = 100;
 async function readChangedLeafRevisions(local: PouchDB.Database, since: string | number) {
     const candidates = new Map<string, LeafRevisions>();
     let cursor = since;
-    for (;;) {
+    let hasMore = true;
+    while (hasMore) {
         const page = await local.changes({ since: cursor, style: "all_docs", limit: CHANGES_PAGE_SIZE });
         for (const { id, changes } of page.results) {
             if (!isChunk(id)) {
                 candidates.set(id, changes);
             }
         }
-        if (page.results.length < CHANGES_PAGE_SIZE) {
-            return candidates;
-        }
-        if (String(page.last_seq) === String(cursor)) {
+        hasMore = page.results.length >= CHANGES_PAGE_SIZE;
+        if (hasMore && String(page.last_seq) === String(cursor)) {
             throw new GCStateError("Could not advance the Coordinated GC protection scan.");
         }
         cursor = page.last_seq;
     }
+    return candidates;
 }
 
 /** Enumerate unsent documents and conflicts that still need their leaf bodies checked. */
@@ -152,7 +154,7 @@ async function readProtectionCandidates(
 }
 
 /** Protect current leaves first, then retain any readable parents for automatic merges. */
-async function protectCandidate(
+async function collectCandidateChunkIds(
     local: PouchDB.Database,
     remote: PouchDB.Database,
     id: string,
@@ -160,17 +162,17 @@ async function protectCandidate(
     remoteConflict: boolean,
     chunks: Set<DocumentID>
 ) {
-    const localLeaves = await leaves(local, id);
+    const localLeaves = await readDocumentLeaves(local, id);
     const current = new Set(localLeaves.map((leaf) => leaf._rev));
     if (revisions.some(({ rev }) => !current.has(rev))) {
-        throw new GCStateError("Coordinated GC Metadata leaves changed during the protection scan.");
+        throw new GCStateError("Metadata leaves changed during the Coordinated GC protection scan.");
     }
     if (!remoteConflict && !localLeaves.some(isFileMetadata)) {
         return;
     }
-    const currentLeaves = [...localLeaves, ...(await leaves(remote, id))];
+    const currentLeaves = [...localLeaves, ...(await readDocumentLeaves(remote, id))];
     for (const leaf of currentLeaves) {
-        protect(leaf, chunks);
+        addMetadataChunkIds(leaf, chunks);
     }
     for (const rev of selectMergeBases(currentLeaves.map(ancestry))) {
         for (const child of await readMergeBaseChildren(local, remote, id, rev)) {
@@ -189,7 +191,7 @@ function coversChangedLeaves(winner: Winner | undefined, revisions: LeafRevision
 }
 
 /** Protect a verified shared leaf or skip an uncontested document that cannot reference Chunks. */
-function protectFromCandidateWinners(
+function collectWinnerChunkIds(
     localWinner: Winner | undefined,
     remoteWinner: Winner | undefined,
     revisions: LeafRevisions,
@@ -205,8 +207,8 @@ function protectFromCandidateWinners(
     if (!isLiveUncontestedWinner(remoteWinner) || localWinner._rev !== remoteWinner._rev) {
         return false;
     }
-    protect(localWinner, chunks);
-    protect(remoteWinner, chunks);
+    addMetadataChunkIds(localWinner, chunks);
+    addMetadataChunkIds(remoteWinner, chunks);
     return true;
 }
 
@@ -238,8 +240,8 @@ async function protectCandidateBatches(
             const localWinner = localWinners.get(id);
             const remoteWinner = remoteWinners.get(id);
             const remoteConflict = remoteConflictIds.has(id);
-            if (!protectFromCandidateWinners(localWinner, remoteWinner, revisions, remoteConflict, chunks)) {
-                await protectCandidate(local, remote, id, revisions, remoteConflict, chunks);
+            if (!collectWinnerChunkIds(localWinner, remoteWinner, revisions, remoteConflict, chunks)) {
+                await collectCandidateChunkIds(local, remote, id, revisions, remoteConflict, chunks);
             }
         }
     }

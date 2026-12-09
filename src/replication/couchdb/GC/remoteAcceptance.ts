@@ -58,7 +58,7 @@ function excludeGCControl(document: { _id: string }): boolean {
 }
 
 /** Reject an unidentifiable remote when its state depends on a particular incarnation. */
-function requireCouchDBGCRemoteId(remoteId: string | undefined): void {
+function assertCouchDBGCRemoteId(remoteId: string | undefined): asserts remoteId is string {
     if (remoteId === undefined) {
         throw new GCRemoteMismatchError(
             "The CouchDB remote has no valid stored milestone creation time for Coordinated GC."
@@ -76,7 +76,7 @@ export async function assertCouchDBGCRemoteAccepted(
 ): Promise<void> {
     assertCouchDBGCSettings(true, settings);
     const actual = await readCouchDBRemoteIdentity(remote);
-    requireCouchDBGCRemoteId(actual);
+    assertCouchDBGCRemoteId(actual);
     if (actual !== remoteId) {
         throw new GCRemoteMismatchError(
             "The CouchDB remote changed during Coordinated GC admission. Please reconnect."
@@ -112,7 +112,7 @@ export async function verifyCouchDBGCAcceptance<T extends object>(
         remoteId = await readCouchDBRemoteIdentity(connection.db);
     }
     if (requiresIdentity) {
-        requireCouchDBGCRemoteId(remoteId);
+        assertCouchDBGCRemoteId(remoteId);
     }
     const compatibleConnection =
         remoteId !== undefined || fastFetch ? { ...connection, gcRemoteId: remoteId } : connection;
@@ -124,34 +124,43 @@ export async function verifyCouchDBGCAcceptance<T extends object>(
     const hasDeviceOnConfiguredRemote = control !== undefined && deviceId !== "";
     const canBind = hasCheckpoint || hasDeviceOnConfiguredRemote;
     if (!local || !canBind) return compatibleConnection;
-    const database: PouchDB.Database = local;
+    return {
+        ...compatibleConnection,
+        bindGCPosition: (signal) => bindLocalGCPosition(local, connection.db, deviceId, remoteId, requiresIdentity, signal),
+    };
+}
 
-    /** Bind only after re-reading the local position under the exclusive write lock. */
-    async function bindGCPosition(signal?: AbortSignal) {
-        await withExclusivePhysicalDatabaseWrite(database, async () => {
-            const current = await readLocalGCPosition(database);
-            const boundRemoteId = await readCouchDBRemoteIdentity(connection.db);
-            if (requiresIdentity || isLocalGCPositionBound(current)) {
-                requireCouchDBGCRemoteId(boundRemoteId);
-            }
-            if (boundRemoteId === undefined) return;
-            if (remoteId !== undefined && boundRemoteId !== remoteId) {
-                throw new GCRemoteMismatchError(
-                    "The CouchDB remote changed during Coordinated GC admission. Please reconnect."
-                );
-            }
-            const identity = {
-                deviceId: current?.deviceId ?? deviceId,
-                databaseId: await physicalDatabaseId(database),
-            };
-            const next = positionForGCRemote(current, boundRemoteId, identity);
-            if (next !== current) {
-                throwIfAborted(signal);
-                await database.put(next);
-            }
-        });
-    }
-    return { ...compatibleConnection, bindGCPosition };
+/** Bind only after re-reading the local position under the exclusive write lock. */
+async function bindLocalGCPosition(
+    database: PouchDB.Database,
+    remote: PouchDB.Database,
+    deviceId: string,
+    remoteId: string | undefined,
+    requiresIdentity: boolean,
+    signal?: AbortSignal
+): Promise<void> {
+    await withExclusivePhysicalDatabaseWrite(database, async () => {
+        const current = await readLocalGCPosition(database);
+        const boundRemoteId = await readCouchDBRemoteIdentity(remote);
+        if (requiresIdentity || isLocalGCPositionBound(current)) {
+            assertCouchDBGCRemoteId(boundRemoteId);
+        }
+        if (boundRemoteId === undefined) return;
+        if (remoteId !== undefined && boundRemoteId !== remoteId) {
+            throw new GCRemoteMismatchError(
+                "The CouchDB remote changed during Coordinated GC admission. Please reconnect."
+            );
+        }
+        const identity = {
+            deviceId: current?.deviceId ?? deviceId,
+            databaseId: await physicalDatabaseId(database),
+        };
+        const next = positionForGCRemote(current, boundRemoteId, identity);
+        if (next !== current) {
+            throwIfAborted(signal);
+            await database.put(next);
+        }
+    });
 }
 
 /** Keep the remote control revision out of ordinary replication writes. */

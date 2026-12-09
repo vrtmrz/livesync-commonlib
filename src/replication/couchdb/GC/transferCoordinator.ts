@@ -6,10 +6,9 @@ import type { EntryDoc, RemoteDBSettings } from "@lib/common/types.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import type { IRemoteService, IReplicationService } from "@lib/services/base/IService.ts";
 import { collectUnsentGCChunkRefs } from "@lib/serviceFeatures/gcUnsentChunkRefs.ts";
-import { clearStaleGCReservation, readGCTransferPosition, runCouchDBGCCatchUp } from "./catchUp.ts";
+import type { GCRetainedRefRequest } from "@lib/replication/GC/retainedRefs.ts";
+import { readGCTransferPosition, runCouchDBGCCatchUp } from "./catchUp.ts";
 import {
-    GCCatchUpRequiredError,
-    GC_CATCH_UP_REQUIRED_MESSAGE,
     GCLockConflictError,
     GCSettingsIncompatibleError,
     GCStateError,
@@ -19,12 +18,8 @@ import type { OwnedCouchDBConnection } from "@lib/services/base/RemoteConnection
 import {
     NOOP_COUCHDB_TRANSFER_PARTICIPANT,
     type CouchDBConnectionPolicy,
-    type CouchDBTransfer,
     type CouchDBTransferParticipant,
-    type CouchDBTransferPreparation,
-    type CouchDBTransferSession,
     type CouchDBReceivedBatchObserver,
-    type CouchDBTransferStopDecision,
 } from "@lib/replication/couchdb/transferParticipant.ts";
 import {
     assertLocalGCRemote,
@@ -33,17 +28,22 @@ import {
     readLocalGCPosition,
     type GCDeviceIdentity,
 } from "@lib/replication/GC/localGenerationState.ts";
-import { observeGCConfirmedPush, prepareGCConfirmedPush, successfulGCTransfer } from "./confirmedPush.ts";
-import { isGCControlDocument, readCouchDBGCControl } from "./controlDocument.ts";
+import { readCouchDBGCControl } from "./controlDocument.ts";
 import { publishCouchDBGCPins } from "./pins.ts";
 import {
-    attachChunkDeletionGate,
+    installChunkDeletionGate,
     enforceChunkDeletionGeneration,
     type SetChunkDeletionGeneration,
 } from "./chunkDeletionGate.ts";
-import { verifyCouchDBGCAcceptance, couchDBPushOptions, type CouchDBGCSettings } from "./remoteAcceptance.ts";
+import { verifyCouchDBGCAcceptance, type CouchDBGCSettings } from "./remoteAcceptance.ts";
 import type { GCCollectionRequest, GCCollectionResult } from "./collector.ts";
 import { scanLiveGCMetadata } from "./liveMetadata.ts";
+import {
+    assertCollectionInactive,
+    CouchDBGCConnectionPolicy,
+    createGCControlBatchObserver,
+    type CollectionActivity,
+} from "./transferPolicy.ts";
 
 type Pull = PouchDB.Replication.Replication<EntryDoc>;
 type NativePullProcessor = (
@@ -53,9 +53,6 @@ type NativePullProcessor = (
 ) => Promise<void>;
 type PeerSuspension = Pick<IReplicationService, "suspendPeerTransport">;
 type ChunkCleanup = (database: PouchDB.Database) => Promise<void>;
-type ConfirmedPush = NonNullable<Awaited<ReturnType<typeof prepareGCConfirmedPush>>>;
-type CheckedConnection = Awaited<ReturnType<typeof verifyCouchDBGCAcceptance>>;
-type CollectionActivity = (database: PouchDB.Database) => boolean;
 
 interface CollectionOperations {
     isCollectionActive: CollectionActivity;
@@ -69,45 +66,6 @@ const NOOP_COLLECTION: CollectionOperations = {
 };
 
 const NOOP_ASYNC = async (): Promise<void> => {};
-const NOOP_CHUNK_DELETION_GENERATION: SetChunkDeletionGeneration = () => {};
-const NOOP_CONFIRMED_PUSH: ConfirmedPush = { checkpoint: NOOP_ASYNC, complete: NOOP_ASYNC };
-
-
-/** Collection and transfers cannot operate on the same local database at once. */
-function assertCollectionInactive(database: PouchDB.Database, isCollectionActive: CollectionActivity): void {
-    if (isCollectionActive(database)) {
-        throw new GCLockConflictError("This local database is running a Coordinated GC collection.");
-    }
-}
-
-function createGCControlBatchObserver(allowedGeneration: number): CouchDBReceivedBatchObserver {
-    return {
-        async observeReceivedBatch(docs: readonly EntryDoc[]): Promise<CouchDBTransferStopDecision | undefined> {
-            for (const doc of docs) {
-                if (!isGCControlDocument(doc)) {
-                    continue;
-                }
-                if (("_deleted" in doc && doc._deleted) || !("state" in doc)) {
-                    continue;
-                }
-                if (doc.state === "preparing" || doc.state === "deleting") {
-                    return { kind: "stop" };
-                }
-                if (
-                    doc.state === "open" &&
-                    "completedGeneration" in doc &&
-                    typeof doc.completedGeneration === "number" &&
-                    doc.completedGeneration > allowedGeneration
-                ) {
-                    return {
-                        kind: "reject",
-                        error: new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE),
-                    };
-                }
-            }
-        },
-    };
-}
 
 /** Create the connection-owned native Pull before installing its guard. */
 function startCouchDBPull(
@@ -118,32 +76,6 @@ function startCouchDBPull(
     return local.replicate.from(remote, options);
 }
 
-/** Clear a stale reservation only after capturing the admitted database under its write lock. */
-async function readGCTransferAdmission(
-    owner: LiveSyncLocalDB,
-    remote: PouchDB.Database,
-    remoteId: string,
-    settings: CouchDBGCSettings,
-    log: LogFunction,
-    isCollectionActive: CollectionActivity
-) {
-    const local = owner.localDatabase;
-    const state = await readGCTransferPosition(local, remote, remoteId, settings);
-    if (!state?.position.activeRun) {
-        return state;
-    }
-    return await owner.withExclusiveDatabaseWrite(async (database) => {
-        if (database !== local || isCollectionActive(local)) {
-            throw new GCLockConflictError("This local database is running a Coordinated GC collection.");
-        }
-        const current = await readGCTransferPosition(local, remote, remoteId, settings);
-        if (!current) {
-            return undefined;
-        }
-        return await clearStaleGCReservation(local, current, log);
-    });
-}
-
 /** Run the finite Pull while the generation guard admits exactly its repair target. */
 export async function pullCatchUpGeneration(
     local: PouchDB.Database<EntryDoc>,
@@ -151,10 +83,8 @@ export async function pullCatchUpGeneration(
     options: PouchDB.Replication.SyncOptions,
     setChunkDeletionGeneration: SetChunkDeletionGeneration,
     target: number,
-    processPull: (pull: Pull) => Promise<void>,
-    assertCurrent: () => void
+    processPull: (pull: Pull) => Promise<void>
 ) {
-    assertCurrent();
     const pull = startCouchDBPull(local, remote, {
         batches_limit: options.batches_limit,
         batch_size: options.batch_size,
@@ -193,6 +123,36 @@ export interface CouchDBGCCatchUpRequest {
     getSecuritySeed(): Promise<Uint8Array<ArrayBuffer>>;
 }
 
+function assertCatchUpCurrent(
+    owner: LiveSyncLocalDB,
+    local: PouchDB.Database<EntryDoc>,
+    signal: AbortSignal,
+    isCollectionActive: CollectionActivity
+): void {
+    throwIfAborted(signal);
+    if (owner.localDatabase !== local) {
+        throw new GCLockConflictError("Coordinated GC Catch-up was interrupted.");
+    }
+    assertCollectionInactive(local, isCollectionActive);
+}
+
+async function collectCatchUpChunkRefs(request: GCRetainedRefRequest) {
+    const { chunks } = await scanLiveGCMetadata(request.local);
+    const pending = await collectUnsentGCChunkRefs(request);
+    for (const id of pending.chunkIds) {
+        chunks.add(id);
+    }
+    return chunks;
+}
+
+async function publishCatchUpPins(...args: Parameters<typeof publishCouchDBGCPins>): Promise<void> {
+    try {
+        await publishCouchDBGCPins(...args);
+    } catch {
+        // A failure in the Pin publication logger cannot undo the applied generation.
+    }
+}
+
 /** Apply the observed generation through the host's dedicated finite Pull. */
 async function performCatchUp(
     request: CouchDBGCCatchUpRequest,
@@ -204,18 +164,12 @@ async function performCatchUp(
     const { localOwner, connection: { db: remote }, remoteId, member, settings, expectedControlRev } = request;
     const local = localOwner.localDatabase;
     const lifetime = new AbortController();
-    const detachRequest = request.signal
-        ? onAbort(request.signal, () => lifetime.abort(request.signal?.reason))
-        : () => {};
-    const detachClose = onAbort(localOwner.closeSignal, () => lifetime.abort(localOwner.closeSignal.reason));
+    const requestSignal = request.signal;
+    const closeSignal = localOwner.closeSignal;
+    const detachRequest = requestSignal && onAbort(requestSignal, () => lifetime.abort(requestSignal.reason));
+    const detachClose = onAbort(closeSignal, () => lifetime.abort(closeSignal.reason));
     const signal = lifetime.signal;
-    function assertCurrent(): void {
-        throwIfAborted(signal);
-        if (localOwner.localDatabase !== local) {
-            throw new GCLockConflictError("Coordinated GC Catch-up was interrupted.");
-        }
-        assertCollectionInactive(local, isCollectionActive);
-    }
+    const assertCurrent = () => assertCatchUpCurrent(localOwner, local, signal, isCollectionActive);
     try {
         assertCurrent();
         const state = await readGCTransferPosition(local, remote, remoteId, settings);
@@ -226,36 +180,29 @@ async function performCatchUp(
         if (!state.requiresCatchUp) {
             return false;
         }
-        const setChunkDeletionGeneration = attachChunkDeletionGate(remote);
+        const setChunkDeletionGeneration = installChunkDeletionGate(remote);
         const applied = await runCouchDBGCCatchUp({
             local, remote, remoteId, member, log, expectedControlRev, signal,
             useCoordinatedGC: settings.useCoordinatedGC,
             readChunksOnline: settings.readChunksOnline,
             useEden: settings.useEden,
             pauseP2P: () => suspendPeerTransports(replication),
-            collectLocalNeededChunks: async () => {
-                const { chunks } = await scanLiveGCMetadata(local);
-                const pending = await collectUnsentGCChunkRefs({
-                    local, remote, remoteId,
-                    members: state.control.members,
-                    encrypted: settings.encrypt,
-                    pinCodec: PASS_THROUGH_TEXT_CODEC,
-                });
-                for (const id of pending.chunkIds) {
-                    chunks.add(id);
-                }
-                return chunks;
-            },
+            collectLocalNeededChunks: () => collectCatchUpChunkRefs({
+                local, remote, remoteId,
+                members: state.control.members,
+                encrypted: settings.encrypt,
+                pinCodec: PASS_THROUGH_TEXT_CODEC,
+            }),
             runFinitePullOnly: (target) => {
                 const observer = createGCControlBatchObserver(target);
+                assertCurrent();
                 return pullCatchUpGeneration(
                     local,
                     remote,
                     settings,
                     setChunkDeletionGeneration,
                     target,
-                    (pull) => request.processPull(pull, observer, signal),
-                    assertCurrent
+                    (pull) => request.processPull(pull, observer, signal)
                 );
             },
             afterGenerationApplied: () => tidyChunks(local),
@@ -263,15 +210,11 @@ async function performCatchUp(
         });
         if (applied) {
             assertCurrent();
-            try {
-                await publishCouchDBGCPins(local, remote, remoteId, settings, request.getSecuritySeed, log);
-            } catch {
-                // A failure in the Pin publication logger cannot undo the applied generation.
-            }
+            await publishCatchUpPins(local, remote, remoteId, settings, request.getSecuritySeed, log);
         }
         return applied;
     } finally {
-        detachRequest();
+        detachRequest?.();
         detachClose();
     }
 }
@@ -294,103 +237,6 @@ export function applyCouchDBGCCatchUp(remoteService: MaintenanceHost, request: C
 /** Run collection through the host that owns the database and its retained references. */
 export function runCoordinatedGCCollection(remoteService: MaintenanceHost, request: GCCollectionRequest): Promise<GCCollectionResult> {
     return getMaintenanceParticipant(remoteService).runCollection(request);
-}
-
-/** Own the generation guard and Push observer for a single transfer. */
-class CouchDBGCTransferSession implements CouchDBTransferSession {
-    private stopObserving = NOOP_ASYNC;
-    private readonly receivedBatchObserver: CouchDBReceivedBatchObserver;
-
-    constructor(
-        private readonly context: CouchDBTransferPreparation,
-        private readonly local: PouchDB.Database<EntryDoc>,
-        private readonly remote: PouchDB.Database,
-        private readonly remoteId: string | undefined,
-        private readonly setChunkDeletionGeneration: SetChunkDeletionGeneration,
-        private readonly allowedGeneration: number | undefined,
-        private readonly confirmedPush: ConfirmedPush
-    ) {
-        this.receivedBatchObserver = createGCControlBatchObserver(allowedGeneration ?? 0);
-    }
-
-    private publishPins(): Promise<void> {
-        return publishCouchDBGCPins(
-            this.local, this.remote, this.remoteId, this.context.settings,
-            this.context.getSecuritySeed, this.context.log
-        );
-    }
-
-    started(transfer: CouchDBTransfer): void {
-        enforceChunkDeletionGeneration(this.setChunkDeletionGeneration, transfer, this.allowedGeneration);
-        if (this.context.continuous && this.confirmedPush !== NOOP_CONFIRMED_PUSH) {
-            this.stopObserving = observeGCConfirmedPush(transfer, async (seq) => {
-                await this.confirmedPush.checkpoint(seq);
-                await this.publishPins();
-            }) ?? NOOP_ASYNC;
-        }
-    }
-
-    observeReceivedBatch(docs: readonly EntryDoc[]): Promise<CouchDBTransferStopDecision | undefined> {
-        return this.receivedBatchObserver.observeReceivedBatch(docs);
-    }
-
-    async completed(transfer: CouchDBTransfer): Promise<void> {
-        if (typeof transfer.then === "function") {
-            const result = await transfer;
-            await this.confirmedPush.complete(Promise.resolve(result));
-            if (this.remoteId && successfulGCTransfer(result, this.context.mode)) {
-                await this.publishPins();
-            }
-        }
-    }
-
-    async close(): Promise<void> {
-        this.setChunkDeletionGeneration(undefined);
-        await this.stopObserving();
-    }
-}
-
-/** Prepare replication against the checked identity of one owned CouchDB connection. */
-class CouchDBGCConnectionPolicy implements CouchDBConnectionPolicy {
-    readonly pushOptions = couchDBPushOptions();
-
-    constructor(
-        private readonly checked: CheckedConnection,
-        private readonly log: LogFunction,
-        private readonly isCollectionActive: CollectionActivity
-    ) {}
-
-    async prepareForReplication(): Promise<void> {
-        const bindPosition = this.checked.bindGCPosition ?? NOOP_ASYNC;
-        await bindPosition();
-    }
-
-    async prepareTransfer(context: CouchDBTransferPreparation): Promise<CouchDBTransferSession> {
-        const { db: remote, gcRemoteId: remoteId } = this.checked;
-        const local = context.localOwner.localDatabase;
-        assertCollectionInactive(local, this.isCollectionActive);
-        let controlRev: string | undefined;
-        if (remoteId) {
-            const state = await readGCTransferAdmission(
-                context.localOwner, remote, remoteId, context.settings, this.log, this.isCollectionActive
-            );
-            if (state?.requiresCatchUp) {
-                throw new GCCatchUpRequiredError(GC_CATCH_UP_REQUIRED_MESSAGE);
-            }
-            controlRev = state?.control._rev;
-        }
-        // A Pull may still be running when another device first enrols the remote.
-        const setChunkDeletionGeneration =
-            context.mode === "pushOnly" ? NOOP_CHUNK_DELETION_GENERATION : attachChunkDeletionGate(remote);
-        const confirmedPush =
-            (await prepareGCConfirmedPush(local, remote, remoteId, controlRev, context.mode, context.log)) ?? NOOP_CONFIRMED_PUSH;
-        const allowedGeneration =
-            context.mode === "pushOnly" ? undefined : ((await readLocalGCPosition(local))?.lastAppliedGC ?? 0);
-        assertCollectionInactive(local, this.isCollectionActive);
-        return new CouchDBGCTransferSession(
-            context, local, remote, remoteId, setChunkDeletionGeneration, allowedGeneration, confirmedPush
-        );
-    }
 }
 
 class CouchDBGCTransferCoordinator implements CouchDBTransferParticipant {

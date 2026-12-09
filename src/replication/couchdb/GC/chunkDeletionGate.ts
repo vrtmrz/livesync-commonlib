@@ -36,9 +36,9 @@ function exceedsAllowedGeneration(doc: ChunkDeletionGateDocument, allowedGenerat
 }
 
 /** Attach the gate where PouchDB receives documents before bulkDocs. */
-export function attachChunkDeletionGate(database: PouchDB.Database): SetChunkDeletionGeneration {
+export function installChunkDeletionGate(database: PouchDB.Database): SetChunkDeletionGeneration {
     if (!canInstallGate(database)) {
-        throw new GCStateError("PouchDB cannot enforce the Coordinated GC Chunk deletion gate.");
+        throw new GCStateError("PouchDB cannot restrict Chunk deletions during Coordinated GC.");
     }
     let allowedGeneration: number | undefined;
     let rejectTransfer = IGNORE_REJECTION;

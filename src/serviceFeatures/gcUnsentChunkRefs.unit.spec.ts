@@ -86,7 +86,7 @@ it("rejects malformed remote children even when the local winner has the same re
 
     await expect(collectUnsentGCChunkRefs({
         local, remote, remoteId: "remote", members: [], pinCodec: PASS_THROUGH_TEXT_CODEC, encrypted: false,
-    })).rejects.toThrow("Invalid Coordinated GC Metadata children.");
+    })).rejects.toThrow("Invalid Metadata children during Coordinated GC.");
     expect(remoteGet).not.toHaveBeenCalled();
 });
 
@@ -208,7 +208,7 @@ it.each(["local", "remote"] as const)("still rejects an invalid live leaf on the
     await putLeaf(remote, "branched", ["right", "root"], invalid === "remote" ? "invalid" : "h:right");
     await expect(
         collectUnsentGCChunkRefs({ local, remote, remoteId: "remote", members: [], pinCodec: PASS_THROUGH_TEXT_CODEC, encrypted: false })
-    ).rejects.toThrow("Invalid Coordinated GC Metadata children");
+    ).rejects.toThrow("Invalid Metadata children during Coordinated GC");
 });
 
 it("protects a remote-only conflict and its common parent using the supplied document ID", async () => {
@@ -292,7 +292,7 @@ it("fails closed when an unsent leaf advances between the changes feed and the l
     try {
         await expect(collectUnsentGCChunkRefs({
             local, remote, remoteId: "remote", members: [], encrypted: false, pinCodec: PASS_THROUGH_TEXT_CODEC,
-        })).rejects.toThrow("Metadata leaves changed during the protection scan");
+        })).rejects.toThrow("Metadata leaves changed during the Coordinated GC protection scan");
         expect((await local.get<{ children: string[] }>(leaf.id)).children).toEqual(["h:new"]);
     } finally {
         scan.mockRestore();

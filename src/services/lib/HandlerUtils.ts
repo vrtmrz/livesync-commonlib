@@ -223,7 +223,8 @@ export class MultiBinder<T extends (...args: any[]) => any> implements MultiRegi
      * Adds a handler function.
      * Note: The same function is only added once.
      * @param callback The handler function to add.
-     * @param priorityOrOptions Lower numeric priorities run first. A signal removes the registration on abort.
+     * @param priorityOrOptions Use integer priorities. Lower priorities run first, and equal priorities retain
+     * registration order. A signal removes the registration on abort.
      * @returns A function to unregister the added handler.
      *
      */

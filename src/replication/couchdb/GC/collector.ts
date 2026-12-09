@@ -5,7 +5,7 @@ import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import { withScope } from "octagonal-wheels/resource/scope";
 import { uuid } from "pouchdb-utils";
 import { LOG_LEVEL_NOTICE } from "@lib/common/logger.ts";
-import { EntryTypes } from "@lib/common/types.ts";
+import { EntryTypes, type DocumentID } from "@lib/common/types.ts";
 import { isChunk } from "@lib/common/typeUtils.ts";
 import { isChunkDocumentId, isConflictError, isSuccessfulBulkDocResult } from "@lib/common/utils.doc.ts";
 import { GCLockConflictError, GCRemoteMismatchError, GCStateError } from "@lib/replication/GC/errors.ts";
@@ -25,7 +25,7 @@ import {
     type GCRetainedRefCollector,
 } from "@lib/replication/GC/retainedRefs.ts";
 import { assertCouchDBGCRemoteAccepted, type CouchDBGCSettings } from "./remoteAcceptance.ts";
-import { isEnrolledMember, readCouchDBGCControl, sameGCMember, type CouchDBGCControl, type GCControlExpectation } from "./controlDocument.ts";
+import { isEnrolledMember, readCouchDBGCControl, isSameGCMember, type CouchDBGCControl, type GCControlExpectation } from "./controlDocument.ts";
 import { scanLiveGCMetadata } from "./liveMetadata.ts";
 import { clearLocalGCPlan, planId, readPlanHeader, writePlanDocument, type PlanPage, type PlanHeader } from "./deletionPlanStore.ts";
 
@@ -56,7 +56,7 @@ const PAGE_SIZE = 100;
 const CHUNK_SCAN_BATCH_SIZE = 200;
 
 /** Reject damaged pages before a document ID can be used as a deletion target. */
-function validPageRefs(refs: GCMetadataRef[]): boolean {
+function hasValidPageRefs(refs: GCMetadataRef[]): boolean {
     return Array.isArray(refs) && refs.every((ref) => isGCMetadataRef(ref) && isChunk(ref.id));
 }
 
@@ -85,12 +85,9 @@ async function flushPlanPage(
     await writePlanDocument(local, planId(runId, page), { candidates: candidates.splice(0) });
 }
 
-/** Persist the quiet snapshot's candidates locally before exposing a deletion run. */
-async function createPlan(context: GCCollectorContext, control: PreparingControl, signal: AbortSignal) {
+/** Keep live and contributed references separate while collecting the protected Chunks. */
+async function collectProtectedChunkSets(context: GCCollectorContext, control: PreparingControl, signal: AbortSignal) {
     const { local, remote, remoteId, encrypted, pinCodec } = context;
-    throwIfAborted(signal);
-    const { update_seq: sequence } = await remote.info();
-    throwIfAborted(signal);
     const { chunks, resolved, conflictIds } = await scanLiveGCMetadata(remote);
     throwIfAborted(signal);
     const retained = await collectGCProtectedChunks(
@@ -106,9 +103,26 @@ async function createPlan(context: GCCollectorContext, control: PreparingControl
         },
         resolved
     );
+    return { chunks, retained };
+}
+
+type ProtectedChunkSets = Awaited<ReturnType<typeof collectProtectedChunkSets>>;
+type ChunkCandidate = { type?: string; _conflicts?: string[] };
+
+function isCollectibleChunk(id: string, doc: ChunkCandidate | null | undefined): id is DocumentID {
+    return isChunkDocumentId(id) && doc?.type === EntryTypes.CHUNK && !doc._conflicts?.length;
+}
+
+/** Write each page of unprotected Chunks before exposing the deletion plan. */
+async function writeCandidatePlanPages(
+    { local, remote }: GCCollectorContext,
+    runId: string,
+    { chunks, retained }: ProtectedChunkSets,
+    signal: AbortSignal
+): Promise<number> {
     let pages = 0;
     const candidates: GCMetadataRef[] = [];
-    const chunkRows = iterateAllDocsRows<{ type?: string }>(remote, {
+    const chunkRows = iterateAllDocsRows<ChunkCandidate>(remote, {
         startkey: "h:",
         skip: 0,
         endkey: "h;",
@@ -118,21 +132,32 @@ async function createPlan(context: GCCollectorContext, control: PreparingControl
         limit: CHUNK_SCAN_BATCH_SIZE,
     }, signal);
     for await (const { id, doc, value } of chunkRows) {
-        if (!isChunkDocumentId(id) || doc?.type !== EntryTypes.CHUNK || doc._conflicts?.length || chunks.has(id) || retained.has(id)) {
+        if (!isCollectibleChunk(id, doc) || chunks.has(id) || retained.has(id)) {
             continue;
         }
         candidates.push({ id, rev: value.rev });
         if (candidates.length === PAGE_SIZE) {
             throwIfAborted(signal);
-            await flushPlanPage(local, control.runId, pages, candidates);
+            await flushPlanPage(local, runId, pages, candidates);
             pages++;
         }
     }
     if (candidates.length) {
         throwIfAborted(signal);
-        await flushPlanPage(local, control.runId, pages, candidates);
+        await flushPlanPage(local, runId, pages, candidates);
         pages++;
     }
+    return pages;
+}
+
+/** Persist the quiet snapshot's candidates locally before exposing a deletion run. */
+async function createPlan(context: GCCollectorContext, control: PreparingControl, signal: AbortSignal) {
+    const { local, remote } = context;
+    throwIfAborted(signal);
+    const { update_seq: sequence } = await remote.info();
+    throwIfAborted(signal);
+    const protectedChunks = await collectProtectedChunkSets(context, control, signal);
+    const pages = await writeCandidatePlanPages(context, control.runId, protectedChunks, signal);
     throwIfAborted(signal);
     const header = { pages, sequence };
     await writePlanDocument(local, planId(control.runId, "head"), header);
@@ -160,7 +185,7 @@ async function finishDeletion(context: GCCollectorContext, control: DeletingCont
             throw new GCLockConflictError("The Coordinated GC deletion lock changed during collection.");
         }
         const page = await local.get<PlanPage>(planId(control.runId, index));
-        if (!validPageRefs(page.candidates) || (page.done !== undefined && page.done !== true)) {
+        if (!hasValidPageRefs(page.candidates) || (page.done !== undefined && page.done !== true)) {
             throw new GCStateError("The Coordinated GC deletion plan page is invalid.");
         }
         if (page.done) {
@@ -194,7 +219,7 @@ async function verifyCollectionAdmission({ remote, remoteId, member, expectedCon
     if (!control || !isEnrolledMember(control, member)) {
         throw new GCStateError("This database is not enrolled in Coordinated GC.");
     }
-    if (!isControlOpenForCollection(control) && !sameGCMember(member, control.owner)) {
+    if (!isControlOpenForCollection(control) && !isSameGCMember(member, control.owner)) {
         throw new GCLockConflictError("Another device owns the Coordinated GC run.");
     }
     return control;
@@ -203,7 +228,7 @@ async function verifyCollectionAdmission({ remote, remoteId, member, expectedCon
 /** Bind a run to the enrolled incarnation of the local database. */
 async function readCollectorPosition({ local, remoteId, member }: GCCollectorContext) {
     const position = positionForGCRemote(await readLocalGCPosition(local), remoteId, member);
-    if (!sameGCMember(position, member)) {
+    if (!isSameGCMember(position, member)) {
         throw new GCRemoteMismatchError("The Coordinated GC collector checkpoint belongs to another member.");
     }
     return position;
@@ -224,8 +249,8 @@ async function releaseCollection(
     }
 }
 
-/** Reserve the owner and read a snapshot while transfers are stopped. */
-async function beginCollection(
+/** Reserve the owner locally before claiming the preparing revision on CouchDB. */
+async function acquirePreparingRun(
     context: GCCollectorContext,
     control: OpenControl,
     position: LocalGCPosition,
@@ -242,11 +267,9 @@ async function beginCollection(
     reserved._rev = (await local.put(reserved)).rev;
     const clearReservation = () => local.put({ ...reserved, activeRun: undefined });
     const preparing: PreparingControl = { ...control, state: "preparing", owner: member, runId, targetGeneration };
-    try {
-        throwIfAborted(signal);
-    } catch (error) {
+    if (signal.aborted) {
         await clearReservation();
-        throw error;
+        throwIfAborted(signal);
     }
     try {
         preparing._rev = (await remote.put(preparing)).rev;
@@ -257,8 +280,20 @@ async function beginCollection(
                 cause: error,
             });
         }
+        // CouchDB may have accepted the claim before the connection failed. Keep the reservation for recovery.
         throw error;
     }
+    return { preparing, reserved };
+}
+
+/** Reserve the owner and read a snapshot while transfers are stopped. */
+async function beginCollection(
+    context: GCCollectorContext,
+    control: OpenControl,
+    position: LocalGCPosition,
+    signal: AbortSignal
+) {
+    const { preparing, reserved } = await acquirePreparingRun(context, control, position, signal);
     try {
         const plan = await createPlan(context, preparing, signal);
         return { control: preparing, position: reserved, plan };

@@ -175,11 +175,11 @@ describe("Coordinated GC Catch-up", () => {
     );
 
     it.each([
-        ["absent on both databases", "A required Coordinated GC Chunk is missing from both databases."],
-        ["malformed remote body", "A required Coordinated GC Chunk is unreadable."],
-        ["missing live remote body", "A required Coordinated GC Chunk is unreadable."],
-        ["missing after repair", "A repaired CouchDB Chunk could not be read back."],
-        ["malformed after Pull", "A required Coordinated GC Chunk remained unreadable after Catch-up."],
+        ["absent on both databases", "A Chunk required for Catch-up is missing from both databases."],
+        ["malformed remote body", "A Chunk required for Catch-up is unreadable."],
+        ["missing live remote body", "A Chunk required for Catch-up is unreadable."],
+        ["missing after repair", "A repaired Chunk could not be read back from CouchDB."],
+        ["malformed after Pull", "A required Chunk remained unreadable after Catch-up."],
     ] as const)("rejects a Chunk %s at its batch boundary", async (scenario, message) => {
         const data = await fixture(1);
         const { local, remote } = data;

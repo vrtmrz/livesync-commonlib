@@ -59,7 +59,7 @@ describe("Coordinated GC retained references", () => {
             { ...summary, metadataRefs: [ref] },
             unsent,
         ]);
-        await expect(collect()).rejects.toThrow("required Coordinated GC Metadata");
+        await expect(collect()).rejects.toThrow("Metadata revision required for Coordinated GC");
         expect(bulkGet).toHaveBeenCalledExactlyOnceWith({ docs: [ref] });
     });
 

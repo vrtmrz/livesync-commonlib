@@ -14,7 +14,7 @@ async function scanGCMetadataRow(
     result: MetadataScan
 ): Promise<void> {
     if (!doc) {
-        throw new GCStateError("A Coordinated GC Metadata scan returned a missing document body.");
+        throw new GCStateError("A Metadata document body is missing from the Coordinated GC scan.");
     }
     const conflicts = doc._conflicts ?? [];
     if (!isFileMetadata(doc) && conflicts.length === 0) return;
@@ -30,7 +30,7 @@ async function scanGCMetadataRow(
         if (!isFileMetadata(leaf) || isDeletedEntry(leaf)) continue;
         const children = readMetadataChunkIds(leaf);
         if (!children) {
-            throw new GCStateError("A live Coordinated GC Metadata leaf has invalid children.");
+            throw new GCStateError("A live Metadata leaf has invalid children during Coordinated GC.");
         }
         result.resolved.add(gcMetadataRefKey({ id, rev: leaf._rev }));
         for (const child of children) {

@@ -65,13 +65,13 @@ export function isGCDeviceIdentity(value: unknown): value is GCDeviceIdentity {
 }
 
 /** Membership identifies a device and one physical database together. */
-export function sameGCMember(left: GCDeviceIdentity, right: GCDeviceIdentity): boolean {
+export function isSameGCMember(left: GCDeviceIdentity, right: GCDeviceIdentity): boolean {
     return left.deviceId === right.deviceId && left.databaseId === right.databaseId;
 }
 
 /** Find the specific incarnation in the authoritative member list. */
 export function isEnrolledMember(control: Pick<GCControlBase, "members">, member: GCDeviceIdentity): boolean {
-    return control.members.some((candidate) => sameGCMember(candidate, member));
+    return control.members.some((candidate) => isSameGCMember(candidate, member));
 }
 
 /** Validate the fields shared by every control state. */

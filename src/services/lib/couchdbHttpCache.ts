@@ -39,8 +39,8 @@ export function createCouchDBHttpCache(
         const relativePath = url.pathname.startsWith(`${databasePath}/`)
             ? decodeURIComponent(url.pathname.slice(databasePath.length + 1))
             : "";
-        // Some documents are read while obtaining the Security Seed. They still revalidate
-        // but cannot depend on a Seed-based namespace without making that read recursive.
+        // Local documents have body-dependent ETags. Documents read while obtaining the Security Seed
+        // still revalidate but bypass the Seed-based namespace to avoid making that read recursive.
         if (
             getPBKDF2Salt &&
             relativePath &&

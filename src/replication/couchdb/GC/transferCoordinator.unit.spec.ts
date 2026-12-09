@@ -8,7 +8,7 @@ import { COUCHDB_GC_CONTROL_ID, readCouchDBGCControl } from "./controlDocument.t
 import { LOCAL_GC_POSITION_ID, readLocalGCPosition } from "@lib/replication/GC/localGenerationState.ts";
 import { physicalDatabaseId } from "@lib/pouchdb/physicalDatabaseId.ts";
 import { readCouchDBGCRemoteId } from "./remoteAcceptance.ts";
-import { attachChunkDeletionGate } from "./chunkDeletionGate.ts";
+import { installChunkDeletionGate } from "./chunkDeletionGate.ts";
 import { GCCatchUpRequiredError, GC_CATCH_UP_REQUIRED_MESSAGE } from "@lib/replication/GC/errors.ts";
 import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 
@@ -24,15 +24,10 @@ it("cancels an admitted finite Pull and removes the guard after a receive error"
         const from = vi.spyOn(local.replicate, "from").mockReturnValue(
             transfer as unknown as PouchDB.Replication.Replication<EntryDoc>
         );
-        await expect(pullCatchUpGeneration(local, remote, { batch_size: 40 }, guard, 2, process, () => {})).rejects.toBe(error);
+        await expect(pullCatchUpGeneration(local, remote, { batch_size: 40 }, guard, 2, process)).rejects.toBe(error);
         expect(from).toHaveBeenCalledExactlyOnceWith(remote, { batch_size: 40, batches_limit: undefined });
         expect(cancel).toHaveBeenCalledOnce();
         expect(guard.mock.calls.map(([generation]) => generation)).toEqual([2, undefined]);
-        from.mockClear();
-        const interrupted = new Error("Coordinated GC Catch-up was interrupted.");
-        const assertCurrent = () => { throw interrupted; };
-        await expect(pullCatchUpGeneration(local, remote, {}, guard, 3, process, assertCurrent)).rejects.toBe(interrupted);
-        expect(from).not.toHaveBeenCalled();
     } finally {
         await Promise.all([local.destroy(), remote.destroy()]);
     }
@@ -210,11 +205,11 @@ it.each([true, false])("retains the admitted Push checkpoint when the control ch
     }
 });
 
-it("requires PouchDB receive-transform capability when attaching a GC deletion gate", () => {
-    expect(() => attachChunkDeletionGate({} as PouchDB.Database)).toThrow("cannot enforce");
+it("requires PouchDB receive-transform capability when installing a GC deletion gate", () => {
+    expect(() => installChunkDeletionGate({} as PouchDB.Database)).toThrow("cannot restrict Chunk deletions during Coordinated GC");
 });
 
-it("allows the reserved generation while Catch-up rejects a later open generation", async () => {
+it.each([false, true])("checks admission immediately before the Catch-up Pull (owner replaced: %s)", async (replaceOwner) => {
     const local = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
     const remote = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
     try {
@@ -231,6 +226,17 @@ it("allows the reserved generation while Catch-up rejects a later open generatio
             closeSignal: new AbortController().signal,
             managers: { chunkManager: { clearCaches: vi.fn() } },
         } as unknown as LiveSyncLocalDB;
+        const from = vi.spyOn(local.replicate, "from");
+        if (replaceOwner) {
+            const put = local.put.bind(local);
+            vi.spyOn(local, "put").mockImplementation(async (doc, options) => {
+                const result = await put(doc, options);
+                if ("applyingGeneration" in doc) {
+                    owner.localDatabase = remote;
+                }
+                return result;
+            });
+        }
         const participant = createCouchDBGCTransferParticipant(
             { suspendPeerTransport: vi.fn(async () => []) },
             undefined,
@@ -254,7 +260,7 @@ it("allows the reserved generation while Catch-up rejects a later open generatio
             }
         };
 
-        await expect(applyCouchDBGCCatchUp(
+        const applied = applyCouchDBGCCatchUp(
             { couchDBTransferParticipant: participant },
             {
                 localOwner: owner,
@@ -266,8 +272,14 @@ it("allows the reserved generation while Catch-up rejects a later open generatio
                 processPull,
                 getSecuritySeed: async () => new Uint8Array(16),
             }
-        )).rejects.toBeInstanceOf(GCCatchUpRequiredError);
+        );
+        if (replaceOwner) {
+            await expect(applied).rejects.toThrow("Coordinated GC Catch-up was interrupted.");
+            expect(from).not.toHaveBeenCalled();
+            return;
+        }
 
+        await expect(applied).rejects.toBeInstanceOf(GCCatchUpRequiredError);
         expect(decisionForReservedTarget).toBeUndefined();
         expect(decisionForNewGeneration).toMatchObject({
             kind: "reject",

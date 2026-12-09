@@ -152,7 +152,10 @@ async function retireChunkCandidates(state: ChunkConflictState, owner: LiveSyncL
     return true;
 }
 
-/** Record incoming Chunk IDs and return a cleanup operation for the next exclusive Catch-up. */
+/**
+ * Record incoming Chunk IDs for cleanup in the same local database during exclusive Catch-up.
+ * Delete a conflicting leaf only when a readable winner has identical content, so unique content survives.
+ */
 export function useGCChunkConflictCleanup(
     replication: Pick<ReplicationService, "parseSynchroniseResult">,
     events: Pick<DatabaseEventService, "onCloseDatabase" | "onResetDatabase">,

@@ -1,6 +1,6 @@
 import { isDeletedEntry, isDocumentId, isFileMetadata, type MetadataRevisionFields } from "@lib/common/utils.doc.ts";
 import { GCStateError } from "@lib/replication/GC/errors.ts";
-import { readGCMetadataRows, type GCRetainedRefContribution } from "@lib/replication/GC/retainedRefs.ts";
+import { readGCMetadataRows, type GCRetainedRefContribution, type GCRetainedRefRequest } from "@lib/replication/GC/retainedRefs.ts";
 import { gcPinStore } from "@lib/replication/couchdb/GC/pinStore.ts";
 import type { GCDeviceIdentity } from "@lib/replication/GC/localGenerationState.ts";
 import { createGCRetainedRefContributors } from "@lib/replication/GC/retainedRefs.ts";
@@ -59,22 +59,26 @@ export async function publishGCSummaryPin(
     });
 }
 
+async function collectSummaryPinRefs(request: GCRetainedRefRequest): Promise<GCRetainedRefContribution> {
+    const store = gcPinStore(request.remote, request.remoteId, request.encrypted, request.pinCodec);
+    const { coverage, refs } = await readMemberPins(request.members, (member) => store.read("summary", member));
+    return { source: "summary-pins", requirement: "required", coverage, metadataRefs: refs };
+}
+
+async function collectHistoryPinRefs(request: GCRetainedRefRequest): Promise<GCRetainedRefContribution> {
+    const store = gcPinStore(request.remote, request.remoteId, request.encrypted, request.pinCodec);
+    const now = Date.now();
+    const { coverage, refs } = await readMemberPins(request.members, (member) => store.read("history", member));
+    return {
+        source: "history-pins",
+        requirement: "best-effort",
+        coverage,
+        metadataRefs: refs.filter(({ expiresAt }) => expiresAt > now),
+    };
+}
+
 /** Register Summary and History Pin readers as retention contributors. */
 export function useGCPins(contributors: ReturnType<typeof createGCRetainedRefContributors>): void {
-    contributors.collectGCRetainedRefs.addHandler(async (request): Promise<GCRetainedRefContribution> => {
-        const store = gcPinStore(request.remote, request.remoteId, request.encrypted, request.pinCodec);
-        const { coverage, refs } = await readMemberPins(request.members, (member) => store.read("summary", member));
-        return { source: "summary-pins", requirement: "required", coverage, metadataRefs: refs };
-    });
-    contributors.collectGCRetainedRefs.addHandler(async (request): Promise<GCRetainedRefContribution> => {
-        const store = gcPinStore(request.remote, request.remoteId, request.encrypted, request.pinCodec);
-        const now = Date.now();
-        const { coverage, refs } = await readMemberPins(request.members, (member) => store.read("history", member));
-        return {
-            source: "history-pins",
-            requirement: "best-effort",
-            coverage,
-            metadataRefs: refs.filter(({ expiresAt }) => expiresAt > now),
-        };
-    });
+    contributors.collectGCRetainedRefs.addHandler(collectSummaryPinRefs);
+    contributors.collectGCRetainedRefs.addHandler(collectHistoryPinRefs);
 }

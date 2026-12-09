@@ -25,9 +25,9 @@ import {
 } from "@lib/replication/couchdb/LiveSyncReplicator.ts";
 import { assertLocalGCResetAllowed, readLocalGCPosition } from "@lib/replication/GC/localGenerationState.ts";
 import { verifyCouchDBGCAcceptance, couchDBPushOptions, readCouchDBGCRemoteId } from "./remoteAcceptance.ts";
-import { enforceChunkDeletionGeneration, attachChunkDeletionGate } from "./chunkDeletionGate.ts";
+import { enforceChunkDeletionGeneration, installChunkDeletionGate } from "./chunkDeletionGate.ts";
 import { publishCouchDBGCPins } from "./pins.ts";
-import { prepareGCConfirmedPush, successfulGCTransfer } from "./confirmedPush.ts";
+import { prepareGCConfirmedPush, isSuccessfulGCTransfer } from "./confirmedPush.ts";
 import { runCouchDBGCCollection, type GCCollectorContext } from "./collector.ts";
 import { readCouchDBGCControl } from "./controlDocument.ts";
 import { enrolGCDevice } from "./enrolledDevices.ts";
@@ -108,9 +108,9 @@ it.each([false, true])(
         const owned = { db: remote, info: await remote.info(), close: () => remote.close() };
         const settings = { ...DEFAULT_SETTINGS, useCoordinatedGC: enabled, readChunksOnline: false };
         await verifyCouchDBGCAcceptance(owned, settings, local, "local");
-        expect(successfulGCTransfer(await local.replicate.to(remote, couchDBPushOptions()), "pushOnly")).toBe(true);
+        expect(isSuccessfulGCTransfer(await local.replicate.to(remote, couchDBPushOptions()), "pushOnly")).toBe(true);
         await verifyCouchDBGCAcceptance(owned, settings, receiver, "receiver");
-        expect(successfulGCTransfer(await receiver.replicate.from(remote), "pullOnly")).toBe(true);
+        expect(isSuccessfulGCTransfer(await receiver.replicate.from(remote), "pullOnly")).toBe(true);
 
         await expect(receiver.get(id)).resolves.toMatchObject(metadata);
         await expect(receiver.get(leaf._id)).resolves.toMatchObject(leaf);
@@ -187,7 +187,7 @@ it.each([
         }
 
         const remote = openRemote();
-        const setGCPullGuard = attachChunkDeletionGate(remote);
+        const setGCPullGuard = installChunkDeletionGate(remote);
         const originalPhysicalId = await physicalDatabaseId(remote);
         const originalMilestone = 3500;
         expect(await bumpRemoteVersion(remote)).toBe(true);
@@ -275,7 +275,7 @@ it.each([
             }
 
             async function pull() {
-                expect(successfulGCTransfer(await local.replicate.from(remote), "pullOnly")).toBe(true);
+                expect(isSuccessfulGCTransfer(await local.replicate.from(remote), "pullOnly")).toBe(true);
             }
 
             async function publishPins() {
@@ -291,7 +291,7 @@ it.each([
                     throw error;
                 });
                 const transfer = await local.replicate.to(remote, couchDBPushOptions());
-                expect(successfulGCTransfer(transfer, "pushOnly")).toBe(true);
+                expect(isSuccessfulGCTransfer(transfer, "pushOnly")).toBe(true);
                 const diffs = wire.revsDiff;
                 await confirmation!.complete(Promise.resolve(transfer));
                 return wire.revsDiff - diffs;
@@ -413,7 +413,7 @@ it.each([
         expect(rawChunk.data === orphan(0)).toBe(!encrypted);
 
         const streamingRemote = openRemote();
-        const setGuard = attachChunkDeletionGate(streamingRemote);
+        const setGuard = installChunkDeletionGate(streamingRemote);
         const live = b.local.replicate.from(streamingRemote, { live: true, retry: true });
         enforceChunkDeletionGeneration(setGuard, live, 0);
         const stopped = b.replicator
