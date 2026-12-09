@@ -243,7 +243,14 @@ export function splitPiecesTextV1(
             } else {
                 let leftData = data;
                 do {
-                    const splitSize = pieceSize;
+                    let splitSize = pieceSize;
+                    if (
+                        splitSize < leftData.length &&
+                        leftData.charCodeAt(splitSize - 1) != leftData.codePointAt(splitSize - 1)
+                    ) {
+                        // Grow the piece by one code unit when the boundary is between surrogate halves.
+                        splitSize++;
+                    }
                     const piece = leftData.substring(0, splitSize);
                     leftData = leftData.substring(splitSize);
                     yield piece;
