@@ -13,7 +13,9 @@ import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import { configuredIdKey } from "@lib/common/idDerivation";
 import { assertSupportedPathNormalizationVersion, getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { normaliseAcceptUnencryptedContent } from "@lib/common/models/setting.encryption";
-import { normaliseFileRegExpListsInPlace, prepareFileRegExpListsForOutputInPlace } from "@lib/common/fileRegExpList";
+import { FILE_REGEXP_SETTING_KEYS } from "@lib/common/fileRegExpList";
+import { CURRENT_SETTING_VERSION } from "@lib/common/models/setting.const";
+import { isDefaultFileRegExpList, retainFileRegExpListSchemaVersion } from "@lib/common/models/setting.policy";
 
 /**
  * Encode settings to a tiny array to encode in QRCode,
@@ -22,7 +24,7 @@ import { normaliseFileRegExpListsInPlace, prepareFileRegExpListsForOutputInPlace
  */
 export function encodeSettingsToQRCodeData(settings: ObsidianLiveSyncSettings) {
     settings = omitP2PRuntimeSettings(settings) as ObsidianLiveSyncSettings;
-    prepareFileRegExpListsForOutputInPlace(settings);
+    retainFileRegExpListSchemaVersion(settings);
     configuredIdKey(settings);
     assertSupportedPathNormalizationVersion(settings.pathNormalizationVersion);
     const fullIndexes = Object.entries(KeyIndexOfSettings) as [keyof ObsidianLiveSyncSettings, number][];
@@ -237,14 +239,18 @@ export async function encodeSettingsToSetupURI(
     delete setting.P2P_managedId;
     delete setting.P2P_managedToken;
     if (skipDefaultValue) {
-        const comparable = { ...setting };
-        normaliseFileRegExpListsInPlace(comparable);
         const keys = Object.keys(setting) as (keyof ObsidianLiveSyncSettings)[];
         for (const key of keys) {
-            const value = JSON.stringify(comparable[key]);
+            const value = JSON.stringify(setting[key]);
             const defaultValue = JSON.stringify(key in DEFAULT_SETTINGS ? DEFAULT_SETTINGS[key] : "*");
             if (value === defaultValue) {
                 delete setting[key];
+            }
+        }
+        if ((sourceVersion ?? 0) <= CURRENT_SETTING_VERSION) {
+            for (const key of FILE_REGEXP_SETTING_KEYS) {
+                const list = setting[key];
+                if (list !== undefined && isDefaultFileRegExpList(key, list)) delete setting[key];
             }
         }
     }
@@ -255,8 +261,8 @@ export async function encodeSettingsToSetupURI(
         //@ts-ignore
         setting[prop] = "";
     }
-    // Retained new-format lists require at least their source schema after elision.
-    prepareFileRegExpListsForOutputInPlace(setting, sourceVersion);
+    // Rules evaluated with the current schema still need their version after elision.
+    retainFileRegExpListSchemaVersion(setting, sourceVersion);
     const encryptedSetting = encodeURIComponent(await encryptString(JSON.stringify(setting), passphrase));
     const uri = `${configURIBase}${encryptedSetting} `;
     return uri;

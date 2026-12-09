@@ -4,7 +4,7 @@ import { prepareSettingsForLoad } from "./setting.lifecycle";
 import { CURRENT_SETTING_VERSION, SETTING_VERSION_SUPPORT_CASE_INSENSITIVE } from "./setting.const";
 import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
-import { constructCustomRegExpList, getFileRegExp, splitCustomRegExpList } from "../utils";
+import { getFileRegExp } from "../utils";
 
 function settings(): ObsidianLiveSyncSettings {
     return {
@@ -60,9 +60,7 @@ describe("settings property policy", () => {
             const merged = mergeMarkdownSettings(createMarkdownSettings(original, false), DEFAULT_SETTINGS);
 
             expect(merged.settingVersion).toBe(original.settingVersion);
-            expect(merged.syncOnlyRegEx).toBe(
-                constructCustomRegExpList(splitCustomRegExpList(original.syncOnlyRegEx, "|[]|"), "|[]|")
-            );
+            expect(merged.syncOnlyRegEx).toBe(value);
             expect(original.syncOnlyRegEx).toBe(value);
             const [pattern] = getFileRegExp(merged, "syncOnlyRegEx");
             expect(pattern.test("Private Notes/a.md")).toBe(true);

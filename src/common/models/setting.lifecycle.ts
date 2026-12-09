@@ -8,7 +8,12 @@ import {
 import type { ObsidianLiveSyncSettings } from "./setting.type";
 import { omitP2PRuntimeSettings } from "./setting.p2p";
 import { normaliseAcceptUnencryptedContent } from "./setting.encryption";
-import { FILE_REGEXP_SETTING_KEYS, normaliseFileRegExpListsInPlace } from "../fileRegExpList";
+import {
+    canonicaliseFileRegExpList,
+    FILE_REGEXP_SETTING_DELIMITERS,
+    FILE_REGEXP_SETTING_KEYS,
+} from "../fileRegExpList";
+import { isDefaultFileRegExpList } from "./setting.policy";
 
 export const SettingsMigrationReviewCodes = {
     LegacyUpdatePending: "legacy-update-review-pending",
@@ -42,23 +47,16 @@ export interface PreparedSettings extends SettingsMigrationState {
 
 interface SettingsMigration {
     toVersion: number;
-    apply(settings: Partial<ObsidianLiveSyncSettings>): Partial<ObsidianLiveSyncSettings>;
+    apply?(settings: Partial<ObsidianLiveSyncSettings>): Partial<ObsidianLiveSyncSettings>;
     reviewReason?(
         settings: Partial<ObsidianLiveSyncSettings>,
         fromVersion: number
     ): SettingsMigrationReviewReason | undefined;
 }
 
-function migrateFileRegExpSettings(settings: Partial<ObsidianLiveSyncSettings>): Partial<ObsidianLiveSyncSettings> {
-    const migrated = { ...settings };
-    normaliseFileRegExpListsInPlace(migrated);
-    return migrated;
-}
-
 const SETTINGS_MIGRATIONS: readonly SettingsMigration[] = [
     {
         toVersion: SETTING_VERSION_SUPPORT_CASE_INSENSITIVE,
-        apply: (settings) => settings,
         reviewReason: (settings, fromVersion) =>
             settings.versionUpFlash
                 ? {
@@ -68,7 +66,7 @@ const SETTINGS_MIGRATIONS: readonly SettingsMigration[] = [
                   }
                 : undefined,
     },
-    { toVersion: SETTING_VERSION_FILE_REGEXP_LISTS, apply: migrateFileRegExpSettings },
+    { toVersion: SETTING_VERSION_FILE_REGEXP_LISTS },
 ];
 
 function cloneSettings(
@@ -105,12 +103,25 @@ function isBlankSettings(settings: Partial<ObsidianLiveSyncSettings> | undefined
 function inferLegacyConfiguredState(settings: Partial<ObsidianLiveSyncSettings>): boolean {
     // This is the exact pre-1.0 inference: a missing flag meant configured
     // only when completing the stored document changed a legacy default.
-    const completed = { ...SETTINGS_SCHEMA_DEFAULTS, ...settings };
-    if (completed.settingVersion === SETTING_VERSION_SUPPORT_CASE_INSENSITIVE) {
-        completed.settingVersion = CURRENT_SETTING_VERSION;
-    }
-    normaliseFileRegExpListsInPlace(completed);
+    const completed = { ...SETTINGS_SCHEMA_DEFAULTS, ...settings, settingVersion: CURRENT_SETTING_VERSION };
     return JSON.stringify(completed) !== JSON.stringify(SETTINGS_SCHEMA_DEFAULTS);
+}
+
+function normaliseFileRegExpListsInPlace(settings: Partial<ObsidianLiveSyncSettings>): boolean {
+    let changed = false;
+    for (const key of FILE_REGEXP_SETTING_KEYS) {
+        const list = settings[key];
+        const fallback = SETTINGS_SCHEMA_DEFAULTS[key];
+        if (list === undefined || list === fallback) continue;
+
+        const canonical = canonicaliseFileRegExpList(list, FILE_REGEXP_SETTING_DELIMITERS[key]);
+        const value = isDefaultFileRegExpList(key, canonical) ? fallback : canonical;
+        if (value !== list) {
+            Object.assign(settings, { [key]: value });
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 /**
@@ -160,6 +171,7 @@ export function prepareSettingsForLoad(
         };
     }
 
+    const normalisedStoredFileRegExpLists = normaliseFileRegExpListsInPlace(source);
     let migrated: Partial<ObsidianLiveSyncSettings> = source;
     let targetVersion = sourceVersion;
     const reviewReasons: SettingsMigrationReviewReason[] = [];
@@ -167,7 +179,7 @@ export function prepareSettingsForLoad(
         if (targetVersion >= migration.toVersion) continue;
         const reason = migration.reviewReason?.(migrated, targetVersion);
         if (reason) reviewReasons.push(reason);
-        migrated = migration.apply(migrated);
+        migrated = migration.apply?.(migrated) ?? migrated;
         targetVersion = migration.toVersion;
         migrated.settingVersion = targetVersion;
     }
@@ -195,14 +207,8 @@ export function prepareSettingsForLoad(
     const normalisedAcceptUnencryptedContent = typeof migrated.acceptUnencryptedContent !== "boolean";
     if (normalisedAcceptUnencryptedContent) migrated = { ...migrated, acceptUnencryptedContent: false };
 
-    const settings = cloneSettings(migrated, SETTINGS_SCHEMA_DEFAULTS);
-    normaliseFileRegExpListsInPlace(settings);
-    const normalisedStoredFileRegExpLists = FILE_REGEXP_SETTING_KEYS.some(
-        (key) => migrated[key] !== undefined && settings[key] !== migrated[key]
-    );
-
     return {
-        settings,
+        settings: cloneSettings(migrated, SETTINGS_SCHEMA_DEFAULTS),
         sourceVersion,
         targetVersion,
         isNewVault: false,

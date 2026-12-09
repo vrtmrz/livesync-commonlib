@@ -35,13 +35,6 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
                 settingVersion,
                 syncInternalFilesTargetPatterns: value as ObsidianLiveSyncSettings["syncInternalFilesTargetPatterns"],
             };
-            const expected =
-                settingVersion === CURRENT_SETTING_VERSION
-                    ? constructCustomRegExpList(
-                          splitCustomRegExpList(settings.syncInternalFilesTargetPatterns, ","),
-                          ","
-                      )
-                    : value;
             const qr = decodeSettingsFromQRCodeData(encodeSettingsToQRCodeData(settings));
             const uri = await encodeSettingsToSetupURI(settings, "test-passphrase", [], true);
             const fromURI = await decodeSettingsFromSetupURI(uri.trim(), "test-passphrase");
@@ -50,7 +43,7 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
                 if (typeof decoded !== "object") {
                     throw new Error("Settings could not be decoded");
                 }
-                expect(decoded.syncInternalFilesTargetPatterns).toBe(expected);
+                expect(decoded.syncInternalFilesTargetPatterns).toBe(value);
                 expect(decoded.settingVersion).toBe(settingVersion);
                 expect(getFileRegExp(decoded, "syncInternalFilesTargetPatterns")[0].test("Private Notes/a.md")).toBe(
                     true

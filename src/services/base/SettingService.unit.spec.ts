@@ -532,20 +532,20 @@ describe("SettingService", () => {
         const service = createService();
         await service.applyExternalSettings(incoming, true);
         const stored = service.lastSavedSetting;
-        const reloaded = createService();
-        vi.spyOn(reloaded as any, "loadData").mockResolvedValue(stored);
-        await reloaded.loadSettings();
-
-        const forwardedURI = await encodeSettingsToSetupURI(reloaded.currentSettings(), passphrase, [], true);
+        const forwardedURI = await encodeSettingsToSetupURI(service.currentSettings(), passphrase, [], true);
         const forwarded = await decodeSettingsFromSetupURI(forwardedURI.trim(), passphrase);
         if (typeof forwarded !== "object" || !forwarded) throw new Error("Could not decode forwarded settings");
-        const expected = constructCustomRegExpList([pattern], "|[]|");
         expect(forwarded.settingVersion).toBe(CURRENT_SETTING_VERSION);
-        expect(stored?.syncIgnoreRegEx).toBe(expected);
-        expect(forwarded.syncIgnoreRegEx).toBe(expected);
+        expect(stored?.syncIgnoreRegEx).toBe(pattern);
+        expect(forwarded.syncIgnoreRegEx).toBe(pattern);
         const [excluded] = getFileRegExp(forwarded, "syncIgnoreRegEx");
         expect(excluded.test("Private Notes/a.md")).toBe(true);
         expect(excluded.test("PrivateNotes/a.md")).toBe(false);
+
+        const reloaded = createService();
+        vi.spyOn(reloaded as any, "loadData").mockResolvedValue(stored);
+        await reloaded.loadSettings();
+        expect(reloaded.currentSettings().syncIgnoreRegEx).toBe(constructCustomRegExpList([pattern], "|[]|"));
     });
 
     it("retains the legacy update review when applying old file patterns to a loaded Vault", async () => {

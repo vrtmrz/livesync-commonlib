@@ -2,7 +2,14 @@ import type { ObsidianLiveSyncSettings } from "./setting.type";
 import type { TaggedType } from "./shared.type.util";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
 import { normaliseAcceptUnencryptedContent } from "./setting.encryption";
-import { prepareFileRegExpListsForOutputInPlace } from "../fileRegExpList";
+import { SETTING_VERSION_FILE_REGEXP_LISTS } from "./setting.const";
+import {
+    canonicaliseFileRegExpList,
+    FILE_REGEXP_SETTING_DELIMITERS,
+    FILE_REGEXP_SETTING_KEYS,
+    isMarkedFileRegExpList,
+    type FileRegExpSettingKey,
+} from "../fileRegExpList";
 
 type PersistencePolicyFor<K extends keyof ObsidianLiveSyncSettings> = K extends "passphrase"
     ? "passphrase"
@@ -285,6 +292,40 @@ function cloneProfiles(settings: Partial<ObsidianLiveSyncSettings>): ObsidianLiv
     return profiles;
 }
 
+export function isDefaultFileRegExpList(
+    key: FileRegExpSettingKey,
+    list: ObsidianLiveSyncSettings[FileRegExpSettingKey]
+): boolean {
+    const fallback = DEFAULT_SETTINGS[key];
+    const delimiter = FILE_REGEXP_SETTING_DELIMITERS[key];
+    return (
+        list === fallback ||
+        canonicaliseFileRegExpList(list, delimiter) === canonicaliseFileRegExpList(fallback, delimiter)
+    );
+}
+
+/** Keep versioned matching rules identifiable when a settings payload is written or shared. */
+export function retainFileRegExpListSchemaVersion(
+    settings: Partial<ObsidianLiveSyncSettings>,
+    sourceVersion = settings.settingVersion
+): void {
+    const version = Math.max(
+        Number.isSafeInteger(sourceVersion) ? (sourceVersion ?? 0) : 0,
+        Number.isSafeInteger(settings.settingVersion) ? (settings.settingVersion ?? 0) : 0
+    );
+    if (version >= SETTING_VERSION_FILE_REGEXP_LISTS && version === settings.settingVersion) return;
+
+    const hasVersionedRules = FILE_REGEXP_SETTING_KEYS.some((key) => {
+        const list = settings[key];
+        return (
+            typeof list === "string" &&
+            (isMarkedFileRegExpList(list) ||
+                (version >= SETTING_VERSION_FILE_REGEXP_LISTS && list !== DEFAULT_SETTINGS[key]))
+        );
+    });
+    if (hasVersionedRules) settings.settingVersion = Math.max(SETTING_VERSION_FILE_REGEXP_LISTS, version);
+}
+
 /** Omit credentials and their dependent profile selections unless sharing is enabled. */
 export function createMarkdownSettings(
     settings: Partial<ObsidianLiveSyncSettings>,
@@ -308,7 +349,7 @@ export function createMarkdownSettings(
     if ("acceptUnencryptedContent" in output) {
         output.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(output.acceptUnencryptedContent);
     }
-    prepareFileRegExpListsForOutputInPlace(output);
+    retainFileRegExpListSchemaVersion(output);
     return output as MarkdownSettings;
 }
 
@@ -388,6 +429,6 @@ export function prepareSettingsForPersistence(settings: ObsidianLiveSyncSettings
     ) {
         throw new Error("Remote configurations were not prepared for persistence.");
     }
-    prepareFileRegExpListsForOutputInPlace(settings);
+    retainFileRegExpListSchemaVersion(settings);
     return settings as PersistedSettings;
 }
