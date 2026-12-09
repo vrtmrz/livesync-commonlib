@@ -154,9 +154,8 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database, remoteDatabas
             openDatabase: vi.fn(async () => true),
             onDatabaseReset: { addHandler: vi.fn() },
             localDatabase: { localDatabase },
-            withSelectedDatabaseForRead: vi.fn(async (work: (db: PouchDB.Database) => Promise<unknown>) =>
-                await work(localDatabase)
-            ),
+            getActiveDatabaseForSelection: vi.fn(() => localDatabase),
+            runBeforeResetActiveDatabase: vi.fn(async () => localDatabase),
         },
         control: { applySettings: vi.fn(async () => undefined) },
         vault: { vaultName: vi.fn(() => "fast-fetch-integration-vault") },

@@ -134,33 +134,30 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         return current.name === selection.name && current.options.adapter === selection.options.adapter;
     }
 
-    /** Inspect a physical DB without publishing an owner or running lifecycle hooks. */
-    async withSelectedDatabaseForRead<T>(
-        read: (database: PouchDB.Database<EntryDoc>) => Promise<T>,
-        vaultName?: string
-    ): Promise<T> {
+    /** Return the open physical database for the requested name and adapter. */
+    getActiveDatabaseForSelection(vaultName?: string): PouchDB.Database<EntryDoc> | undefined {
+        if (
+            this.isDatabaseReady() &&
+            this.databaseSelection &&
+            this.isSelectedDatabase(this.databaseSelection, this.selectDatabase(vaultName))
+        ) {
+            return this._localDatabase?.localDatabase;
+        }
+    }
+
+    /** Run the reset hooks on the already open owner of the requested selection. */
+    async runBeforeResetActiveDatabase(vaultName?: string): Promise<PouchDB.Database<EntryDoc>> {
         return await withLock(this.databaseLock, async () => {
-            const selected = this.selectDatabase(vaultName);
-            const current = this._localDatabase?.localDatabase;
-            if (current && this.databaseSelection && this.isSelectedDatabase(this.databaseSelection, selected)) {
-                return await read(current);
+            const owner = this._localDatabase;
+            const database = this.getActiveDatabaseForSelection(vaultName);
+            if (!owner || !database) {
+                throw new Error("Please open the selected local database normally and retry Fetch.");
             }
-            const probe = new this.services.pouchDB<EntryDoc>(selected.name, selected.options);
-            let readCompleted = false;
-            try {
-                const result = await read(probe);
-                readCompleted = true;
-                return result;
-            } finally {
-                try {
-                    await probe.close();
-                } catch (error) {
-                    if (readCompleted) {
-                        throw error;
-                    }
-                    // Preserve the error from inspecting the selected database.
-                }
+            await owner.runBeforeResetDatabase(database);
+            if (this.getActiveDatabaseForSelection(vaultName) !== database) {
+                throw new Error("The selected local database changed. Please reopen it and retry Fetch.");
             }
+            return database;
         });
     }
 
@@ -317,30 +314,50 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * @returns False if another operation replaced the selected owner before reset could start.
      */
     async resetDatabase(options?: DatabaseResetOptions): Promise<boolean> {
+        return await this.resetSelectedDatabase(options);
+    }
+
+    private async resetSelectedDatabase(
+        options?: DatabaseResetOptions,
+        isExpectedSelection = () => true
+    ): Promise<boolean> {
         const selected = this._localDatabase;
-        const resetSelected = () =>
-            this._localDatabase === selected ? this.resetDatabaseUnlocked() : Promise.resolve(false);
-        if (this.readinessNotifier.hasExplicitTransition) {
-            if (options?.cancelPendingUse) {
-                // Release waiters while the lock holder retains its owner and physical result.
-                this.readinessNotifier.cancelPendingUse();
-            }
-            const use = this.readiness.capture();
-            return await withLock(this.databaseLock, () => {
-                if (this._localDatabase !== selected) {
-                    return false;
-                }
-                if (!use.isCurrent()) {
-                    return this.resetDatabaseUnlocked();
-                }
-                this.readinessNotifier.invalidate();
-                return this.readinessNotifier.trackTransition("explicit", resetSelected);
-            });
+        if (this.readinessNotifier.hasExplicitTransition && options?.cancelPendingUse) {
+            // Release waiters while the lock holder retains its owner and physical result.
+            this.readinessNotifier.cancelPendingUse();
         }
-        this.readinessNotifier.invalidate();
-        return await this.readinessNotifier.trackTransition("explicit", () =>
-            withLock(this.databaseLock, resetSelected)
-        );
+        const use = this.readiness.capture();
+        return await withLock(this.databaseLock, async () => {
+            if (this._localDatabase !== selected || !isExpectedSelection()) {
+                return false;
+            }
+            await selected?.runBeforeResetDatabase();
+            if (!isExpectedSelection()) {
+                return false;
+            }
+            if (!use.isCurrent()) {
+                return this.resetDatabaseUnlocked();
+            }
+
+            this.readinessNotifier.invalidate();
+            let veto: unknown;
+            const reset = await this.readinessNotifier.trackTransition("explicit", async () => {
+                try {
+                    return await this.resetDatabaseUnlocked();
+                } catch (error) {
+                    if (!DatabaseResetVetoError.is(error)) {
+                        throw error;
+                    }
+                    // Waiters need the restored readiness, while the caller needs the original refusal.
+                    veto = error;
+                    return this.isDatabaseReady();
+                }
+            });
+            if (veto !== undefined) {
+                throw veto;
+            }
+            return reset;
+        });
     }
 
     private async resetDatabaseUnlocked(): Promise<boolean> {
@@ -349,7 +366,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         }
         const activeDatabase = this._localDatabase;
         try {
-            if (!(await activeDatabase.resetDatabase())) {
+            if (!(await activeDatabase.resetDatabase({ preflightComplete: true }))) {
                 await this.discardFailedActiveDatabase(activeDatabase);
                 return false;
             }
@@ -373,8 +390,19 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * suffix does not retarget the active instance. This operation selects and
      * opens the settings-derived database before resetting it when necessary.
      * The formerly active physical database is closed but not destroyed.
+     * @param params - Services needed if the settings-selected database must be opened.
+     * @param preflightDatabase - If provided, reset only this already inspected physical database.
      */
-    async resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean> {
+    async resetDatabaseForCurrentSettings(
+        params: openDatabaseParameters,
+        preflightDatabase?: PouchDB.Database<EntryDoc>
+    ): Promise<boolean> {
+        if (preflightDatabase) {
+            return await this.resetSelectedDatabase(
+                undefined,
+                () => this.getActiveDatabaseForSelection() === preflightDatabase
+            );
+        }
         const selected = this.selectDatabase();
         const hasSelectedOwner = () =>
             this._localDatabase !== null &&

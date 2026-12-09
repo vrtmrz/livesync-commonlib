@@ -518,14 +518,15 @@ export class LiveSyncLocalDB {
         return database.put(doc, options ?? {});
     }
 
-    private async assertResetAllowed(database: PouchDB.Database<EntryDoc>): Promise<void> {
+    /** Run the reset policies while the selected physical database is still open. */
+    async runBeforeResetDatabase(database = this.localDatabase): Promise<void> {
         if ((await this.env.services.databaseEvents.onBeforeResetDatabase({ database, owner: this })) === false) {
             throw new DatabaseResetVetoError();
         }
     }
 
     private async teardownAndDestroyDatabase(database: PouchDB.Database<EntryDoc>): Promise<boolean> {
-        await this.assertResetAllowed(database);
+        await this.runBeforeResetDatabase(database);
         if (!(await this.env.services.databaseEvents.onResetDatabase(this))) {
             this._log("Database reset has been prevented or failed on some modules.", LOG_LEVEL_NOTICE);
             return false;
@@ -536,9 +537,14 @@ export class LiveSyncLocalDB {
         return true;
     }
 
-    /** Check reset policies before destroying and reinitialising the selected physical database. */
-    async resetDatabase() {
-        await this.assertResetAllowed(this.localDatabase);
+    /**
+     * Check reset policies before destroying and reinitialising the selected physical database.
+     * @param preflightComplete - The lifecycle owner already ran the initial reset hooks.
+     */
+    async resetDatabase({ preflightComplete = false }: { preflightComplete?: boolean } = {}) {
+        if (!preflightComplete) {
+            await this.runBeforeResetDatabase();
+        }
         const wasReady = this.isReady;
         // Active replication can need a write turn while it drains, so stop it before taking the exclusive lock.
         this.isReady = false;

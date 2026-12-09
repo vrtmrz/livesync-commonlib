@@ -23,6 +23,7 @@ import { EVENT_DATABASE_REBUILT } from "@lib/events/coreEvents";
 import { ServiceModuleBase } from "@lib/serviceModules/ServiceModuleBase";
 import type { ControlService } from "@lib/services/base/ControlService";
 import type { IFileProcessingService, IPathService } from "@lib/services/base/IService";
+import type { OwnedCouchDBConnection } from "@lib/services/base/RemoteConnection.ts";
 import { getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { assertMetadataPathIdentities, assertUniqueStoragePathIdentities } from "@lib/common/pathIdentity";
 import { VERSIONING_DOCID, type EntryDoc } from "@lib/common/types";
@@ -37,7 +38,6 @@ import {
 import { getConfiguredFunctionsForEncryption } from "@lib/pouchdb/encryption";
 import { NOOP_COUCHDB_TRANSFER_PARTICIPANT } from "@lib/replication/couchdb/transferParticipant.ts";
 import { readCouchDBRemoteIdentity } from "@lib/replication/couchdb/remoteIdentity.ts";
-import { DatabaseResetVetoError } from "@lib/common/LSError.ts";
 import { AuthorizationHeaderGenerator, generateCredentialObject } from "@lib/replication/httplib";
 import {
     getUnencryptedContentRejection,
@@ -322,22 +322,16 @@ Please enable them from the settings screen after setup is complete.`,
         return connection;
     }
 
-    private async checkFastFetchConnection(
+    private async withFastFetchConnection<T>(
         settings: ReturnType<SettingService["currentSettings"]>,
-        local?: PouchDB.Database<EntryDoc>,
-        onRemoteId?: (remoteId: string | undefined) => Promise<void>
-    ): Promise<string | undefined> {
+        verify: (connection: OwnedCouchDBConnection<EntryDoc>) => Promise<T>
+    ): Promise<T> {
         const connection = await this.connectCouchDBForFetch(settings);
         let preflightCompleted = false;
         try {
-            const remoteId = await readCouchDBRemoteIdentity(connection.db);
-            await onRemoteId?.(remoteId);
-            if (local) {
-                await this.assertFetchTargetAllowed(local);
-            }
-            await this.transferParticipant.prepareFetchConnection(connection, settings, local, { remoteId });
+            const result = await verify(connection);
             preflightCompleted = true;
-            return remoteId;
+            return result;
         } finally {
             try {
                 await connection.close();
@@ -350,6 +344,28 @@ Please enable them from the settings screen after setup is complete.`,
         }
     }
 
+    /** Verify remote admission and read the identity used to decide whether a saved cursor can be resumed. */
+    private async verifyFastFetchConnection(settings: ReturnType<SettingService["currentSettings"]>) {
+        return await this.withFastFetchConnection(settings, async (connection) => {
+            const remoteId = await readCouchDBRemoteIdentity(connection.db);
+            await this.transferParticipant.prepareFetchConnection(connection, settings, undefined, { remoteId });
+            return remoteId;
+        });
+    }
+
+    /** Recheck remote GC settings after applying settings and before resetting the local database. */
+    private async verifyFastFetchResetCompatibility(
+        settings: ReturnType<SettingService["currentSettings"]>,
+        remoteId: string | undefined
+    ): Promise<void> {
+        await this.withFastFetchConnection(settings, async (connection) => {
+            await this.transferParticipant.prepareFetchConnection(
+                connection, this.setting.currentSettings(), undefined, { remoteId }
+            );
+        });
+    }
+
+    /** Check that the remote Metadata uses the configured path identity before Standard Fetch resets local data. */
     private async checkRemotePathIdentityBeforeFetch(): Promise<void> {
         const settings = this.setting.currentSettings();
         if (settings.remoteType === REMOTE_MINIO) {
@@ -549,20 +565,13 @@ Please enable them from the settings screen after setup is complete.`,
         return true;
     }
 
-    private async assertFetchTargetAllowed(database: PouchDB.Database<EntryDoc>): Promise<void> {
-        if ((await this.databaseEvents.onBeforeResetDatabase({ database })) === false) {
-            throw new DatabaseResetVetoError();
-        }
-    }
-
-    private async assertSelectedFetchResetAllowed(): Promise<void> {
+    private get fetchResetVaultName(): string {
         const suffix = this.API.getAppID() || "";
-        const vaultName = this.vault.vaultName() + (suffix ? "-" + suffix : "");
-        await this.database.withSelectedDatabaseForRead((database) => this.assertFetchTargetAllowed(database), vaultName);
+        return this.vault.vaultName() + (suffix ? "-" + suffix : "");
     }
 
     async fetchLocal(makeLocalChunkBeforeSync?: boolean, preventMakeLocalFilesBeforeSync?: boolean, autoResume = true) {
-        await this.assertSelectedFetchResetAllowed();
+        const database = await this.database.runBeforeResetActiveDatabase(this.fetchResetVaultName);
         await this.checkPathIdentitiesBeforeReconstruction(false);
         await this.checkRemotePathIdentityBeforeFetch();
         await this.setting.suspendExtraSync();
@@ -599,12 +608,13 @@ Are you sure you wish to proceed?`;
             }
         }
         await this.replicator.runBoundedRemoteActivity(
-            () => this.performFetchLocal(makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync, autoResume),
+            () => this.performFetchLocal(database, makeLocalChunkBeforeSync, preventMakeLocalFilesBeforeSync, autoResume),
             { label: "rebuild-fetch" }
         );
     }
 
     private async performFetchLocal(
+        database: PouchDB.Database<EntryDoc>,
         makeLocalChunkBeforeSync?: boolean,
         preventMakeLocalFilesBeforeSync?: boolean,
         autoResume = true
@@ -613,7 +623,7 @@ Are you sure you wish to proceed?`;
         // If autoResume is disabled, do not suspend reflection even for Minio.
         await this.suspendReflectingDatabase(!autoResume);
         await this.control.applySettings();
-        await this.resetLocalDatabase();
+        await this.resetLocalDatabase(database);
         await this.clearFastFetchCheckpoint();
         await delay(1000);
         if (isRemediationModeActive(this.setting.currentSettings())) {
@@ -673,18 +683,16 @@ Are you sure you wish to proceed?`;
             (settings.couchDB_DBNAME === "" ? "" : "/" + settings.couchDB_DBNAME);
         let checkpoint = await this.getFastFetchCheckpoint(remote);
         await this.checkPathIdentitiesBeforeReconstruction(false);
-        const remoteId = await this.checkFastFetchConnection(settings);
+        const remoteId = await this.verifyFastFetchConnection(settings);
         if (checkpoint && (checkpoint.remoteId === undefined || checkpoint.remoteId !== remoteId)) {
             await this.clearFastFetchCheckpoint();
             checkpoint = undefined;
         }
+        const database = await this.database.runBeforeResetActiveDatabase(
+            checkpoint ? undefined : this.fetchResetVaultName
+        );
         if (checkpoint && remoteId !== undefined) {
-            await this.database.withSelectedDatabaseForRead(async (local) => {
-                await this.assertFetchTargetAllowed(local);
-                await this.transferParticipant.assertFetchDatabase(local, remoteId);
-            });
-        } else {
-            await this.assertSelectedFetchResetAllowed();
+            await this.transferParticipant.assertFetchDatabase(database, remoteId);
         }
         await this.setting.suspendExtraSync();
         await this.setting.applyPartial({
@@ -692,14 +700,16 @@ Are you sure you wish to proceed?`;
             notifyThresholdOfRemoteStorageSize: DEFAULT_SETTINGS.notifyThresholdOfRemoteStorageSize,
         });
         await this.replicator.runBoundedRemoteActivity(
-            () => this.performFetchLocalDBFast(settings, remote, checkpoint, autoResume),
+            () => this.performFetchLocalDBFast(settings, database, remote, remoteId, checkpoint, autoResume),
             { label: "fast-fetch" }
         );
     }
 
     private async performFetchLocalDBFast(
         settings: ReturnType<SettingService["currentSettings"]>,
+        database: PouchDB.Database<EntryDoc>,
         remote: string,
+        remoteId: string | undefined,
         checkpoint: FastFetchCheckpoint | undefined,
         autoResume: boolean
     ) {
@@ -712,42 +722,36 @@ Are you sure you wish to proceed?`;
         await this.suspendReflectingDatabase();
         await this.control.applySettings();
         let since = checkpoint?.sequence ?? "0";
-        let startsFresh = !checkpoint;
+        let localDB = database;
         if (checkpoint) {
-            this._log(
-                `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
-                LOG_LEVEL_NOTICE,
-                "fetch-init-resume"
-            );
-            if (
-                !(await this.database.openDatabase({
-                    databaseEvents: this.databaseEvents,
-                    replicator: this.replicator,
-                }))
-            ) {
-                throw new Error("The selected local database could not be opened for Fast Fetch.");
+            if (this.database.getActiveDatabaseForSelection() !== database) {
+                throw new Error("The selected local database changed. Please reopen it and retry Fetch.");
             }
-        } else {
-            await this.checkFastFetchConnection(settings);
-            await this.resetLocalDatabase();
-            await delay(1000);
+            if ((await localDB.info()).doc_count === 0) {
+                this._log(
+                    "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
+                    LOG_LEVEL_NOTICE,
+                    "fetch-init-resume"
+                );
+                await this.clearFastFetchCheckpoint();
+                checkpoint = undefined;
+                since = "0";
+            } else {
+                this._log(
+                    `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
+                    LOG_LEVEL_NOTICE,
+                    "fetch-init-resume"
+                );
+            }
         }
-
-        let localDB = this.database.localDatabase.localDatabase;
-        if (checkpoint && (await localDB.info()).doc_count == 0) {
-            await this.checkFastFetchConnection(settings, localDB);
-            this._log(
-                "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
-                LOG_LEVEL_NOTICE,
-                "fetch-init-resume"
-            );
-            await this.clearFastFetchCheckpoint();
-            await this.resetLocalDatabase();
+        const startsFresh = !checkpoint;
+        if (startsFresh) {
+            await this.verifyFastFetchResetCompatibility(settings, remoteId);
+            await this.resetLocalDatabase(database);
             await delay(1000);
             localDB = this.database.localDatabase.localDatabase;
-            since = "0";
-            startsFresh = true;
         }
+
         const securitySeed = await this.replicator.createRemoteResource(REMOTE_RESOURCE_KINDS.SECURITY_SEED, settings);
         if (!securitySeed) {
             throw new Error("The selected provider cannot supply a Security Seed for Fast Fetch.");
@@ -776,15 +780,7 @@ Are you sure you wish to proceed?`;
                 fastForward = await fastForwardResource?.prepare();
             }
 
-            let streamedRemoteId = checkpoint?.remoteId;
             for (let attempt = 0; ; attempt++) {
-                const resuming = !startsFresh || attempt > 0;
-                streamedRemoteId = await this.checkFastFetchConnection(settings, localDB, async (remoteId) => {
-                    if (resuming && (!streamedRemoteId || remoteId !== streamedRemoteId)) {
-                        await this.clearFastFetchCheckpoint();
-                        throw new GCRemoteMismatchError("The CouchDB remote changed during Fast Fetch. Please restart Fetch.");
-                    }
-                });
                 try {
                     await fetchChangesForInitialSync(
                         localDB,
@@ -800,7 +796,7 @@ Are you sure you wish to proceed?`;
                             );
                         },
                         async (sequence) => {
-                            await this.saveFastFetchCheckpoint(remote, streamedRemoteId, sequence);
+                            await this.saveFastFetchCheckpoint(remote, remoteId, sequence);
                             fastForward?.recordCheckpoint(sequence);
                         },
                         customHeaders,
@@ -830,8 +826,11 @@ Are you sure you wish to proceed?`;
                     // consuming the retry budget. Each retry resumes from the latest
                     // contiguous checkpoint persisted by the previous attempt.
                     if (!isRetryableStreamingFetchFailure(ex) || attempt >= FAST_FETCH_RETRY_DELAYS.length) throw ex;
-                    checkpoint = await this.getFastFetchCheckpoint(remote);
-                    since = checkpoint?.sequence ?? since;
+                    if (remoteId === undefined) {
+                        await this.clearFastFetchCheckpoint();
+                        throw new GCRemoteMismatchError("The CouchDB remote identity could not be verified. Please restart Fetch.");
+                    }
+                    since = (await this.getFastFetchCheckpoint(remote))?.sequence ?? since;
                     this._log(
                         `Fast fetch interrupted. Retrying from sequence: ${since}`,
                         LOG_LEVEL_NOTICE,
@@ -932,13 +931,16 @@ Are you sure you wish to proceed?`;
         return true;
     }
 
-    async resetLocalDatabase() {
+    async resetLocalDatabase(preflightDatabase?: PouchDB.Database<EntryDoc>) {
         const suffix = this.API.getAppID() || "";
+        if (preflightDatabase && this.database.getActiveDatabaseForSelection(this.fetchResetVaultName) !== preflightDatabase) {
+            throw new Error("The selected local database changed. Please reopen it and retry Fetch.");
+        }
         await this.setting.applyPartial({ additionalSuffixOfDatabaseName: suffix });
-        const reset = await this.database.resetDatabaseForCurrentSettings({
-            databaseEvents: this.databaseEvents,
-            replicator: this.replicator,
-        });
+        const reset = await this.database.resetDatabaseForCurrentSettings(
+            { databaseEvents: this.databaseEvents, replicator: this.replicator },
+            preflightDatabase
+        );
         if (!reset) {
             throw new Error("The local database selected by the current settings could not be reset.");
         }
