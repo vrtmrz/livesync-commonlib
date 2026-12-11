@@ -634,6 +634,14 @@ export interface ISettingService {
 
     saveSettingData(): Promise<void>;
 
+    /**
+     * Persist only the fields accepted during setup, without dispatching `onSettingSaved`.
+     * On successful write, apply those fields to the current settings and retain unrelated edits.
+     * Supply whole remote profile rows to add or replace by ID.
+     * The host must retain the current database suffix and adapter for this operation.
+     */
+    saveAcceptedSetupSettings(accepted: Partial<ObsidianLiveSyncSettings>): Promise<void>;
+
     /** Save a new configuration wrapper and its device-local key, retaining the protected values. */
     changeConfigurationEncryption(store: ConfigPassphraseStore, passphrase?: string): Promise<void>;
 

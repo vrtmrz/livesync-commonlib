@@ -353,7 +353,9 @@ Please enable them from the settings screen after setup is complete.`,
 
     private async scheduleInitialisation(flag: string, prepareBeforeRestart?: () => Promise<void>): Promise<boolean> {
         try {
-            await this.storageAccess.writeFileAuto(flag, "");
+            if (!(await this.storageAccess.writeFileAuto(flag, ""))) {
+                throw new Error(`writeFileAuto returned false for ${flag}`);
+            }
         } catch (ex) {
             this._log(`Could not create ${flag}`, LOG_LEVEL_NOTICE);
             this._log(ex, LOG_LEVEL_VERBOSE);

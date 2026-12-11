@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "./setting.const.defaults";
-import { createMarkdownSettings, mergeMarkdownSettings, prepareSettingsForPersistence } from "./setting.policy";
+import {
+    createMarkdownSettings,
+    mergeMarkdownSettings,
+    prepareAcceptedSetupSettings,
+    prepareSettingsForPersistence,
+} from "./setting.policy";
 import type { ObsidianLiveSyncSettings } from "./setting.type";
 
 function settings(): ObsidianLiveSyncSettings {
@@ -47,6 +52,82 @@ function profilesWithSpecialIds(): ObsidianLiveSyncSettings["remoteConfiguration
 }
 
 describe("settings property policy", () => {
+    it("applies only the declared setup rules to a clone of the accepted input", () => {
+        const original = {
+            ...({
+                configPassphraseStore: "LOCALSTORAGE",
+                additionalSuffixOfDatabaseName: "sender-db",
+                useIndexedDBAdapter: false,
+                deviceAndVaultName: "sender-vault",
+                P2P_DevicePeerName: "sender-peer",
+                encryptedCouchDBConnection: "synthetic-wrapper",
+                showVerboseLog: true,
+                writeLogToTheFile: true,
+                isConfigured: true,
+                usePluginSync: true,
+                syncInternalFiles: false,
+                doctorProcessedVersion: "sender-doctor",
+                liveSync: false,
+                batchSaveMinimumDelay: 0,
+                displayLanguage: "",
+                remoteConfigurations: profilesWithSpecialIds(),
+            } satisfies Partial<ObsidianLiveSyncSettings>),
+            unknownSettings: { values: [false, 0, "", undefined] },
+        };
+        const before = structuredClone(original);
+
+        const { settings, changes } = prepareAcceptedSetupSettings(original, { importsCredentials: true });
+
+        expect(original).toEqual(before);
+        expect(settings).toEqual({
+            usePluginSync: false,
+            syncInternalFiles: false,
+            doctorProcessedVersion: DEFAULT_SETTINGS.doctorProcessedVersion,
+            writeCredentialsForSettingSync: false,
+            liveSync: false,
+            batchSaveMinimumDelay: 0,
+            displayLanguage: "",
+            remoteConfigurations: original.remoteConfigurations,
+            unknownSettings: original.unknownSettings,
+        });
+        expect(settings.remoteConfigurations?.constructor).not.toBe(original.remoteConfigurations.constructor);
+        expect((settings as typeof original).unknownSettings.values).not.toBe(original.unknownSettings.values);
+        expect(changes).toHaveLength(12);
+        expect(changes).toEqual(
+            expect.arrayContaining([
+                { key: "configPassphraseStore", action: "omit", reason: "LocalOnly" },
+                { key: "additionalSuffixOfDatabaseName", action: "omit", reason: "LocalOnly" },
+                { key: "useIndexedDBAdapter", action: "omit", reason: "LocalOnly" },
+                { key: "deviceAndVaultName", action: "omit", reason: "LocalOnly" },
+                { key: "P2P_DevicePeerName", action: "omit", reason: "LocalOnly" },
+                { key: "encryptedCouchDBConnection", action: "omit", reason: "LocalOnly" },
+                { key: "showVerboseLog", action: "omit", reason: "LocalOnly" },
+                { key: "writeLogToTheFile", action: "omit", reason: "LocalOnly" },
+                { key: "isConfigured", action: "omit", reason: "Reservation" },
+                { key: "usePluginSync", action: "set", reason: "Safety" },
+                { key: "doctorProcessedVersion", action: "set", reason: "SchemaDefault" },
+                { key: "writeCredentialsForSettingSync", action: "set", reason: "Safety" },
+            ])
+        );
+        expect(changes.every((change) => Object.keys(change).length === 3)).toBe(true);
+    });
+
+    it("preserves the destination's credential write permission during a credential-free setup import", () => {
+        const { settings, changes } = prepareAcceptedSetupSettings(
+            { displayLanguage: "ja", writeCredentialsForSettingSync: true },
+            { importsCredentials: false }
+        );
+
+        expect(settings).toEqual({
+            displayLanguage: "ja",
+            usePluginSync: false,
+            syncInternalFiles: false,
+            doctorProcessedVersion: DEFAULT_SETTINGS.doctorProcessedVersion,
+        });
+        expect(changes).toContainEqual({ key: "writeCredentialsForSettingSync", action: "omit", reason: "LocalOnly" });
+        expect(prepareAcceptedSetupSettings(settings, { importsCredentials: false }).changes).toEqual([]);
+    });
+
     it("applies the connection sharing option to Markdown settings", () => {
         const original = settings();
         const output = createMarkdownSettings(original, false);

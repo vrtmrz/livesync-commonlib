@@ -47,15 +47,25 @@ export function encodeSettingsToQRCodeData(settings: ObsidianLiveSyncSettings) {
     return encodeAnyArray(settingArr);
 }
 
-/**
- * Decode settings from QR code data string
- * @param qr data string from QR code
- * @returns Decoded settings
- */
+/** Fill omitted QR settings from the schema defaults and apply the legacy path and encryption settings. */
 export function decodeSettingsFromQRCodeData(qr: string): ObsidianLiveSyncSettings {
+    const newSettings = { ...DEFAULT_SETTINGS, ...readQRCodeSettings(qr) };
+    newSettings.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(newSettings.acceptUnencryptedContent);
+    configuredIdKey(newSettings);
+    newSettings.pathNormalizationVersion = getPathNormalizationVersion(newSettings);
+    return omitP2PRuntimeSettings(newSettings);
+}
+
+/** Decode only the settings supplied by the QR payload, preserving explicit false, zero, and empty values. */
+export function decodeQRCodeSettingsInput(qr: string): Partial<ObsidianLiveSyncSettings> {
+    return normaliseExplicitSetupInput(readQRCodeSettings(qr));
+}
+
+/** Read only the indexed settings that have a value in the QR payload. */
+function readQRCodeSettings(qr: string): Partial<ObsidianLiveSyncSettings> {
     const settingArr = decodeAnyArray(qr);
     const fullIndexes = Object.entries(KeyIndexOfSettings) as [keyof ObsidianLiveSyncSettings, number][];
-    const newSettings = { ...DEFAULT_SETTINGS } as ObsidianLiveSyncSettings;
+    const newSettings: Partial<ObsidianLiveSyncSettings> = {};
 
     // Diagnostic: track which settings are missing due to array size
     const skippedSettings: string[] = [];
@@ -71,8 +81,9 @@ export function decodeSettingsFromQRCodeData(qr: string): ObsidianLiveSyncSettin
             continue;
         }
         const settingValue = settingArr[index];
-        //@ts-ignore
-        newSettings[settingKey] = settingValue;
+        if (settingValue !== undefined) {
+            Object.assign(newSettings, { [settingKey]: settingValue });
+        }
     }
 
     // Log warning if critical settings were skipped
@@ -83,10 +94,7 @@ export function decodeSettingsFromQRCodeData(qr: string): ObsidianLiveSyncSettin
         );
     }
 
-    newSettings.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(newSettings.acceptUnencryptedContent);
-    configuredIdKey(newSettings);
-    newSettings.pathNormalizationVersion = getPathNormalizationVersion(newSettings);
-    return omitP2PRuntimeSettings(newSettings) as ObsidianLiveSyncSettings;
+    return newSettings;
 }
 
 export enum OutputFormat {
@@ -278,7 +286,76 @@ export async function encodeTimeBoundSetupURI(
     return { uri, usableUntil: (window + 1) * SETUP_URI_WINDOW_MS };
 }
 
+/** Decode a Setup URI with the normalisation and compatibility fields of the legacy decoder. */
 export async function decodeSettingsFromSetupURI(uri: string, passphrase: string) {
+    const input = await decodeSetupURI(uri, passphrase);
+    if (input === null) return reportInvalidSetupURISettings();
+    try {
+        // The legacy API accepts non-null JSON values and exposes the original settings type.
+        const imported = input as ObsidianLiveSyncSettings;
+        const settings = {
+            ...imported,
+            acceptUnencryptedContent: normaliseAcceptUnencryptedContent(imported.acceptUnencryptedContent),
+            encryptInternalMetadata:
+                typeof imported.encryptInternalMetadata === "boolean" ? imported.encryptInternalMetadata : false,
+            idDerivationVersion: imported.idDerivationVersion ?? 0,
+            idDerivationKey: imported.idDerivationKey ?? "",
+            pathNormalizationVersion: getPathNormalizationVersion(imported),
+        };
+        configuredIdKey(settings);
+        return omitP2PRuntimeSettings(settings);
+    } catch {
+        return reportInvalidSetupURISettings();
+    }
+}
+
+/**
+ * Decode only settings supplied by a Setup URI, without the compatibility fields added by the legacy decoder.
+ * @returns Explicit settings, or `false` when decrypted content cannot be parsed or normalised.
+ */
+export async function decodeSetupURISettingsInput(
+    uri: string,
+    passphrase: string
+): Promise<Partial<ObsidianLiveSyncSettings> | false> {
+    const input = await decodeSetupURI(uri, passphrase);
+    try {
+        return normaliseExplicitSetupInput(input);
+    } catch {
+        return reportInvalidSetupURISettings();
+    }
+}
+
+/** Normalise supplied setup values without adding the legacy decoder's compatibility fields. */
+function normaliseExplicitSetupInput(input: unknown): Partial<ObsidianLiveSyncSettings> {
+    if (typeof input !== "object" || input === null || Array.isArray(input)) {
+        throw new Error("Invalid setup settings");
+    }
+    const settings = input as Partial<ObsidianLiveSyncSettings>;
+    if (Object.prototype.hasOwnProperty.call(settings, "acceptUnencryptedContent")) {
+        settings.acceptUnencryptedContent = normaliseAcceptUnencryptedContent(settings.acceptUnencryptedContent);
+    }
+    if (Object.prototype.hasOwnProperty.call(settings, "encryptInternalMetadata")) {
+        settings.encryptInternalMetadata = settings.encryptInternalMetadata === true;
+    }
+    if (Object.prototype.hasOwnProperty.call(settings, "pathNormalizationVersion")) {
+        settings.pathNormalizationVersion = getPathNormalizationVersion(settings);
+    }
+    const idDerivationVersion = settings.idDerivationVersion ?? 0;
+    const idDerivationKey = settings.idDerivationKey ?? "";
+    configuredIdKey({ idDerivationVersion, idDerivationKey });
+    if (Object.prototype.hasOwnProperty.call(settings, "idDerivationVersion")) settings.idDerivationVersion = idDerivationVersion;
+    if (Object.prototype.hasOwnProperty.call(settings, "idDerivationKey")) settings.idDerivationKey = idDerivationKey;
+    return omitP2PRuntimeSettings(settings);
+}
+
+/** Report a failed settings import without logging decrypted content, which can contain credentials. */
+function reportInvalidSetupURISettings(): false {
+    Logger(`Failed to parse settings from decrypted data`, LOG_LEVEL_NOTICE);
+    return false;
+}
+
+/** Decrypt the URI and read its JSON value. Invalid JSON yields null. URI and decryption errors propagate. */
+async function decodeSetupURI(uri: string, passphrase: string): Promise<unknown> {
     const encryptedSetting = uri.substring(configURIBase.length);
     const encrypted = decodeURIComponent(encryptedSetting);
     let decrypted: string;
@@ -314,21 +391,8 @@ export async function decodeSettingsFromSetupURI(uri: string, passphrase: string
         decrypted = await decryptString(encrypted, passphrase);
     }
     try {
-        const imported = JSON.parse(decrypted) as ObsidianLiveSyncSettings;
-        const settings = {
-            ...imported,
-            acceptUnencryptedContent: normaliseAcceptUnencryptedContent(imported.acceptUnencryptedContent),
-            encryptInternalMetadata:
-                typeof imported.encryptInternalMetadata === "boolean" ? imported.encryptInternalMetadata : false,
-            idDerivationVersion: imported.idDerivationVersion ?? 0,
-            idDerivationKey: imported.idDerivationKey ?? "",
-            pathNormalizationVersion: getPathNormalizationVersion(imported),
-        };
-        configuredIdKey(settings);
-        return omitP2PRuntimeSettings(settings);
+        return JSON.parse(decrypted);
     } catch {
-        // JSON parsing errors can include decrypted credentials in their message.
-        Logger(`Failed to parse settings from decrypted data`, LOG_LEVEL_NOTICE);
-        return false;
+        return null;
     }
 }

@@ -58,6 +58,8 @@ export {
     SettingPolicies,
     createMarkdownSettings,
     mergeMarkdownSettings,
+    prepareAcceptedSetupSettings,
+    type AcceptedSetupSettingChange,
     type SettingPropertyPolicy,
     type MarkdownSettings,
     type CredentialFreeMarkdownSettings,
