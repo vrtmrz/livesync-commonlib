@@ -181,7 +181,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
         storageAccess: {
             getFileNames: vi.fn(async () => [] as string[]),
             clearTouched: vi.fn(),
-            writeFileAuto: vi.fn(async () => undefined),
+            writeFileAuto: vi.fn(async () => true),
             delete: vi.fn(async () => undefined),
         },
         vault: {
@@ -322,10 +322,27 @@ describe("ServiceRebuilder scheduled restart flags", () => {
         ["Rebuild", "scheduleRebuild"],
     ] as const)("does not restart when the %s flag cannot be written", async (_name, method) => {
         const { rebuilder, services } = createRebuilder();
+        const prepare = vi.fn(async () => undefined);
         services.storageAccess.writeFileAuto.mockRejectedValueOnce(new Error("read-only Vault"));
 
-        await expect(rebuilder[method]()).resolves.toBe(false);
+        await expect(rebuilder[method](prepare)).resolves.toBe(false);
 
+        expect(prepare).not.toHaveBeenCalled();
+        expect(services.appLifecycle.setSuspended).not.toHaveBeenCalled();
+        expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["Fetch", "scheduleFetch"],
+        ["Rebuild", "scheduleRebuild"],
+    ] as const)("does not prepare settings when the %s flag write returns false", async (_name, method) => {
+        const { rebuilder, services } = createRebuilder();
+        const prepare = vi.fn(async () => undefined);
+        services.storageAccess.writeFileAuto.mockResolvedValueOnce(false);
+
+        await expect(rebuilder[method](prepare)).resolves.toBe(false);
+
+        expect(prepare).not.toHaveBeenCalled();
         expect(services.appLifecycle.setSuspended).not.toHaveBeenCalled();
         expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
     });

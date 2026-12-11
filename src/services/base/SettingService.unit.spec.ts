@@ -898,6 +898,165 @@ describe("SettingService", () => {
         expect(service.lastSavedSetting?.acceptUnencryptedContent).toBe(false);
     });
 
+    it.each([
+        { acceptedTimestamp: undefined, expectedTimestamp: 123 },
+        { acceptedTimestamp: 42, expectedTimestamp: 42 },
+    ])(
+        "commits accepted setup after its write and preserves concurrent edits (timestamp: $acceptedTimestamp)",
+        async ({ acceptedTimestamp, expectedTimestamp }) => {
+            const service = createService();
+            const oldRemote = "https://old.example";
+            const acceptedRemote = "https://accepted.example";
+            const uri = centralProfileURI(service.settings);
+            service.settings.couchDB_URI = oldRemote;
+            service.settings.isConfigured = false;
+            service.settings.pathNormalizationVersion = 0;
+            service.settings.writeCredentialsForSettingSync = true;
+            service.settings.additionalSuffixOfDatabaseName = "current";
+            service.setDeviceAndVaultName("Current device");
+            await service.config.setValue("scoped-value", "Current vault");
+            service.settings.activeConfigurationId = "selected";
+            service.settings.remoteConfigurations = {
+                selected: { id: "selected", name: "Old", uri, isEncrypted: false },
+                sibling: { id: "sibling", name: "Other", uri, isEncrypted: false },
+            };
+            const saved = vi.fn(async () => true);
+            service.onSettingSaved.addHandler(saved);
+            service.onBeforeSaveSettingData.addHandler(async (next, previous) =>
+                next.pathNormalizationVersion !== previous.pathNormalizationVersion ? { tweakModified: 123 } : undefined
+            );
+
+            const ordinaryStarted = deferred<void>();
+            const releaseOrdinary = deferred<void>();
+            const acceptedStarted = deferred<void>();
+            const releaseAccepted = deferred<void>();
+            const write = (service as any).saveData.bind(service);
+            const saveData = vi.spyOn(service as any, "saveData");
+            saveData.mockImplementationOnce(async (settings: ObsidianLiveSyncSettings) => {
+                ordinaryStarted.resolve();
+                await releaseOrdinary.promise;
+                await write(settings);
+            });
+            saveData.mockImplementationOnce(async (settings: ObsidianLiveSyncSettings) => {
+                acceptedStarted.resolve();
+                await releaseAccepted.promise;
+                await write(settings);
+            });
+
+            const initial = service.saveSettingData();
+            await ordinaryStarted.promise;
+
+            const reservation = service.saveAcceptedSetupSettings({
+                couchDB_URI: acceptedRemote,
+                isConfigured: true,
+                pathNormalizationVersion: 1,
+                writeCredentialsForSettingSync: false,
+                remoteConfigurations: {
+                    selected: { id: "selected", name: "Accepted", uri, isEncrypted: false },
+                },
+                ...(acceptedTimestamp !== undefined ? { tweakModified: acceptedTimestamp } : {}),
+            });
+            service.settings.displayLanguage = "ja";
+            service.settings.remoteConfigurations.sibling.name = "Edited while queued";
+            expect(service.settings.couchDB_URI).toBe(oldRemote);
+            releaseOrdinary.resolve();
+            await initial;
+            await acceptedStarted.promise;
+
+            expect(service.settings.couchDB_URI).toBe(oldRemote);
+            expect(service.settings.isConfigured).toBe(false);
+            expect(service.settings.remoteConfigurations.selected.name).toBe("Old");
+            expect(saved).toHaveBeenCalledOnce();
+            const acceptedWrite = saveData.mock.calls[1][0] as ObsidianLiveSyncSettings;
+            expect(acceptedWrite).toMatchObject({
+                displayLanguage: "ja",
+                isConfigured: true,
+                pathNormalizationVersion: 1,
+                tweakModified: expectedTimestamp,
+                writeCredentialsForSettingSync: false,
+                additionalSuffixOfDatabaseName: "current",
+                remoteConfigurations: {
+                    selected: { name: "Accepted", isEncrypted: true },
+                    sibling: { name: "Edited while queued" },
+                },
+            });
+            expect(acceptedWrite.couchDB_URI).toBe("");
+            expect(await createService().decryptSettings(structuredClone(acceptedWrite))).toMatchObject({
+                couchDB_URI: acceptedRemote,
+            });
+
+            service.settings.showVerboseLog = true;
+            service.settings.remoteConfigurations.sibling.name = "Edited while writing";
+            const later = service.saveSettingData();
+            releaseAccepted.resolve();
+            await Promise.all([reservation, later]);
+
+            expect(saved).toHaveBeenCalledTimes(2);
+            const expected = {
+                couchDB_URI: acceptedRemote,
+                displayLanguage: "ja",
+                isConfigured: true,
+                pathNormalizationVersion: 1,
+                showVerboseLog: true,
+                tweakModified: expectedTimestamp,
+                writeCredentialsForSettingSync: false,
+                additionalSuffixOfDatabaseName: "current",
+                remoteConfigurations: { selected: { name: "Accepted" }, sibling: { name: "Edited while writing" } },
+            };
+            expect(service.settings).toMatchObject(expected);
+            expect(await createService().decryptSettings(structuredClone(service.lastSavedSetting!))).toMatchObject(
+                expected
+            );
+            expect(service.localItems.get(deviceNameStoreKey("current"))).toBe("Current device");
+            await expect(service.config.getValue("scoped-value")).resolves.toBe("Current vault");
+        }
+    );
+
+    it("keeps the previous connection and activation state when the accepted setup write fails", async () => {
+        const service = createService();
+        const oldRemote = "https://old.example";
+        service.settings.couchDB_URI = oldRemote;
+        service.settings.couchDB_PASSWORD = "synthetic-original";
+        service.settings.isConfigured = false;
+        service.settings.writeCredentialsForSettingSync = true;
+        await service.saveSettingData();
+        const saved = vi.fn(async () => true);
+        service.onSettingSaved.addHandler(saved);
+        const writeError = new Error("settings could not be saved");
+        vi.spyOn(service as any, "saveData").mockRejectedValueOnce(writeError);
+
+        await expect(
+            service.saveAcceptedSetupSettings({
+                couchDB_URI: "https://unwritten.example",
+                couchDB_PASSWORD: "synthetic-unwritten",
+                isConfigured: true,
+                writeCredentialsForSettingSync: false,
+            })
+        ).rejects.toBe(writeError);
+
+        expect(service.settings).toMatchObject({
+            couchDB_URI: oldRemote,
+            couchDB_PASSWORD: "synthetic-original",
+            isConfigured: false,
+            writeCredentialsForSettingSync: true,
+        });
+        expect(saved).not.toHaveBeenCalled();
+
+        service.settings.showVerboseLog = true;
+        await service.saveSettingData();
+
+        const reader = createService();
+        vi.spyOn(reader as any, "loadData").mockResolvedValue(service.lastSavedSetting);
+        await reader.loadSettings();
+        expect(reader.settings).toMatchObject({
+            couchDB_URI: oldRemote,
+            couchDB_PASSWORD: "synthetic-original",
+            isConfigured: false,
+            showVerboseLog: true,
+            writeCredentialsForSettingSync: true,
+        });
+    });
+
     it("saveSettingData should apply patches from onBeforeSaveSettingData handlers", async () => {
         const service = createService();
 

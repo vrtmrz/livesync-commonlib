@@ -10,6 +10,8 @@ export {
     getTimeBoundSetupURIUsableUntil,
     isTimeBoundSetupURIUsableNow,
     decodeSettingsFromSetupURI,
+    decodeSetupURISettingsInput,
+    decodeQRCodeSettingsInput,
     type TimeBoundSetupURIOptions,
     type TimeBoundSetupURIResult,
     type TimeBoundSetupURIMode,
