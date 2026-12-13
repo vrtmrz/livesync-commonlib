@@ -152,6 +152,7 @@ export class InjectableServiceHub<T extends ServiceContext = ServiceContext> ext
                 settingService: this._setting,
                 APIService: this._api,
                 replicatorService: this._replicator,
+                databaseEventService: this._databaseEvents,
             });
     }
 }

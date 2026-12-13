@@ -126,6 +126,7 @@ export class BrowserServiceHub<T extends ServiceContext> extends InjectableServi
             settingService: setting,
             APIService: API,
             replicatorService: replicator,
+            databaseEventService: databaseEvents,
         });
         const ui = options.host.createUI(context, {
             API,

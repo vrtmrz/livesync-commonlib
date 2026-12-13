@@ -155,6 +155,7 @@ export class HeadlessServiceHub<T extends ServiceContext> extends InjectableServ
             fileProcessingService: fileProcessing,
             APIService: API,
             replicatorService: replicator,
+            databaseEventService: databaseEvents,
         });
         const ui = new HeadlessUIService<T>(context, {
             APIService: API,

@@ -15,6 +15,7 @@ import type {
     IReplicationService,
     IReplicatorService,
     ISettingService,
+    ReflectionRecoveryCapability,
 } from "./IService";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
 import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
@@ -213,6 +214,12 @@ export abstract class ReplicationService<T extends ServiceContext = ServiceConte
     APIService: IAPIService;
     fileProcessing: IFileProcessingService;
     databaseService: IDatabaseService;
+    /** Retain failed reflections only when the host supports recovery; absent by default. */
+    get reflectionRecovery(): ReflectionRecoveryCapability | undefined {
+        return undefined;
+    }
+    /** Defer snapshot restoration until the requested database reset completes. */
+    readonly defersSnapshotRestoration: boolean = false;
     constructor(context: T, dependencies: ReplicationServiceDependencies) {
         super(context);
         this.appLifecycleService = dependencies.appLifecycleService;

@@ -63,6 +63,7 @@ import type {
     ReflectionOperationContext,
     ReflectionTarget,
 } from "@lib/interfaces/FileHandler.ts";
+import type { ContentReadResource } from "@lib/interfaces/DatabaseFileAccess.ts";
 import type { VaultScanResult, VaultScanOptions } from "./VaultScanResult.ts";
 import type { UICommandRegistry } from "@lib/uiCommands";
 
@@ -419,6 +420,11 @@ export type ReplicatorFactoryCallback = (
     settingOverride?: Partial<ObsidianLiveSyncSettings>
 ) => Promise<ReplicatorInstance | undefined | false>;
 export type ReplicatorFactoryHandler = MultipleHandlerFunction<ReplicatorFactoryCallback>;
+/** Host capability to retain failed reflections; absent when unsupported. */
+export interface ReflectionRecoveryCapability {
+    canRetainFailedReflection(): boolean;
+    canRetryResource(resource: ContentReadResource): boolean;
+}
 export interface IReplicationService {
     processSynchroniseResult(
         doc: MetaEntry,
@@ -487,6 +493,11 @@ export interface IReplicationService {
     replicateAllToRemote(showingNotice?: boolean): Promise<boolean>;
 
     replicateAllFromRemote(showingNotice?: boolean): Promise<boolean>;
+
+    /** Retain failed reflections only when the host supports recovery; absent by default. */
+    readonly reflectionRecovery?: ReflectionRecoveryCapability;
+    /** Defer snapshot restoration until the requested database reset completes. */
+    readonly defersSnapshotRestoration: boolean;
 
     markLocked(lockByClean?: boolean): Promise<void>;
 

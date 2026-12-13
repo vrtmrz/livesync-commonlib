@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { ControlService, type ControlServiceDependencies } from "./ControlService.ts";
 import { ServiceContext } from "./ServiceBase.ts";
+import { InjectableDatabaseEventService } from "../implements/injectable/InjectableDatabaseEventService";
+import { VaultScanResults } from "./VaultScanResult.ts";
 
 vi.mock("octagonal-wheels/concurrency/task", () => ({
     cancelAllPeriodicTask: vi.fn(),
@@ -111,5 +113,25 @@ describe("ControlService local completion", () => {
             await applying;
         }
         expect(dependencies.appLifecycleService.onResuming).toHaveBeenCalledOnce();
+    });
+});
+
+describe("ControlService startup preparation", () => {
+    it("uses the regular policy for default and headless start-up", async () => {
+        const context = new ServiceContext();
+        const databaseEvents = new InjectableDatabaseEventService(context);
+        const initialiseDatabase = vi.fn(async () => VaultScanResults.COMPLETED);
+        databaseEvents.initialiseDatabase.addHandler(initialiseDatabase);
+        const service = new ControlService(context, {
+            appLifecycleService: { onLoaded: { addHandler: vi.fn() } },
+            APIService: { addLog: vi.fn() },
+            databaseEventService: databaseEvents,
+        } as unknown as ControlServiceDependencies);
+
+        await expect(service.prepareDatabaseForStartup()).resolves.toBe(true);
+
+        expect(initialiseDatabase).toHaveBeenCalledExactlyOnceWith(false, false, false, true, {
+            strictContentCheck: true,
+        });
     });
 });
