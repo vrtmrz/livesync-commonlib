@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import {
+    decodeQRCodeSettingsInput,
+    decodeSetupURISettingsInput,
     decodeSettingsFromSetupURI,
     encodeSettingsToQRCodeData,
     encodeSettingsToSetupURI,
@@ -13,6 +15,55 @@ import type { RemoteConfiguration } from "@lib/common/models/setting.type";
 import { decryptString, encryptString } from "@lib/encryption/stringEncryption";
 import { defaultLogger, setGlobalLogFunction } from "octagonal-wheels/common/logger";
 import { decodeAnyArray, encodeAnyArray } from "octagonal-wheels/object";
+
+describe("explicit setup settings input", () => {
+    it("fills empty QR slots only for callers requesting complete settings", () => {
+        const values = Array(KeyIndexOfSettings.autoAcceptCompatibleTweak + 1).fill(undefined);
+        values[KeyIndexOfSettings.syncMaxSizeInMB] = 0;
+        const qr = encodeAnyArray(values);
+
+        const complete = decodeSettingsFromQRCodeData(qr);
+        expect(complete.liveSync).toBe(DEFAULT_SETTINGS.liveSync);
+        expect(complete.autoAcceptCompatibleTweak).toBeUndefined();
+        expect(complete.syncMaxSizeInMB).toBe(0);
+
+        expect(decodeQRCodeSettingsInput(qr)).toEqual({ syncMaxSizeInMB: 0 });
+    });
+
+    it("keeps QR placeholders and later indices absent while preserving explicit false, zero, and empty values", () => {
+        const values = Array(KeyIndexOfSettings.displayLanguage + 1).fill(undefined);
+        values[KeyIndexOfSettings.liveSync] = false;
+        values[KeyIndexOfSettings.syncMinimumInterval] = 0;
+        values[KeyIndexOfSettings.displayLanguage] = "";
+        const data = encodeAnyArray(values);
+
+        const input = decodeQRCodeSettingsInput(data);
+        expect(input).toMatchObject({ liveSync: false, syncMinimumInterval: 0, displayLanguage: "" });
+        expect(Object.hasOwn(input, "batchSaveInLiveSync")).toBe(false);
+        expect(Object.hasOwn(input, "encrypt")).toBe(false);
+    });
+
+    it("keeps a legacy URI's compatibility defaults out of its explicit settings input", async () => {
+        const input = { displayLanguage: "ja", liveSync: false, syncMaxSizeInMB: 0, couchDB_PASSWORD: "" };
+        const passphrase = "test-passphrase";
+        const encrypted = await encryptString(JSON.stringify(input), passphrase);
+        const uri = `${configURIBase}${encodeURIComponent(encrypted)}`;
+
+        await expect(decodeSettingsFromSetupURI(uri, passphrase)).resolves.toMatchObject({
+            encryptInternalMetadata: false,
+        });
+        await expect(decodeSetupURISettingsInput(uri, passphrase)).resolves.toEqual(input);
+    });
+
+    it.each(["{", "null", "[]", '{"idDerivationVersion":1}'])(
+        "returns false when a decrypted payload cannot supply explicit settings (%s)",
+        async (plaintext) => {
+            const encrypted = await encryptString(plaintext, "setup-pass");
+            const uri = `${configURIBase}${encodeURIComponent(encrypted)}`;
+            await expect(decodeSetupURISettingsInput(uri, "setup-pass")).resolves.toBe(false);
+        }
+    );
+});
 
 describe("QR Codec Round-Trip Test with Real Data", () => {
     it("rejects an unsupported version when creating a Setup URI", async () => {
@@ -436,9 +487,9 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
     });
 
     it("propagates Setup URI decryption failures", async () => {
-        await expect(decodeSettingsFromSetupURI(`${configURIBase}not-encrypted`, "setup-pass")).rejects.toThrow(
-            "Unsupported encryption format"
-        );
+        const uri = `${configURIBase}not-encrypted`;
+        await expect(decodeSettingsFromSetupURI(uri, "setup-pass")).rejects.toThrow("Unsupported encryption format");
+        await expect(decodeSetupURISettingsInput(uri, "setup-pass")).rejects.toThrow("Unsupported encryption format");
     });
 });
 

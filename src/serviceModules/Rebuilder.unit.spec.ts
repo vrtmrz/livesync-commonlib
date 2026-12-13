@@ -167,7 +167,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
             resetIsReady: vi.fn(),
             markIsReady: vi.fn(),
             performRestart: vi.fn(),
-            setSuspended: vi.fn(),
+            setSuspended: vi.fn((_suspend: boolean) => false),
         },
         UI: {
             showMarkdownDialog: vi.fn(async () => "OK"),
@@ -181,7 +181,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
         storageAccess: {
             getFileNames: vi.fn(async () => [] as string[]),
             clearTouched: vi.fn(),
-            writeFileAuto: vi.fn(async () => undefined),
+            writeFileAuto: vi.fn(async () => true),
             delete: vi.fn(async () => undefined),
         },
         vault: {
@@ -322,10 +322,27 @@ describe("ServiceRebuilder scheduled restart flags", () => {
         ["Rebuild", "scheduleRebuild"],
     ] as const)("does not restart when the %s flag cannot be written", async (_name, method) => {
         const { rebuilder, services } = createRebuilder();
+        const prepare = vi.fn(async () => undefined);
         services.storageAccess.writeFileAuto.mockRejectedValueOnce(new Error("read-only Vault"));
 
-        await expect(rebuilder[method]()).resolves.toBe(false);
+        await expect(rebuilder[method](prepare)).resolves.toBe(false);
 
+        expect(prepare).not.toHaveBeenCalled();
+        expect(services.appLifecycle.setSuspended).not.toHaveBeenCalled();
+        expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["Fetch", "scheduleFetch"],
+        ["Rebuild", "scheduleRebuild"],
+    ] as const)("does not prepare settings when the %s flag write returns false", async (_name, method) => {
+        const { rebuilder, services } = createRebuilder();
+        const prepare = vi.fn(async () => undefined);
+        services.storageAccess.writeFileAuto.mockResolvedValueOnce(false);
+
+        await expect(rebuilder[method](prepare)).resolves.toBe(false);
+
+        expect(prepare).not.toHaveBeenCalled();
         expect(services.appLifecycle.setSuspended).not.toHaveBeenCalled();
         expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
     });
@@ -342,6 +359,38 @@ describe("ServiceRebuilder scheduled restart flags", () => {
         expect(services.storageAccess.delete).toHaveBeenCalledWith(flag, true);
         expect(services.appLifecycle.setSuspended).toHaveBeenNthCalledWith(1, true);
         expect(services.appLifecycle.setSuspended).toHaveBeenNthCalledWith(2, false);
+        expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["scheduleFetch", FlagFilesHumanReadable.FETCH_ALL],
+        ["scheduleRebuild", FlagFilesHumanReadable.REBUILD_ALL],
+    ] as const)("reports the remaining flag once when %s preparation and cleanup both fail", async (method, flag) => {
+        const { rebuilder, services } = createRebuilder();
+        const error = new Error("settings could not be saved");
+        services.storageAccess.delete.mockRejectedValueOnce(new Error("flag could not be removed"));
+
+        await expect(rebuilder[method](async () => Promise.reject(error))).rejects.toBe(error);
+
+        const notices = services.API.addLog.mock.calls.filter(([, level]) => level === LOG_LEVEL_NOTICE);
+        expect(notices).toHaveLength(1);
+        expect(notices[0][0]).toContain(flag);
+        expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
+    });
+
+    it.each([
+        ["scheduleFetch", FlagFilesHumanReadable.FETCH_ALL],
+        ["scheduleRebuild", FlagFilesHumanReadable.REBUILD_ALL],
+    ] as const)("preserves a manual pause when %s preparation fails", async (method, flag) => {
+        const { rebuilder, services, settings } = createRebuilder();
+        settings.isConfigured = true;
+        services.appLifecycle.setSuspended.mockReturnValue(true);
+        const error = new Error("settings could not be saved");
+
+        await expect(rebuilder[method](async () => Promise.reject(error))).rejects.toBe(error);
+
+        expect(services.storageAccess.delete).toHaveBeenCalledWith(flag, true);
+        expect(services.appLifecycle.setSuspended).not.toHaveBeenCalledWith(false);
         expect(services.appLifecycle.performRestart).not.toHaveBeenCalled();
     });
 });

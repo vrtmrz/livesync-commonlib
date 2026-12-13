@@ -66,6 +66,25 @@ function createService(couchDB_URI = "") {
 }
 
 describe("SettingService settings persistence", () => {
+    it.each(["apply", "restart"] as const)(
+        "honours an accepted empty E2EE passphrase after %s and reload",
+        async (mode) => {
+            const service = createService();
+            Object.assign(service.settings, { encrypt: true, permitEmptyPassphrase: true, passphrase: "previous-passphrase" });
+            await service.saveSettingData();
+            expect(service.saved?.encryptedPassphrase).toBeTruthy();
+
+            const accepted = { passphrase: "" };
+            if (mode === "restart") await service.saveAcceptedSetupSettings(accepted);
+            else await service.applyExternalSettings(accepted, true);
+
+            const reloaded = await createService().decryptSettings(structuredClone(service.saved!));
+            expect(reloaded.passphrase).toBe("");
+            expect(reloaded.encrypt).toBe(true);
+            expect(reloaded.permitEmptyPassphrase).toBe(true);
+        }
+    );
+
     it("stores Object Storage settings independently of CouchDB settings", async () => {
         const service = createService();
         await service.saveSettingData();

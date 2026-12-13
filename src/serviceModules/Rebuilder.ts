@@ -353,14 +353,16 @@ Please enable them from the settings screen after setup is complete.`,
 
     private async scheduleInitialisation(flag: string, prepareBeforeRestart?: () => Promise<void>): Promise<boolean> {
         try {
-            await this.storageAccess.writeFileAuto(flag, "");
+            if (!(await this.storageAccess.writeFileAuto(flag, ""))) {
+                throw new Error(`writeFileAuto returned false for ${flag}`);
+            }
         } catch (ex) {
             this._log(`Could not create ${flag}`, LOG_LEVEL_NOTICE);
             this._log(ex, LOG_LEVEL_VERBOSE);
             return false;
         }
 
-        this.appLifecycle.setSuspended(true);
+        const wasExplicitlySuspended = this.appLifecycle.setSuspended(true);
         try {
             await prepareBeforeRestart?.();
         } catch (ex) {
@@ -370,7 +372,9 @@ Please enable them from the settings screen after setup is complete.`,
                 this._log(`Could not remove ${flag} after restart preparation failed`, LOG_LEVEL_NOTICE);
                 this._log(cleanupError, LOG_LEVEL_VERBOSE);
             }
-            this.appLifecycle.setSuspended(false);
+            if (!wasExplicitlySuspended) {
+                this.appLifecycle.setSuspended(false);
+            }
             throw ex;
         }
 
