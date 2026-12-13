@@ -503,8 +503,8 @@ function parseCustomRegExpList<D extends string>(list: CustomRegExpSourceList<D>
     const d = delimiter ?? ",";
     const source = `${list ?? ""}`;
     const items = source
-        .replace(/\n| /g, "")
         .split(d)
+        .map((item) => item.split("\n").join("").trim())
         .filter((e) => e);
     return items.map((e) => new CustomRegExp(e as unknown as CustomRegExpSource, flags));
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { constructCustomRegExpList, splitCustomRegExpList, timeDeltaToHumanReadable } from "./utils";
+import { constructCustomRegExpList, getFileRegExp, splitCustomRegExpList, timeDeltaToHumanReadable } from "./utils";
+import { DEFAULT_SETTINGS } from "./models/setting.const.defaults";
 import type { CustomRegExpSource, CustomRegExpSourceList } from "./models/shared.type.util";
 import { asCopy } from "./utils.object";
 
@@ -37,6 +38,40 @@ describe("custom regular-expression list helpers", () => {
     it("joins every item, including empty strings", () => {
         expect(constructCustomRegExpList([source(""), source("middle"), source("")], "::")).toBe("::middle::");
         expect(constructCustomRegExpList([], "::")).toBe("");
+    });
+});
+
+describe("getFileRegExp", () => {
+    it.each([
+        ["syncOnlyRegEx", "|[]|"],
+        ["syncIgnoreRegEx", "|[]|"],
+        ["syncInternalFilesIgnorePatterns", ","],
+        ["syncInternalFilesTargetPatterns", ","],
+        ["syncInternalFileOverwritePatterns", ","],
+    ] as const)("preserves spaces inside %s expressions", (key, delimiter) => {
+        const list = " ^Private Notes/ " + delimiter + " \n " + delimiter + " !!^Archive[ ]Files/ ";
+        const settings = {
+            ...DEFAULT_SETTINGS,
+            [key]: list as CustomRegExpSourceList<typeof delimiter>,
+        };
+        const patterns = getFileRegExp(settings, key);
+
+        expect(patterns).toHaveLength(2);
+        expect(patterns[0].test("Private Notes/a.md")).toBe(true);
+        expect(patterns[0].test("PrivateNotes/a.md")).toBe(false);
+        expect(patterns[1].test("Archive Files/a.md")).toBe(false);
+        expect(patterns[1].test("ArchiveFiles/a.md")).toBe(true);
+    });
+
+    it("keeps the existing escaped-space syntax when trimming list entries", () => {
+        const settings = {
+            ...DEFAULT_SETTINGS,
+            syncOnlyRegEx: " ^File\n\\x20 " as CustomRegExpSourceList<"|[]|">,
+        };
+        const [pattern] = getFileRegExp(settings, "syncOnlyRegEx");
+
+        expect(pattern.test("File name.md")).toBe(true);
+        expect(pattern.test("File")).toBe(false);
     });
 });
 
