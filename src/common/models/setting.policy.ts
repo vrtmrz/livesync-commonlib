@@ -287,6 +287,7 @@ export const SETTINGS_PROPERTY_POLICY = {
     P2P_maxWirePayloadBytes: SettingPolicies.Default,
     P2P_connectionPath: SettingPolicies.Default,
     P2P_useDiagRTC: SettingPolicies.Default,
+    localDatabaseIdentity: setupAndMarkdownLocal,
 } as const satisfies SettingsPropertyPolicyTable;
 
 type PolicyKeys<Axis extends keyof SettingPropertyPolicy, Action> = {
@@ -347,6 +348,14 @@ export function cloneSettingValue<T>(value: T): T {
         return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneSettingValue(item)])) as T;
     }
     return value;
+}
+
+/** Remove the database identity from a settings payload crossing a Vault boundary. */
+export function omitLocalDatabaseIdentity<T extends Partial<ObsidianLiveSyncSettings>>(
+    settings: T
+): Omit<T, "localDatabaseIdentity"> {
+    const { localDatabaseIdentity: _localDatabaseIdentity, ...portable } = settings;
+    return portable;
 }
 
 /**

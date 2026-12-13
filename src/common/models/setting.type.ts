@@ -563,6 +563,11 @@ export interface LocalDBSettings {
      * @deprecated
      */
     useIndexedDBAdapter: boolean;
+    /**
+     * Identity of the last accepted physical Pouch, encoded from its name and `id()` result.
+     * Stored in local Vault settings and excluded from portable settings.
+     */
+    localDatabaseIdentity?: string;
 }
 
 export type RemoteType = (typeof RemoteTypes)[keyof typeof RemoteTypes];

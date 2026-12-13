@@ -1067,4 +1067,109 @@ describe("SettingService", () => {
 
         expect(service.lastSavedSetting?.tweakModified).toBe(200);
     });
+
+    it("savePartialSettings publishes only after the durable write succeeds", async () => {
+        const service = createService();
+        service.settings.showVerboseLog = false;
+
+        await service.savePartialSettings({ showVerboseLog: true, localDatabaseIdentity: "vault%7C1|id%7C2" });
+
+        expect(service.settings.showVerboseLog).toBe(true);
+        expect(service.settings.localDatabaseIdentity).toBe("vault%7C1|id%7C2");
+        expect(service.lastSavedSetting).toMatchObject({
+            showVerboseLog: true,
+            localDatabaseIdentity: "vault%7C1|id%7C2",
+        });
+    });
+
+    it("savePartialSettings keeps a rejected identity out of live settings and later saves", async () => {
+        const service = createService();
+        service.settings.showVerboseLog = false;
+        await service.saveSettingData();
+        const writeError = new Error("settings could not be saved");
+        vi.spyOn(service, "saveData").mockRejectedValueOnce(writeError);
+
+        await expect(
+            service.savePartialSettings({ localDatabaseIdentity: "rejected%7Cdb|rejected%7Cid" })
+        ).rejects.toBe(writeError);
+
+        expect(service.settings.localDatabaseIdentity).toBeUndefined();
+        expect(service.lastSavedSetting?.localDatabaseIdentity).toBeUndefined();
+
+        service.settings.showVerboseLog = true;
+        await service.saveSettingData();
+
+        expect(service.lastSavedSetting).toMatchObject({ showVerboseLog: true });
+        expect(service.lastSavedSetting?.localDatabaseIdentity).toBeUndefined();
+
+        const reader = createService();
+        vi.spyOn(reader as any, "loadData").mockResolvedValue(service.lastSavedSetting);
+        await reader.loadSettings();
+        expect(reader.settings.localDatabaseIdentity).toBeUndefined();
+        expect(reader.settings.showVerboseLog).toBe(true);
+    });
+
+    it("applyExternalSettings keeps the receiver identity while applying unrelated fields", async () => {
+        const service = createService();
+        const receiverIdentity = "receiver%7Cdb|receiver%7Cid";
+        service.settings.localDatabaseIdentity = receiverIdentity;
+        service.settings.showVerboseLog = false;
+        await service.saveSettingData();
+
+        await service.applyExternalSettings({
+            localDatabaseIdentity: "sender%7Cdb|sender%7Cid",
+            showVerboseLog: true,
+        });
+
+        expect(service.settings.localDatabaseIdentity).toBe(receiverIdentity);
+        expect(service.settings.showVerboseLog).toBe(true);
+        await service.saveSettingData();
+        expect(service.lastSavedSetting).toMatchObject({ showVerboseLog: true });
+        expect(service.lastSavedSetting?.localDatabaseIdentity).toBe(receiverIdentity);
+    });
+
+    it("applyExternalSettings keeps a trusted identity published during adjustment", async () => {
+        const service = createService();
+        const previousIdentity = "receiver|old-id";
+        const latestIdentity = "receiver|new-id";
+        service.settings.localDatabaseIdentity = previousIdentity;
+        service.settings.showVerboseLog = false;
+        const writeStarted = deferred<void>();
+        const finishWrite = deferred<void>();
+        vi.spyOn(service, "saveData").mockImplementationOnce(() => {
+            writeStarted.resolve();
+            return finishWrite.promise;
+        });
+
+        const trustedSave = service.savePartialSettings({ localDatabaseIdentity: latestIdentity });
+        await writeStarted.promise;
+        finishWrite.resolve();
+        // Start adjustment after the durable write settles and before the identity is published.
+        await Promise.resolve();
+        expect(service.settings.localDatabaseIdentity).toBe(previousIdentity);
+        await service.applyExternalSettings({ localDatabaseIdentity: previousIdentity, showVerboseLog: true }, true);
+        await trustedSave;
+
+        expect(service.settings).toMatchObject({ localDatabaseIdentity: latestIdentity, showVerboseLog: true });
+        expect(service.lastSavedSetting).toMatchObject({
+            localDatabaseIdentity: latestIdentity,
+            showVerboseLog: true,
+        });
+    });
+
+    it("saveAcceptedSetupSettings keeps the receiver identity while accepting setup fields", async () => {
+        const service = createService();
+        const receiverIdentity = "receiver%7Cdb|receiver%7Cid";
+        service.settings.localDatabaseIdentity = receiverIdentity;
+        await service.saveSettingData();
+
+        await service.saveAcceptedSetupSettings({
+            localDatabaseIdentity: "sender%7Cdb|sender%7Cid",
+            showVerboseLog: true,
+        });
+
+        expect(service.settings.localDatabaseIdentity).toBe(receiverIdentity);
+        expect(service.settings.showVerboseLog).toBe(true);
+        expect(service.lastSavedSetting?.localDatabaseIdentity).toBe(receiverIdentity);
+    });
 });

@@ -55,6 +55,18 @@ describe("explicit setup settings input", () => {
         await expect(decodeSetupURISettingsInput(uri, passphrase)).resolves.toEqual(input);
     });
 
+    it.each(["sender|pouch-id", null, ""])("omits a foreign database identity (%s) from URI settings", async (identity) => {
+        const input = { localDatabaseIdentity: identity, liveSync: false };
+        const passphrase = "test-passphrase";
+        const encrypted = await encryptString(JSON.stringify(input), passphrase);
+        const uri = `${configURIBase}${encodeURIComponent(encrypted)}`;
+
+        await expect(decodeSetupURISettingsInput(uri, passphrase)).resolves.toEqual({ liveSync: false });
+        const normalised = await decodeSettingsFromSetupURI(uri, passphrase);
+        expect(normalised).toMatchObject({ liveSync: false, encryptInternalMetadata: false });
+        expect(normalised).not.toHaveProperty("localDatabaseIdentity");
+    });
+
     it.each(["{", "null", "[]", '{"idDerivationVersion":1}'])(
         "returns false when a decrypted payload cannot supply explicit settings (%s)",
         async (plaintext) => {

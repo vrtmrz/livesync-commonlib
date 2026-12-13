@@ -186,4 +186,5 @@ export const KeyIndexOfSettings: Record<keyof ObsidianLiveSyncSettings, number> 
     useCouchDBCacheControlHeadersOnly: 170,
     encryptedIdDerivationKey: -1,
     acceptUnencryptedContent: 171,
+    localDatabaseIdentity: -1, // Private to this Vault; do not encode into the QR Code.
 } as const;

@@ -37,6 +37,7 @@ import {
     clearConnectionSettings,
     cloneSettingValue,
     hasConnectionSettings,
+    omitLocalDatabaseIdentity,
     omitUnpersistedSettings,
     prepareSettingsForPersistence,
     requireConfigurationCiphertext,
@@ -60,9 +61,12 @@ interface PreparedSettingSave {
     passphrase: string | false;
 }
 
-/** Drop P2P runtime fields and let an explicitly accepted empty passphrase replace cached ciphertext. */
+/**
+ * Drop P2P runtime fields and the local database identity.
+ * An explicitly accepted empty passphrase replaces cached ciphertext.
+ */
 function acceptedExternalSettings(settings: Partial<ObsidianLiveSyncSettings>) {
-    const accepted = omitP2PRuntimeSettings(settings);
+    const accepted = omitLocalDatabaseIdentity(omitP2PRuntimeSettings(settings));
     if (accepted.passphrase === "" && accepted.encryptedPassphrase === undefined) {
         return { ...accepted, encryptedPassphrase: "" };
     }
@@ -223,6 +227,39 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
     }
 
     /**
+     * Persist one partial settings change, then publish it to live settings after the durable write succeeds.
+     * Live settings are left untouched when the write fails, so a later save can never
+     * persist a rejected value. Unlike {@link applyPartial}, this never exposes an
+     * unpersisted value to subsequent saves.
+     */
+    savePartialSettings(partial: Partial<ObsidianLiveSyncSettings>): Promise<void> {
+        const patch = cloneSettingValue(partial);
+        return this.serialiseSave(async () => {
+            const candidate = this.cloneSettings({ ...this.settings, ...cloneSettingValue(patch) });
+            await this.writeCandidateAndPublish(candidate, () => {
+                // Preserve unrelated edits made while the candidate was being written.
+                Object.assign(this.settings, cloneSettingValue(patch));
+            });
+        });
+    }
+
+    /**
+     * Collect save hooks, prepare the persisted payload, write it, then publish to live settings.
+     * Callers mutate only the supplied candidate; live settings change after the durable write.
+     */
+    private async writeCandidateAndPublish(
+        candidate: ObsidianLiveSyncSettings,
+        publish: () => void,
+        extraPatches: Partial<ObsidianLiveSyncSettings>[] = []
+    ): Promise<void> {
+        const patches = await this.collectSaveHookPatches(candidate);
+        patches.push(...extraPatches);
+        const prepared = await this.prepareSettingSave(candidate, patches);
+        await this.writePreparedSettings(prepared);
+        publish();
+        this.commitPreparedSettings(prepared);
+    }
+    /**
      * Persist accepted setup fields, then apply them to live settings after the queued write succeeds.
      * This setup path intentionally does not invoke `onSettingSaved`.
      */
@@ -236,17 +273,19 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
                 ? { ...current.remoteConfigurations, ...remoteConfigurations }
                 : current.remoteConfigurations,
         });
+        // Restoring a dated set of tweaks preserves the sender's modification time.
+        const extraPatches: Partial<ObsidianLiveSyncSettings>[] =
+            typeof fields.tweakModified === "number" ? [{ tweakModified: fields.tweakModified }] : [];
         return this.serialiseSave(async () => {
             const candidate = cloneSettingValue(omitP2PRuntimeSettings(applyAccepted(this.settings)));
-            const patches = await this.collectSaveHookPatches(candidate);
-            // Restoring a dated set of tweaks preserves the sender's modification time.
-            if (typeof fields.tweakModified === "number") patches.push({ tweakModified: fields.tweakModified });
-            const prepared = await this.prepareSettingSave(candidate, patches);
-            await this.writePreparedSettings(prepared);
-
-            // Preserve unrelated edits made while the candidate was being written.
-            this.settings = applyAccepted(this.settings);
-            this.commitPreparedSettings(prepared);
+            await this.writeCandidateAndPublish(
+                candidate,
+                () => {
+                    // Preserve unrelated edits made while the candidate was being written.
+                    this.settings = applyAccepted(this.settings);
+                },
+                extraPatches
+            );
         });
     }
 
@@ -632,10 +671,18 @@ export abstract class SettingService<T extends ServiceContext = ServiceContext>
     }
     async applyExternalSettings(partial: Partial<ObsidianLiveSyncSettings>, saveImmediately?: boolean): Promise<void> {
         try {
-            this.settings = await this.adjustSettings({
+            const adjusted = await this.adjustSettings({
                 ...this.settings,
                 ...acceptedExternalSettings(partial),
             });
+            // A trusted save can publish a newer identity while adjustment is pending.
+            const identity = this.settings.localDatabaseIdentity;
+            if (identity === undefined) {
+                delete adjusted.localDatabaseIdentity;
+            } else {
+                adjusted.localDatabaseIdentity = identity;
+            }
+            this.settings = adjusted;
         } catch (ex) {
             this._log("Error in applying external settings: ", LOG_LEVEL_URGENT);
             this._log(ex, LOG_LEVEL_VERBOSE);

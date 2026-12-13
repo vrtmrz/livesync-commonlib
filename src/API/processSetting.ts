@@ -13,6 +13,7 @@ import { LOG_LEVEL_VERBOSE, Logger } from "octagonal-wheels/common/logger";
 import { configuredIdKey } from "@lib/common/idDerivation";
 import { assertSupportedPathNormalizationVersion, getPathNormalizationVersion } from "@lib/common/pathNormalization";
 import { normaliseAcceptUnencryptedContent } from "@lib/common/models/setting.encryption";
+import { omitLocalDatabaseIdentity } from "@lib/common/models/setting.policy";
 
 /**
  * Encode settings to a tiny array to encode in QRCode,
@@ -230,9 +231,7 @@ export async function encodeSettingsToSetupURI(
     removeProperties: ErasureProperties[] = ["pluginSyncExtendedSetting"],
     skipDefaultValue = false
 ) {
-    const setting: Partial<ObsidianLiveSyncSettings> = {
-        ...omitP2PRuntimeSettings(settingString),
-    };
+    const setting: Partial<ObsidianLiveSyncSettings> = omitLocalDatabaseIdentity(omitP2PRuntimeSettings(settingString));
     assertSupportedPathNormalizationVersion(setting.pathNormalizationVersion);
     configuredIdKey({
         idDerivationVersion: setting.idDerivationVersion ?? 0,
@@ -303,7 +302,7 @@ export async function decodeSettingsFromSetupURI(uri: string, passphrase: string
             pathNormalizationVersion: getPathNormalizationVersion(imported),
         };
         configuredIdKey(settings);
-        return omitP2PRuntimeSettings(settings);
+        return omitLocalDatabaseIdentity(omitP2PRuntimeSettings(settings));
     } catch {
         return reportInvalidSetupURISettings();
     }
@@ -319,7 +318,7 @@ export async function decodeSetupURISettingsInput(
 ): Promise<Partial<ObsidianLiveSyncSettings> | false> {
     const input = await decodeSetupURI(uri, passphrase);
     try {
-        return normaliseExplicitSetupInput(input);
+        return omitLocalDatabaseIdentity(normaliseExplicitSetupInput(input));
     } catch {
         return reportInvalidSetupURISettings();
     }

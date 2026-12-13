@@ -139,6 +139,7 @@
                 "encryption/stringEncryption",
                 "pouchdb/LiveSyncLocalDB",
                 "pouchdb/chunks",
+                "pouchdb/localDatabaseIdentity",
                 "pouchdb/pouchdb-browser",
                 "pouchdb/utils_couchdb",
                 "replication/LiveSyncAbstractReplicator",
