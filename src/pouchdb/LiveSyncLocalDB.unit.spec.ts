@@ -244,9 +244,9 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                     order.push("destroy");
                 }),
             },
-            initializeDatabase: vi.fn(async () => {
+            initialisePhysicalDatabase: vi.fn(async () => {
                 order.push("initialise");
-                return true;
+                return {};
             }),
             _log: vi.fn(),
         });
@@ -291,9 +291,9 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
                 },
             },
             localDatabase: { destroy },
-            initializeDatabase: vi.fn(async () => {
+            initialisePhysicalDatabase: vi.fn(async () => {
                 order.push("initialise");
-                return true;
+                return {};
             }),
             _log: vi.fn(),
         });
@@ -373,14 +373,14 @@ describe("LiveSyncLocalDB reset lifecycle", () => {
             localDatabase: {
                 destroy,
             },
-            initializeDatabase: initialise,
+            initialisePhysicalDatabase: initialise,
             _log: vi.fn(),
         });
 
         await expect(subject.resetDatabase()).resolves.toBe(false);
 
         expect(destroy).toHaveBeenCalledOnce();
-        expect(initialise).toHaveBeenCalledOnce();
+        expect(initialise).toHaveBeenCalledExactlyOnceWith("reset-target");
     });
 });
 
@@ -591,7 +591,7 @@ describe("LiveSyncLocalDB initialisation readiness", () => {
         await expect(subject.initializeDatabase()).resolves.toBe(true);
         await subject.close();
 
-        expect(onDatabaseInitialisation).toHaveBeenCalledWith(subject);
+        expect(onDatabaseInitialisation).toHaveBeenCalledWith(subject, "ordinary");
         expect(onCloseDatabase).toHaveBeenCalledWith(subject);
         expect(onUnloadDatabase).toHaveBeenCalledWith(subject);
     });

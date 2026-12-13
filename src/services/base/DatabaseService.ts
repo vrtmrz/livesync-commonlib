@@ -4,13 +4,19 @@ import type {
     DatabaseResetOptions,
     DatabaseReadinessGate,
     IDatabaseService,
+    LocalDatabaseRecreatedCallback,
     IPathService,
     IVaultService,
-    openDatabaseParameters,
 } from "./IService";
 import { DatabaseUseNotifier } from "./DatabaseUseNotifier";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
 import { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
+import {
+    classifySavedIdentity,
+    compareLocalDatabaseIdentity,
+    readPouchIdentity,
+    type LocalDatabaseIdentityComparison,
+} from "@lib/pouchdb/localDatabaseIdentity";
 import { handlers } from "@lib/services/lib/HandlerUtils";
 import { createInstanceLogFunction } from "@lib/services/lib/logUtils.ts";
 import type PouchDB from "pouchdb-core";
@@ -18,8 +24,13 @@ import type { PouchDBConstructor } from "@lib/pouchdb/PouchDBConstructor.ts";
 import { ExtraSuffixIndexedDB, SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
 import type { SettingService } from "./SettingService";
 import type { APIService } from "./APIService";
+import type { DatabaseEventService } from "./DatabaseEventService";
+import type { ReplicatorService } from "./ReplicatorService";
+import type { EntryDoc } from "@lib/common/types";
 import type { ObsidianLiveSyncSettings } from "@lib/common/models/setting.type";
 import { LOG_LEVEL_VERBOSE } from "@lib/common/logger";
+
+type RecreatedDatabase = PouchDB.Database<EntryDoc>;
 
 type DatabaseSelection = {
     vaultName: string;
@@ -34,6 +45,8 @@ export type DatabaseServiceDependencies = {
     vault: IVaultService;
     setting: SettingService;
     API: APIService;
+    databaseEvents: DatabaseEventService;
+    replicator: ReplicatorService;
 };
 /**
  * The DatabaseService provides methods for managing the local database.
@@ -138,7 +151,13 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * Open and initialise the settings-selected local database under the lifecycle lock.
      * @remarks An explicit open replacing a selection retires the previous consumer reference.
      */
-    async openDatabase(params: openDatabaseParameters): Promise<boolean> {
+    async openDatabase(): Promise<boolean> {
+        return await this.runExplicitDatabaseTransition(() => this.openDatabaseUnlocked());
+    }
+
+    private async runExplicitDatabaseTransition<Result extends object | boolean>(
+        operation: () => Promise<Result>
+    ): Promise<Result> {
         if (this.databaseSelection || this.readinessNotifier.hasTransition || this.closingRequested) {
             this.readinessNotifier.invalidate();
         }
@@ -148,7 +167,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
                 if (use.isCurrent()) {
                     this.closingRequested = false;
                 }
-                return await this.openDatabaseUnlocked(params);
+                return await operation();
             })
         );
     }
@@ -156,16 +175,11 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /**
      * Replace the failed physical owner while preserving the current logical selection.
      * @param database - The failed owner to replace if it is still current.
-     * @param params - Services used to initialise the replacement owner.
      * @param options - Host recovery hooks and the active foreground check.
      * @returns True once recovery has reopened and initialised the database. A stale request returns false.
      * @remarks Recheck ownership after the host's prepare hook, since a queued lifecycle request may have retired it.
      */
-    async reopenDatabase(
-        database: LiveSyncLocalDB,
-        params: openDatabaseParameters,
-        options: DatabaseRecoveryOptions = {}
-    ): Promise<boolean> {
+    async reopenDatabase(database: LiveSyncLocalDB, options: DatabaseRecoveryOptions = {}): Promise<boolean> {
         const use = this.readiness.capture();
         const isCurrent = () =>
             !this.closingRequested &&
@@ -185,17 +199,14 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             database.stopReads();
             if (
                 options.prepareForRecovery !== false &&
-                params.databaseEvents?.onBeforeDatabaseRecovery &&
-                !(await params.databaseEvents.onBeforeDatabaseRecovery())
+                !(await this.services.databaseEvents.onBeforeDatabaseRecovery())
             ) {
                 return false;
             }
             if (!isCurrent() || !this.isSelectedDatabase(selection)) {
                 return false;
             }
-            return await this.readinessNotifier.trackTransition("recovery", () =>
-                this.openDatabaseUnlocked(params, selection)
-            );
+            return await this.readinessNotifier.trackTransition("recovery", () => this.openDatabaseUnlocked(selection));
         });
     }
 
@@ -207,6 +218,26 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         }
         await database.readFromDatabase((pouch) => pouch.info());
         return !this.closingRequested && this._localDatabase === database && database.isReady;
+    }
+
+    /** Inspect the current owner for diagnostics. A closed database stays closed. */
+    async compareSavedIdentity(): Promise<LocalDatabaseIdentityComparison> {
+        const settings = this.services.setting.currentSettings();
+        const saved = classifySavedIdentity(settings.localDatabaseIdentity);
+        if (saved.state !== "present") return "Unavailable";
+        const owner = this._localDatabase;
+        if (!owner) return "Unavailable: closed";
+        if (!this.isDatabaseReady()) return "Unavailable";
+        const use = this.readiness.capture();
+        try {
+            const observed = await owner.readFromDatabase(readPouchIdentity);
+            if (!observed || !use.isCurrent() || owner !== this._localDatabase || !this.isDatabaseReady())
+                return "Unavailable";
+            return compareLocalDatabaseIdentity(saved.encoded, observed);
+        } catch {
+            // Retirement can end the read while the Report is being collected.
+            return "Unavailable";
+        }
     }
 
     /** Closing participates in the same owner lock as opening and recovery. */
@@ -225,10 +256,14 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         });
     }
 
-    private async openDatabaseUnlocked(
-        params: openDatabaseParameters,
-        selection = this.selectDatabase()
-    ): Promise<boolean> {
+    private async openDatabaseUnlocked(selection = this.selectDatabase()): Promise<boolean> {
+        return await this.withNewDatabaseOwner(selection, (database) => database.initializeDatabase());
+    }
+
+    private async withNewDatabaseOwner<Result extends object | boolean>(
+        selection: DatabaseSelection,
+        prepare: (database: LiveSyncLocalDB) => Promise<Result>
+    ): Promise<Result> {
         if (this._localDatabase != null) {
             await this._localDatabase.close();
         }
@@ -238,7 +273,6 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
             services: {
                 context: this.context,
                 ...this.services,
-                ...params,
                 database: this,
             },
         };
@@ -252,11 +286,11 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         this._localDatabase = selectedDatabase;
         try {
             await this.onOpenDatabase(vaultName);
-            const initialised = await selectedDatabase.initializeDatabase();
-            if (!initialised && this._localDatabase === selectedDatabase) {
+            const result = await prepare(selectedDatabase);
+            if (result === false && this._localDatabase === selectedDatabase) {
                 this._localDatabase = null;
             }
-            return initialised;
+            return result;
         } catch (error) {
             if (this._localDatabase === selectedDatabase) {
                 this._localDatabase = null;
@@ -284,12 +318,23 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
     /**
      * Reset only the physical owner selected when reset was requested.
      * @param options - Whether to release current waiters while another operation still holds the lifecycle lock.
-     * @returns False if another operation replaced the selected owner before reset could start.
+     * @returns False if no database was selected, the selection changed, or the reset was refused.
+     * @throws Errors raised while resetting the selected database.
      */
     async resetDatabase(options?: DatabaseResetOptions): Promise<boolean> {
-        const selected = this._localDatabase;
-        const resetSelected = () =>
-            this._localDatabase === selected ? this.resetDatabaseUnlocked() : Promise.resolve(false);
+        return (await this.resetSelectedDatabase(this._localDatabase, options)) !== false;
+    }
+
+    private async resetSelectedDatabase(
+        selected: LiveSyncLocalDB | null,
+        options?: DatabaseResetOptions
+    ): Promise<RecreatedDatabase | false> {
+        const resetSelected = async (): Promise<RecreatedDatabase | false> => {
+            if (!selected || this._localDatabase !== selected) {
+                return false;
+            }
+            return this.resetDatabaseUnlocked(selected);
+        };
         if (this.readinessNotifier.hasExplicitTransition) {
             if (options?.cancelPendingUse) {
                 // Release waiters while the lock holder retains its owner and physical result.
@@ -301,7 +346,7 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
                     return false;
                 }
                 if (!use.isCurrent()) {
-                    return this.resetDatabaseUnlocked();
+                    return resetSelected();
                 }
                 this.readinessNotifier.invalidate();
                 return this.readinessNotifier.trackTransition("explicit", resetSelected);
@@ -313,21 +358,14 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
         );
     }
 
-    private async resetDatabaseUnlocked(): Promise<boolean> {
-        if (!this._localDatabase) {
-            return Promise.resolve(true);
-        }
-        const activeDatabase = this._localDatabase;
+    private async resetDatabaseUnlocked(activeDatabase: LiveSyncLocalDB): Promise<RecreatedDatabase | false> {
         try {
-            if (!(await activeDatabase.resetDatabase())) {
+            const recreated = await activeDatabase.recreateDatabase();
+            if (!recreated || !(await this.onDatabaseReset())) {
                 await this.discardFailedActiveDatabase(activeDatabase);
                 return false;
             }
-            if (!(await this.onDatabaseReset())) {
-                await this.discardFailedActiveDatabase(activeDatabase);
-                return false;
-            }
-            return true;
+            return recreated;
         } catch (error) {
             await this.discardFailedActiveDatabase(activeDatabase);
             throw error;
@@ -341,17 +379,26 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * suffix does not retarget the active instance. This operation selects and
      * opens the settings-derived database before resetting it when necessary.
      * The formerly active physical database is closed but not destroyed.
+     * @param onRecreated - Called with the recreated Pouch after releasing the lifecycle lock.
+     * @returns True after reset and any supplied completion callback succeed.
      */
-    async resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean> {
-        const selectedDatabaseName = this.services.vault.getVaultName();
-        if (this._localDatabase?.dbname !== selectedDatabaseName) {
-            if (!(await this.openDatabase(params))) {
-                return false;
-            }
-            if (this._localDatabase?.dbname !== selectedDatabaseName) {
-                return false;
-            }
+    async resetDatabaseForCurrentSettings(onRecreated?: LocalDatabaseRecreatedCallback): Promise<boolean> {
+        const selection = this.selectDatabase();
+        const selected = this._localDatabase;
+        let recreated: RecreatedDatabase | false;
+        if (selected?.dbname === selection.vaultName) {
+            recreated = await this.resetSelectedDatabase(selected);
+        } else {
+            recreated = await this.runExplicitDatabaseTransition(async () => {
+                if (!this.isSelectedDatabase(selection)) return false;
+                return await this.withNewDatabaseOwner(selection, (database) => this.resetDatabaseUnlocked(database));
+            });
         }
-        return await this.resetDatabase();
+        if (recreated === false) {
+            return false;
+        }
+        // Host completion may use the database service again. The physical transition has released its lock.
+        await onRecreated?.(recreated);
+        return true;
     }
 }

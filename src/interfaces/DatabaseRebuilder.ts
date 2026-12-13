@@ -26,4 +26,9 @@ export interface Rebuilder {
      * @returns `true` when every required completion phase succeeded; otherwise, `false`.
      */
     finishRebuild(): Promise<boolean>;
+    /**
+     * Discard a stale initial-fetch checkpoint. Fetch checkpoints belong to the
+     * recorded Fetch target, so accepting another database invalidates them.
+     */
+    clearFastFetchCheckpoint(): Promise<void>;
 }

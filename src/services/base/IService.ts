@@ -1,3 +1,4 @@
+import type { LocalDatabaseIdentityComparison } from "@lib/pouchdb/localDatabaseIdentity";
 import type { ValueStore, ValueDeleter } from "@vrtmrz/value-store";
 import type { FetchHttpHandler } from "@smithy/fetch-http-handler";
 import { type LOG_LEVEL } from "octagonal-wheels/common/logger";
@@ -32,8 +33,6 @@ import type { SimpleStore } from "octagonal-wheels/databases/SimpleStoreBase";
 import type { Confirm } from "@lib/interfaces/Confirm";
 import type { ReactiveSource } from "octagonal-wheels/dataobject/reactive";
 import type { ReplicationStaticsSource } from "./ReplicationStaticsOwner.ts";
-import type { ReplicatorService } from "./ReplicatorService";
-import type { DatabaseEventService } from "./DatabaseEventService";
 import type { BASE_IS_NEW, EVEN, TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
 import type { AsyncActivityOptions } from "@lib/interfaces/AsyncActivityRunner.ts";
 import type {
@@ -159,10 +158,11 @@ export type PathIDSettings = Pick<
 > &
     Partial<Pick<RemoteDBSettings, "pathNormalizationVersion">>;
 
-export interface openDatabaseParameters {
-    replicator: ReplicatorService;
-    databaseEvents: DatabaseEventService;
-}
+/** The operation which requested physical initialisation. */
+export type DatabaseInitialisationPurpose = "ordinary" | "reset-target";
+
+/** Required host work on the selected Pouch after successful recreation. */
+export type LocalDatabaseRecreatedCallback = (pouch: PouchDB.Database<EntryDoc>) => Promise<void>;
 /**
  * Control what happens to waiting consumers during an explicit reset.
  */
@@ -242,32 +242,30 @@ export interface IDatabaseService {
         options?: PouchDB.Configuration.DatabaseConfiguration
     ): PouchDB.Database<T>;
 
-    openDatabase(params: openDatabaseParameters): Promise<boolean>;
+    openDatabase(): Promise<boolean>;
 
     /**
      * Reopen the failed physical connection for the same logical selection.
      * @param database - The failed physical owner expected to remain current.
-     * @param params - Services needed to initialise the reopened database.
      * @param options - Host preparation and currency checks for this recovery.
      * @returns Whether recovery opened and initialised the replacement. An outdated request returns false.
      */
-    reopenDatabase(
-        database: LiveSyncLocalDB,
-        params: openDatabaseParameters,
-        options?: DatabaseRecoveryOptions
-    ): Promise<boolean>;
+    reopenDatabase(database: LiveSyncLocalDB, options?: DatabaseRecoveryOptions): Promise<boolean>;
     canReadCurrentDatabaseInfo(): Promise<boolean>;
+    /** Compare the saved identity with the open database without opening a connection. */
+    compareSavedIdentity(): Promise<LocalDatabaseIdentityComparison>;
     closeDatabase(): Promise<void>;
     onLocalDatabaseError?(database: LiveSyncLocalDB, error: unknown): Promise<boolean>;
 
     /**
      * Reset the selected physical database under the lifecycle lock.
      * @param options - Whether to release current waiters even while the lock is held by another transition.
-     * @returns Whether reset succeeded or no database was selected. A request whose owner was replaced returns false.
+     * @returns True only after a successful reset. No selection, a replaced owner, or a refused reset returns false.
+     * @throws Errors raised while resetting the selected database.
      */
     resetDatabase(options?: DatabaseResetOptions): Promise<boolean>;
 
-    resetDatabaseForCurrentSettings(params: openDatabaseParameters): Promise<boolean>;
+    resetDatabaseForCurrentSettings(onRecreated?: LocalDatabaseRecreatedCallback): Promise<boolean>;
 
     onDatabaseReset: () => Promise<boolean>;
 
@@ -287,7 +285,7 @@ export interface IDatabaseEventService {
 
     onCloseDatabase(db: LiveSyncLocalDB): Promise<boolean>;
 
-    onDatabaseInitialisation(db: LiveSyncLocalDB): Promise<boolean>;
+    onDatabaseInitialisation(db: LiveSyncLocalDB, purpose: DatabaseInitialisationPurpose): Promise<boolean>;
 
     onDatabaseInitialised(showNotice: boolean): Promise<boolean>;
 

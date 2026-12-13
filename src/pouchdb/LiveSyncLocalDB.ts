@@ -26,7 +26,7 @@ import { LocalDatabaseReadScope } from "./LocalDatabaseReadScope.ts";
 import { LiveSyncManagers } from "@lib/managers/LiveSyncManagers.ts";
 import type { ChunkFetchSource } from "@lib/managers/chunkFetchSource.ts";
 import type { AutoMergeResult } from "@lib/managers/ConflictManager.ts";
-import type { IServiceHub } from "@lib/services/base/IService.ts";
+import type { DatabaseInitialisationPurpose, IServiceHub } from "@lib/services/base/IService.ts";
 import type { ServiceContext } from "@lib/services/base/ServiceBase.ts";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils.ts";
 
@@ -279,6 +279,12 @@ export class LiveSyncLocalDB {
     }
 
     async initializeDatabase(): Promise<boolean> {
+        return (await this.initialisePhysicalDatabase("ordinary")) !== false;
+    }
+
+    private async initialisePhysicalDatabase(
+        purpose: DatabaseInitialisationPurpose
+    ): Promise<PouchDB.Database<EntryDoc> | false> {
         await this._prepareHashFunctions();
         if (this.localDatabase != null) {
             this.stopReads();
@@ -315,7 +321,10 @@ export class LiveSyncLocalDB {
 
         this._managers = manager;
         try {
-            const initialisationAccepted = await this.env.services.databaseEvents.onDatabaseInitialisation(this);
+            const initialisationAccepted = await this.env.services.databaseEvents.onDatabaseInitialisation(
+                this,
+                purpose
+            );
             if (!initialisationAccepted) {
                 await this.rollbackFailedInitialisation(openedDatabase, manager);
                 this._log("Database initialisation was rejected by a required module.", LOG_LEVEL_NOTICE);
@@ -357,7 +366,7 @@ export class LiveSyncLocalDB {
                 return false;
             }
             this._log("Database is now ready.");
-            return true;
+            return openedDatabase;
         } catch (error) {
             await this.rollbackFailedInitialisation(openedDatabase, manager);
             throw error;
@@ -457,7 +466,16 @@ export class LiveSyncLocalDB {
         return { used, existing };
     }
 
-    async resetDatabase() {
+    async resetDatabase(): Promise<boolean> {
+        return (await this.recreateDatabase()) !== false;
+    }
+
+    /** Destroy and reinitialise this selection, returning the Pouch opened by that operation. */
+    async recreateDatabase(): Promise<PouchDB.Database<EntryDoc> | false> {
+        // A settings-selected target may need its first open before reset hooks can run.
+        if (!this.localDatabase && !(await this.initialisePhysicalDatabase("reset-target"))) {
+            return false;
+        }
         this.isReady = false;
         await this.closeActiveReplication();
         if (!(await this.env.services.databaseEvents.onResetDatabase(this))) {
@@ -467,14 +485,14 @@ export class LiveSyncLocalDB {
         await this.managers.teardownManagers();
         this._log("Database closed for reset Database.");
         await this.localDatabase.destroy();
-        //@ts-ignore
-        this.localDatabase = null;
-        if (!(await this.initializeDatabase())) {
+        this.localDatabase = null!;
+        const recreated = await this.initialisePhysicalDatabase("reset-target");
+        if (!recreated) {
             this._log("Local Database could not be reinitialised after reset.", LOG_LEVEL_NOTICE);
             return false;
         }
         this._log("Local Database Reset", LOG_LEVEL_NOTICE);
-        return true;
+        return recreated;
     }
 
     async *findEntries(

@@ -92,18 +92,20 @@ export class BrowserServiceHub<T extends ServiceContext> extends InjectableServi
         const path = new PathServiceCompat(context, {
             settingService: setting,
         });
+        const config = setting.config;
+        const replicator = new InjectableReplicatorService(context, {
+            settingService: setting,
+            appLifecycleService: appLifecycle,
+            databaseEventService: databaseEvents,
+        });
         const database = new BrowserDatabaseService(context, {
             pouchDB: PouchDB,
             path: path,
             vault: vault,
             setting: setting,
             API: API,
-        });
-        const config = setting.config;
-        const replicator = new InjectableReplicatorService(context, {
-            settingService: setting,
-            appLifecycleService: appLifecycle,
-            databaseEventService: databaseEvents,
+            databaseEvents: databaseEvents,
+            replicator: replicator,
         });
         const replication = new InjectableReplicationService(context, {
             APIService: API,

@@ -15,7 +15,7 @@ import { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB";
 import { UnencryptedContentRejectedError } from "@lib/replication/UnencryptedContentRejectedError";
 import { PathServiceCompat } from "@lib/services/implements/injectable/InjectablePathService";
 import { ServiceContext } from "@lib/services/base/ServiceBase";
-import type { ISettingService } from "@lib/services/base/IService";
+import type { ISettingService, LocalDatabaseRecreatedCallback } from "@lib/services/base/IService";
 import {
     composedPath,
     decomposedPath,
@@ -43,6 +43,15 @@ vi.mock("octagonal-wheels/promises", async (importOriginal) => {
     };
 });
 
+/** Records the Pouch handed to the protected recreation hook after a successful reset. */
+class RecordingRebuilder extends ServiceRebuilder {
+    readonly recreated = vi.fn<LocalDatabaseRecreatedCallback>(async () => undefined);
+
+    protected override async onLocalDatabaseRecreated(pouch: PouchDB.Database<EntryDoc>): Promise<void> {
+        await this.recreated(pouch);
+    }
+}
+
 function createRebuilder(initialDatabaseSuffix = "") {
     const smallConfig = new Map<string, string>();
     const settings = {
@@ -68,6 +77,8 @@ function createRebuilder(initialDatabaseSuffix = "") {
         info: vi.fn(async () => ({ doc_count: 0 })),
     };
     const localDB = {
+        name: "test-rebuilt-pouch",
+        id: vi.fn(async () => "test-rebuilt-pouch-id"),
         get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }),
         info: vi.fn(async () => ({ doc_count: 1 })),
         allDocs: vi.fn(async () => ({ total_rows: 1 })),
@@ -96,6 +107,9 @@ function createRebuilder(initialDatabaseSuffix = "") {
             applyPartial: vi.fn(async (partial: any) => {
                 Object.assign(settings, partial);
             }),
+            savePartialSettings: vi.fn(async (partial: any) => {
+                Object.assign(settings, partial);
+            }),
             saveSettingData: vi.fn(async () => undefined),
             config: {
                 getValue: vi.fn(
@@ -118,9 +132,10 @@ function createRebuilder(initialDatabaseSuffix = "") {
                 resetDatabaseTargets.push(activeDatabaseSuffix);
                 return true;
             }),
-            resetDatabaseForCurrentSettings: vi.fn(async () => {
+            resetDatabaseForCurrentSettings: vi.fn(async (onRecreated?: LocalDatabaseRecreatedCallback) => {
                 activeDatabaseSuffix = settings.additionalSuffixOfDatabaseName;
                 resetDatabaseTargets.push(activeDatabaseSuffix);
+                await onRecreated?.(localDB as unknown as PouchDB.Database<EntryDoc>);
                 return true;
             }),
             openDatabase: vi.fn(async () => {
@@ -128,6 +143,7 @@ function createRebuilder(initialDatabaseSuffix = "") {
                 return true;
             }),
             isDatabaseReady: vi.fn(() => true),
+            localDatabaseDirect: { localDatabase: localDB, findAllDocs: vi.fn(async function* () {}) },
             localDatabase: { localDatabase: localDB, findAllDocs: vi.fn(async function* () {}) },
         },
         databaseEvents: {
@@ -201,8 +217,10 @@ function createRebuilder(initialDatabaseSuffix = "") {
         },
     };
 
+    const rebuilder = new RecordingRebuilder(services as any);
     return {
-        rebuilder: new ServiceRebuilder(services as any),
+        rebuilder,
+        recreated: rebuilder.recreated,
         services,
         settings,
         activityFinished,
@@ -559,7 +577,7 @@ describe("ServiceRebuilder event isolation", () => {
     );
 
     it("does not announce a reset which the database service could not complete", async () => {
-        const { rebuilder, services } = createRebuilder("previous-device");
+        const { rebuilder, recreated, services } = createRebuilder("previous-device");
         const listener = vi.fn();
         services.events.onEvent(EVENT_DATABASE_REBUILT, listener);
         services.database.resetDatabaseForCurrentSettings.mockResolvedValueOnce(false);
@@ -568,21 +586,73 @@ describe("ServiceRebuilder event isolation", () => {
             "The local database selected by the current settings could not be reset."
         );
 
+        expect(recreated).not.toHaveBeenCalled();
         expect(listener).not.toHaveBeenCalled();
     });
 
-    it("announces a database reset through its injected event hub", async () => {
-        const { rebuilder, services } = createRebuilder();
+    it("runs the recreation hook on the actual recreated Pouch before announcing the reset", async () => {
+        const { rebuilder, recreated, services } = createRebuilder();
         const listener = vi.fn();
         services.events.onEvent(EVENT_DATABASE_REBUILT, listener);
 
         await rebuilder.resetLocalDatabase();
 
+        expect(recreated).toHaveBeenCalledExactlyOnceWith(services.database.localDatabase.localDatabase);
+        expect(recreated).toHaveBeenCalledBefore(listener);
         expect(listener).toHaveBeenCalledOnce();
+    });
+
+    it("announces a database reset even when the default recreation hook has no host work", async () => {
+        const { services } = createRebuilder();
+        const rebuilder = new ServiceRebuilder(services as any);
+        const listener = vi.fn();
+        services.events.onEvent(EVENT_DATABASE_REBUILT, listener);
+
+        await rebuilder.resetLocalDatabase();
+
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+        expect(services.database.localDatabase.localDatabase.id).not.toHaveBeenCalled();
+        expect(services.setting.savePartialSettings).not.toHaveBeenCalled();
+        expect(listener).toHaveBeenCalledOnce();
+    });
+
+    it("propagates a rejected recreation hook before announcing a reset or transferring", async () => {
+        const { rebuilder, recreated, services } = createRebuilder();
+        const listener = vi.fn();
+        services.events.onEvent(EVENT_DATABASE_REBUILT, listener);
+        const failure = new Error("Host recreation callback failed");
+        recreated.mockRejectedValueOnce(failure);
+
+        await expect(rebuilder.$fetchLocal()).rejects.toBe(failure);
+
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+        expect(recreated).toHaveBeenCalledExactlyOnceWith(services.database.localDatabase.localDatabase);
+        expect(listener).not.toHaveBeenCalled();
+        expect(services.replication.replicateAllFromRemoteForRebuild).not.toHaveBeenCalled();
     });
 });
 
 describe("ServiceRebuilder fast fetch admission", () => {
+    it("starts from zero when opening a non-empty database invalidates the previous checkpoint", async () => {
+        const { rebuilder, services } = createRebuilder();
+        await services.setting.config.setValue(
+            "fast-fetch-checkpoint",
+            JSON.stringify({ remote: "https://example.com/db", sequence: "previous-sequence" })
+        );
+        services.database.openDatabase.mockImplementationOnce(async () => {
+            await rebuilder.clearFastFetchCheckpoint();
+            return true;
+        });
+        fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+
+        await rebuilder.$fetchLocalDBFast(true);
+
+        expect(services.database.openDatabase).toHaveBeenCalledOnce();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(fetchChangesForInitialSyncMock).toHaveBeenCalledOnce();
+        expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("0");
+    });
+
     it.each([false, true])(
         "rejects unknown features before changing the local database (resume: %s)",
         async (resume) => {
@@ -1492,5 +1562,109 @@ describe("Journal Fetch path identity preflight", () => {
         expect(journal.tryResetRemoteDatabase.mock.invocationCallOrder[0]).toBeLessThan(
             services.replication.markLocked.mock.invocationCallOrder[0]
         );
+    });
+});
+
+describe("ServiceRebuilder confirmed cold start without a selected owner", () => {
+    function coldFixture() {
+        const fixture = createRebuilder();
+        let ready = false;
+        fixture.services.database.isDatabaseReady = vi.fn(() => ready) as never;
+        const baseReset = fixture.services.database.resetDatabaseForCurrentSettings.getMockImplementation()!;
+        fixture.services.database.resetDatabaseForCurrentSettings.mockImplementation((onRecreated) =>
+            baseReset(async (database) => {
+                ready = true;
+                await onRecreated?.(database);
+            })
+        );
+        const baseOpen = fixture.services.database.openDatabase.getMockImplementation() as (
+            ...args: unknown[]
+        ) => Promise<boolean>;
+        fixture.services.database.openDatabase.mockImplementation(async (...args: unknown[]) => {
+            const result = await (baseOpen as (...openArgs: unknown[]) => Promise<boolean>)(...args);
+            ready = true;
+            return result;
+        });
+        return fixture;
+    }
+
+    it("waits for the cold Fetch recreation callback before notifying, applying settings, or transferring", async () => {
+        const { rebuilder, recreated, services } = coldFixture();
+        const listener = vi.fn();
+        services.events.onEvent(EVENT_DATABASE_REBUILT, listener);
+        const callbackStarted = promiseWithResolvers<void>();
+        const finishCallback = promiseWithResolvers<void>();
+        recreated.mockImplementationOnce(async () => {
+            callbackStarted.resolve();
+            await finishCallback.promise;
+        });
+
+        const fetching = rebuilder.$fetchLocal();
+        try {
+            const first = await Promise.race([
+                callbackStarted.promise.then(() => "callback"),
+                fetching.then(() => "fetch complete"),
+            ]);
+            expect(first).toBe("callback");
+            expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+            expect(services.database.isDatabaseReady()).toBe(true);
+            expect(listener).not.toHaveBeenCalled();
+            expect(services.control.applySettings).not.toHaveBeenCalled();
+            expect(services.replication.replicateAllFromRemoteForRebuild).not.toHaveBeenCalled();
+        } finally {
+            finishCallback.resolve();
+            await fetching;
+        }
+
+        expect(recreated).toHaveBeenCalledExactlyOnceWith(services.database.localDatabase.localDatabase);
+        expect(listener).toHaveBeenCalledOnce();
+        expect(services.control.applySettings).toHaveBeenCalledTimes(1);
+        expect(services.replication.replicateAllFromRemoteForRebuild).toHaveBeenCalled();
+        expect(services.database.openDatabase).not.toHaveBeenCalled();
+    });
+
+    it("resets a cold Rebuild before invoking the recreation callback, applying settings, and uploading", async () => {
+        const { rebuilder, recreated, services } = coldFixture();
+
+        await rebuilder.$rebuildEverything();
+
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledOnce();
+        expect(recreated).toHaveBeenCalledExactlyOnceWith(services.database.localDatabase.localDatabase);
+        expect(services.control.applySettings).toHaveBeenCalledTimes(1);
+        expect(services.database.resetDatabaseForCurrentSettings).toHaveBeenCalledBefore(recreated);
+        expect(recreated).toHaveBeenCalledBefore(services.control.applySettings);
+        expect(services.replication.replicateAllToRemoteForRebuild).toHaveBeenCalled();
+        expect(services.control.applySettings).toHaveBeenCalledBefore(
+            services.replication.replicateAllToRemoteForRebuild
+        );
+        expect(services.database.openDatabase).not.toHaveBeenCalled();
+    });
+
+    it("resumes a Fast Fetch checkpoint on its own database without resetting it", async () => {
+        const { rebuilder, recreated, services } = coldFixture();
+        (rebuilder as any).saveFastFetchCheckpoint("https://example.com/db", "previous-sequence");
+        fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+
+        await rebuilder.$fetchLocalDBFast(true);
+
+        // The checked reopen keeps authority: no destructive reset, the saved sequence is used.
+        expect(services.database.openDatabase).toHaveBeenCalledOnce();
+        expect(services.database.resetDatabaseForCurrentSettings).not.toHaveBeenCalled();
+        expect(recreated).not.toHaveBeenCalled();
+        expect(fetchChangesForInitialSyncMock).toHaveBeenCalledOnce();
+        expect(fetchChangesForInitialSyncMock.mock.calls[0][4]).toBe("previous-sequence");
+        expect(services.control.applySettings).toHaveBeenCalledTimes(1);
+        expect(services.database.openDatabase).toHaveBeenCalledBefore(services.control.applySettings);
+    });
+
+    it("never applies settings on an absent owner before the owner is selected", async () => {
+        const { rebuilder, recreated, services } = coldFixture();
+        services.database.resetDatabaseForCurrentSettings.mockResolvedValueOnce(false);
+
+        await expect(rebuilder.$fetchLocal()).rejects.toThrow("could not be reset");
+
+        expect(services.control.applySettings).not.toHaveBeenCalled();
+        expect(recreated).not.toHaveBeenCalled();
+        expect(services.replication.replicateAllFromRemoteForRebuild).not.toHaveBeenCalled();
     });
 });
