@@ -117,19 +117,21 @@ export class HeadlessServiceHub<T extends ServiceContext> extends InjectableServ
             settingService: setting,
             getPathObfuscationPassphrase: overrideServiceConstructor.getPathObfuscationPassphrase,
         });
-        const database = new (overrideServiceConstructor.database ?? HeadlessDatabaseService<T>)(context, {
-            pouchDB: overrideServiceConstructor.pouchDB,
-            API: API,
-            path: path,
-            vault: vault,
-            setting: setting,
-        });
         const config = setting.config;
         const replicator = new InjectableReplicatorService(context, {
             settingService: setting,
             appLifecycleService: appLifecycle,
             databaseEventService: databaseEvents,
             registerLifecycleHandlers: registerApplicationDatabaseLifecycle,
+        });
+        const database = new (overrideServiceConstructor.database ?? HeadlessDatabaseService<T>)(context, {
+            pouchDB: overrideServiceConstructor.pouchDB,
+            API: API,
+            path: path,
+            vault: vault,
+            setting: setting,
+            databaseEvents: databaseEvents,
+            replicator: replicator,
         });
         const replication = new InjectableReplicationService(context, {
             APIService: API,
@@ -155,6 +157,7 @@ export class HeadlessServiceHub<T extends ServiceContext> extends InjectableServ
             fileProcessingService: fileProcessing,
             APIService: API,
             replicatorService: replicator,
+            databaseEventService: databaseEvents,
         });
         const ui = new HeadlessUIService<T>(context, {
             APIService: API,

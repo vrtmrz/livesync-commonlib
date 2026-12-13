@@ -23,6 +23,15 @@ export interface VaultScanOptions {
     onReflectionFailed?: (target: ReflectionTarget, error: unknown) => void | Promise<void>;
 }
 
+/** Decisions the host must make before the ordinary start-up scan. */
+export type StartupScanPolicy = {
+    /** Proceed with the scan while the application reports suspension. */
+    ignoreSuspending: boolean;
+    /** Allow ordinary readiness when individual files fail while keeping them retryable. */
+    continueOnFileFailure: boolean;
+} & Required<Pick<VaultScanOptions, "strictContentCheck">> &
+    Pick<VaultScanOptions, "onReflectionFailed">;
+
 export type VaultScanResult = (typeof VaultScanResults)[keyof typeof VaultScanResults];
 
 /**

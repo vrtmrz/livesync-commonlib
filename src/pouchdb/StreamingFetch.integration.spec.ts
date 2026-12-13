@@ -145,6 +145,7 @@ function createFastFetchRebuilder(localDatabase: PouchDB.Database) {
         replication: { markResolved: vi.fn(async () => undefined) },
         database: {
             openDatabase: vi.fn(async () => true),
+            isDatabaseReady: vi.fn(() => true),
             onDatabaseReset: { addHandler: vi.fn() },
             localDatabase: { localDatabase },
         },

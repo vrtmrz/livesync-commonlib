@@ -222,23 +222,23 @@ performFullScan(offlineScannerHost, offlineScanLog, offlineScanErrors, {});
 performFullScan(offlineScannerHost, offlineScanLog, offlineScanErrors, false, false);
 
 type PrepareDatabaseOperationHost = NecessaryServices<
-    "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
+    "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing",
     never
 >;
 type PrepareDatabaseFeatureHost = NecessaryServices<
-    "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
+    "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing",
     never
 >;
 type PrepareDatabaseOperationServiceKeys = Assert<
     Equal<
         keyof Parameters<typeof prepareDatabaseForUse>[0]["services"],
-        "context" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator"
+        "context" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing"
     >
 >;
 type PrepareDatabaseFeatureServiceKeys = Assert<
     Equal<
         keyof Parameters<typeof usePrepareDatabaseForUse>[0]["services"],
-        "context" | "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator"
+        "context" | "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing"
     >
 >;
 type PrepareDatabaseModuleKeys = Assert<

@@ -7,13 +7,22 @@ import { LOG_LEVEL_URGENT } from "octagonal-wheels/common/logger";
 import { createInstanceLogFunction } from "@lib/services/lib/logUtils";
 import type { APIService } from "./APIService";
 import type { DatabaseService } from "./DatabaseService";
-import type { IControlService, IFileProcessingService, IReplicatorService, ISettingService } from "./IService";
+import type {
+    IControlService,
+    IDatabaseEventService,
+    IFileProcessingService,
+    IReplicatorService,
+    ISettingService,
+} from "./IService";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
+import type { VaultScanResult, StartupScanPolicy } from "./VaultScanResult.ts";
 import { EVENT_PLATFORM_UNLOADED, EVENT_PLUGIN_UNLOADED } from "@lib/events/coreEvents";
 import { cancelAllPeriodicTask, cancelAllTasks } from "octagonal-wheels/concurrency/task";
 import { stopAllRunningProcessors } from "octagonal-wheels/concurrency/processor";
 import { promiseWithResolvers, type PromiseWithResolvers } from "octagonal-wheels/promises";
 import type { AppLifecycleService } from "./AppLifecycleService";
+
+export type { StartupScanPolicy } from "./VaultScanResult.ts";
 
 // ControlService can depend on any service.
 export interface ControlServiceDependencies {
@@ -23,6 +32,7 @@ export interface ControlServiceDependencies {
     databaseService: DatabaseService;
     fileProcessingService: IFileProcessingService;
     APIService: APIService;
+    databaseEventService: IDatabaseEventService;
 }
 
 /**
@@ -61,6 +71,26 @@ export class ControlService<T extends ServiceContext = ServiceContext>
 
     private onActivated() {
         this._activated.resolve(true);
+    }
+
+    /** Regular start-up policy; hosts override for operation-specific behaviour. */
+    protected getStartupScanPolicy(): StartupScanPolicy {
+        return { strictContentCheck: true, ignoreSuspending: false, continueOnFileFailure: true };
+    }
+
+    /** Prepare the local database for ordinary start-up. */
+    async prepareDatabaseForStartup(): Promise<VaultScanResult> {
+        const policy = this.getStartupScanPolicy();
+        return await this.services.databaseEventService.initialiseDatabase(
+            false,
+            false,
+            policy.ignoreSuspending,
+            policy.continueOnFileFailure,
+            {
+                strictContentCheck: policy.strictContentCheck,
+                ...(policy.onReflectionFailed ? { onReflectionFailed: policy.onReflectionFailed } : {}),
+            }
+        );
     }
 
     /**

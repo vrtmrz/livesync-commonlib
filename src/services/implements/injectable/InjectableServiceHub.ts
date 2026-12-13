@@ -109,6 +109,7 @@ export class InjectableServiceHub<T extends ServiceContext = ServiceContext> ext
             ui: UIService<T>;
             config: IConfigService;
             database: DatabaseService<T>;
+            databaseEvents: InjectableDatabaseEventService<T>;
             remote: InjectableRemoteService<T>;
             vault: InjectableVaultService<T>;
             keyValueDB: KeyValueDBService<T>;
@@ -120,7 +121,7 @@ export class InjectableServiceHub<T extends ServiceContext = ServiceContext> ext
         this._api = services.API;
         this._path = services.path;
         this._database = services.database;
-        this._databaseEvents = services.databaseEvents ?? new InjectableDatabaseEventService<T>(context);
+        this._databaseEvents = services.databaseEvents;
         this._replicator = services.replicator;
         this._fileProcessing = services.fileProcessing ?? new InjectableFileProcessingService<T>(context);
         this._conflict = services.conflict ?? new InjectableConflictService<T>(context);
@@ -152,6 +153,7 @@ export class InjectableServiceHub<T extends ServiceContext = ServiceContext> ext
                 settingService: this._setting,
                 APIService: this._api,
                 replicatorService: this._replicator,
+                databaseEventService: this._databaseEvents,
             });
     }
 }

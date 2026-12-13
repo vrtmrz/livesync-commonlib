@@ -140,9 +140,12 @@ export abstract class AppLifecycleService<T extends ServiceContext = ServiceCont
     /**
      * Set the suspension state of the plug-in.
      * @param suspend Set to true to suspend the plug-in, false to resume.
+     * @returns The previous explicit suspension, excluding the pause implied by an unconfigured Vault.
      */
-    setSuspended(suspend: boolean): void {
+    setSuspended(suspend: boolean): boolean {
+        const previous = this._isSuspended;
         this._isSuspended = suspend;
+        return previous;
     }
 
     private _isReady = false;

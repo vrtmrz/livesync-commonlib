@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { DEFAULT_SETTINGS } from "@lib/common/types";
 import { EVENT_APPLICATION_READY } from "@lib/events/coreEvents";
 import { createServiceContext, type ServiceContext } from "@lib/services/base/ServiceBase";
 import { InjectableAppLifecycleService } from "@lib/services/implements/injectable/InjectableAppLifecycleService";
@@ -7,11 +8,25 @@ import type { ISettingService } from "./IService";
 class TestAppLifecycleService extends InjectableAppLifecycleService {}
 
 function setup(context: ServiceContext = createServiceContext()) {
-    const lifecycle = new TestAppLifecycleService(context, { settingService: {} as ISettingService });
+    const lifecycle = new TestAppLifecycleService(context, {
+        settingService: { currentSettings: () => ({ ...DEFAULT_SETTINGS, isConfigured: false }) } as ISettingService,
+    });
     const readinessSeenByListeners: boolean[] = [];
     context.events.onEvent(EVENT_APPLICATION_READY, () => readinessSeenByListeners.push(lifecycle.isReady()));
     return { lifecycle, readinessSeenByListeners };
 }
+
+describe("AppLifecycleService suspension", () => {
+    it("returns the previous explicit pause independently of the unconfigured state", () => {
+        const { lifecycle } = setup();
+        expect(lifecycle.isSuspended()).toBe(true);
+        expect(lifecycle.setSuspended(true)).toBe(false);
+        expect(lifecycle.setSuspended(true)).toBe(true);
+        expect(lifecycle.setSuspended(false)).toBe(true);
+        expect(lifecycle.isSuspended()).toBe(true);
+        expect(lifecycle.setSuspended(false)).toBe(false);
+    });
+});
 
 describe("AppLifecycleService readiness", () => {
     it("emits EVENT_APPLICATION_READY once readiness is established, with the flag already set", () => {

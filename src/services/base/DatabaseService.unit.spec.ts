@@ -4,13 +4,17 @@ import { LiveSyncLocalDB as LiveSyncLocalDBClass } from "@lib/pouchdb/LiveSyncLo
 import { ServiceContext } from "./ServiceBase";
 import { DatabaseService } from "./DatabaseService";
 import { SuffixDatabaseName } from "@lib/common/models/shared.const.ts";
-import type { openDatabaseParameters } from "./IService";
+import { InjectableDatabaseEventService } from "@lib/services/implements/injectable/InjectableDatabaseEventService";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
 
 class TestDatabaseService extends DatabaseService {
     setActiveDatabase(database: LiveSyncLocalDB | null) {
         this._localDatabase = database;
     }
+}
+
+function recreatedPouch(name = "vault-current"): LiveSyncLocalDB["localDatabase"] {
+    return { name } as LiveSyncLocalDB["localDatabase"];
 }
 
 function localDatabase(name: string, resetResult = true) {
@@ -22,25 +26,28 @@ function localDatabase(name: string, resetResult = true) {
         },
         close: vi.fn(async () => undefined),
         onunload: vi.fn(),
-        resetDatabase: vi.fn(async () => resetResult),
+        recreateDatabase: vi.fn(async () => (resetResult ? recreatedPouch(name) : (false as const))),
     } as unknown as LiveSyncLocalDB;
 }
 
-function createDatabaseService(selectedDatabaseName = "vault-current") {
+function createDatabaseService(
+    getVaultName = () => "vault-current",
+    databaseEvents = new InjectableDatabaseEventService(new ServiceContext())
+) {
     return new TestDatabaseService(new ServiceContext(), {
         pouchDB: vi.fn() as never,
         path: {} as never,
         vault: {
-            getVaultName: vi.fn(() => selectedDatabaseName),
+            getVaultName,
         } as never,
         setting: {
             currentSettings: vi.fn(() => ({ useIndexedDBAdapter: false })),
         } as never,
         API: { addLog: vi.fn() } as never,
+        databaseEvents,
+        replicator: { onCloseActiveReplication: vi.fn(async () => true) } as never,
     });
 }
-
-const openParameters = {} as openDatabaseParameters;
 
 afterEach(() => {
     vi.restoreAllMocks();
@@ -51,7 +58,7 @@ describe("DatabaseService active database ownership", () => {
         const service = createDatabaseService();
         const initialise = vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockResolvedValueOnce(false);
 
-        await expect(service.openDatabase(openParameters)).resolves.toBe(false);
+        await expect(service.openDatabase()).resolves.toBe(false);
 
         expect(initialise).toHaveBeenCalledOnce();
         expect(service.localDatabaseDirect).toBeNull();
@@ -63,7 +70,7 @@ describe("DatabaseService active database ownership", () => {
         const service = createDatabaseService();
         vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockRejectedValueOnce(error);
 
-        await expect(service.openDatabase(openParameters)).rejects.toBe(error);
+        await expect(service.openDatabase()).rejects.toBe(error);
 
         expect(service.localDatabaseDirect).toBeNull();
         expect(service.isDatabaseReady()).toBe(false);
@@ -71,6 +78,20 @@ describe("DatabaseService active database ownership", () => {
 });
 
 describe("DatabaseService reset ownership", () => {
+    it("returns false without opening a database or announcing a reset when none is selected", async () => {
+        const service = createDatabaseService();
+        const completed = vi.fn(async () => true);
+        service.onDatabaseReset.addHandler(completed);
+        const recreate = vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase");
+
+        await expect(service.resetDatabase()).resolves.toBe(false);
+        await expect(service.resetDatabase({ cancelPendingUse: true })).resolves.toBe(false);
+
+        expect(service.localDatabaseDirect).toBeNull();
+        expect(recreate).not.toHaveBeenCalled();
+        expect(completed).not.toHaveBeenCalled();
+    });
+
     it("does not reset a replacement selected while the reset waits for the lifecycle lock", async () => {
         const service = createDatabaseService();
         let finish!: () => void;
@@ -82,10 +103,10 @@ describe("DatabaseService reset ownership", () => {
             .mockImplementationOnce(() => gate)
             .mockResolvedValue(true);
         vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue(undefined);
-        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
-        const first = service.openDatabase(openParameters);
+        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase").mockResolvedValue(recreatedPouch());
+        const first = service.openDatabase();
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
-        const next = service.openDatabase(openParameters);
+        const next = service.openDatabase();
         const pendingReset = service.resetDatabase();
         finish();
         await first;
@@ -94,60 +115,77 @@ describe("DatabaseService reset ownership", () => {
         expect(reset).not.toHaveBeenCalled();
     });
 
-    it("selects the settings-derived database before resetting it", async () => {
-        const service = createDatabaseService("vault-current");
+    it("selects the settings-derived database before resetting it and leaves the previous store intact", async () => {
+        const service = createDatabaseService();
         const previous = localDatabase("vault-previous");
-        const selected = localDatabase("vault-current");
         service.setActiveDatabase(previous);
-        const open = vi.spyOn(service, "openDatabase").mockImplementation(async () => {
-            service.setActiveDatabase(selected);
-            return true;
-        });
+        const recreate = vi
+            .spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase")
+            .mockResolvedValue(recreatedPouch());
 
-        await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(true);
+        await expect(service.resetDatabaseForCurrentSettings()).resolves.toBe(true);
 
-        expect(open).toHaveBeenCalledWith(openParameters);
-        expect(previous.resetDatabase).not.toHaveBeenCalled();
-        expect(selected.resetDatabase).toHaveBeenCalledOnce();
+        expect(previous.close).toHaveBeenCalledOnce();
+        expect(previous.recreateDatabase).not.toHaveBeenCalled();
+        expect(recreate).toHaveBeenCalledOnce();
+        expect(recreate.mock.contexts[0]).toBe(service.localDatabase);
+        expect(service.localDatabase.dbname).toBe("vault-current");
     });
 
     it("does not reopen an already selected active database", async () => {
-        const service = createDatabaseService("vault-current");
+        const service = createDatabaseService();
         const selected = localDatabase("vault-current");
         service.setActiveDatabase(selected);
-        const open = vi.spyOn(service, "openDatabase");
+        const initialise = vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase");
 
-        await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(true);
+        await expect(service.resetDatabaseForCurrentSettings()).resolves.toBe(true);
 
-        expect(open).not.toHaveBeenCalled();
-        expect(selected.resetDatabase).toHaveBeenCalledOnce();
+        expect(initialise).not.toHaveBeenCalled();
+        expect(selected.close).not.toHaveBeenCalled();
+        expect(selected.recreateDatabase).toHaveBeenCalledOnce();
     });
 
     it("stops when the settings-derived database cannot be opened", async () => {
-        const service = createDatabaseService("vault-current");
+        const service = createDatabaseService();
         const previous = localDatabase("vault-previous");
         service.setActiveDatabase(previous);
-        vi.spyOn(service, "openDatabase").mockResolvedValue(false);
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase").mockResolvedValue(false);
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
+        const afterReset = vi.fn(async () => true);
+        const onRecreated = vi.fn(async () => {});
+        service.onDatabaseReset.addHandler(afterReset);
 
-        await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(false);
+        await expect(service.resetDatabaseForCurrentSettings(onRecreated)).resolves.toBe(false);
 
-        expect(previous.resetDatabase).not.toHaveBeenCalled();
+        expect(previous.recreateDatabase).not.toHaveBeenCalled();
+        expect(afterReset).not.toHaveBeenCalled();
+        expect(onRecreated).not.toHaveBeenCalled();
+        expect(service.localDatabaseDirect).toBeNull();
     });
 
-    it("does not reset a different database if selection changes while opening", async () => {
-        const service = createDatabaseService("vault-current");
-        const previous = localDatabase("vault-previous");
-        const unexpected = localDatabase("vault-unexpected");
-        service.setActiveDatabase(previous);
-        vi.spyOn(service, "openDatabase").mockImplementation(async () => {
-            service.setActiveDatabase(unexpected);
-            return true;
-        });
+    it("does not reset a settings selection superseded while it waits for the lock", async () => {
+        const getVaultName = vi.fn(() => "vault-previous");
+        const service = createDatabaseService(getVaultName);
+        const openingAllowed = promiseWithResolvers<boolean>();
+        const initialise = vi
+            .spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase")
+            .mockImplementationOnce(() => openingAllowed.promise);
+        vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
+        const recreate = vi
+            .spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase")
+            .mockResolvedValue(recreatedPouch());
+        const opening = service.openDatabase();
+        await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
 
-        await expect(service.resetDatabaseForCurrentSettings(openParameters)).resolves.toBe(false);
+        getVaultName.mockReturnValue("requested-target");
+        const reset = service.resetDatabaseForCurrentSettings();
+        getVaultName.mockReturnValue("new-target");
+        openingAllowed.resolve(true);
+        await opening;
 
-        expect(previous.resetDatabase).not.toHaveBeenCalled();
-        expect(unexpected.resetDatabase).not.toHaveBeenCalled();
+        await expect(reset).resolves.toBe(false);
+        expect(recreate).not.toHaveBeenCalled();
+        expect(service.localDatabase.dbname).toBe("vault-previous");
     });
 
     it("runs completion handlers only after a successful reset", async () => {
@@ -183,7 +221,7 @@ describe("DatabaseService reset ownership", () => {
         const error = new Error("reset failed");
         const service = createDatabaseService();
         const reset = localDatabase("vault-current");
-        vi.spyOn(reset, "resetDatabase").mockRejectedValueOnce(error);
+        vi.spyOn(reset, "recreateDatabase").mockRejectedValueOnce(error);
         service.setActiveDatabase(reset);
 
         await expect(service.resetDatabase()).rejects.toBe(error);
@@ -208,8 +246,8 @@ describe("DatabaseService connection lifetime", () => {
             return true;
         });
         const close = vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
-        const first = service.openDatabase(openParameters);
-        const second = service.openDatabase(openParameters);
+        const first = service.openDatabase();
+        const second = service.openDatabase();
         try {
             await vi.waitFor(() => expect(initialised.length).toBeGreaterThan(0));
             await Promise.resolve();
@@ -259,16 +297,14 @@ describe("DatabaseService connection lifetime", () => {
                 return true;
             });
         const close = vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue(undefined);
-        await service.openDatabase(openParameters);
+        await service.openDatabase();
         const active = service.localDatabase;
         active.isReady = false;
         initialise.mockClear();
-        await expect(
-            Promise.all([
-                service.reopenDatabase(active, openParameters),
-                service.reopenDatabase(active, openParameters),
-            ])
-        ).resolves.toEqual([true, false]);
+        await expect(Promise.all([service.reopenDatabase(active), service.reopenDatabase(active)])).resolves.toEqual([
+            true,
+            false,
+        ]);
         expect(close).toHaveBeenCalledOnce();
         expect(initialise).toHaveBeenCalledOnce();
     });
@@ -278,7 +314,7 @@ describe("DatabaseService connection lifetime", () => {
         const active = localDatabase("vault-current");
         service.setActiveDatabase(active);
         await service.closeDatabase();
-        await expect(service.reopenDatabase(active, openParameters)).resolves.toBe(false);
+        await expect(service.reopenDatabase(active)).resolves.toBe(false);
         expect(service.localDatabaseDirect).toBeNull();
         expect(active.close).toHaveBeenCalledOnce();
     });
@@ -353,7 +389,7 @@ describe("DatabaseService readiness for use", () => {
         control.hold();
         const operation = vi.fn(() => true);
         const waiting = use.runWhenReady(operation);
-        const opening = service.openDatabase(openParameters);
+        const opening = service.openDatabase();
         const check = vi.fn(async () => true);
         const resuming = control.resume(check);
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
@@ -370,8 +406,8 @@ describe("DatabaseService readiness for use", () => {
     it("shares a reset with foreground and scan consumers without another inspection", async () => {
         const service = readyDatabaseService();
         const control = service.readiness;
-        const released = promiseWithResolvers<boolean>();
-        vi.spyOn(service.localDatabase, "resetDatabase").mockImplementation(() => released.promise);
+        const released = promiseWithResolvers<LiveSyncLocalDB["localDatabase"]>();
+        vi.spyOn(service.localDatabase, "recreateDatabase").mockImplementation(() => released.promise);
         control.hold();
         const resetting = service.resetDatabase();
         const check = vi.fn(async () => true);
@@ -382,7 +418,7 @@ describe("DatabaseService readiness for use", () => {
         await Promise.resolve();
         expect(check).not.toHaveBeenCalled();
         expect(operation).not.toHaveBeenCalled();
-        released.resolve(true);
+        released.resolve(recreatedPouch());
         await expect(Promise.all([resetting, resuming, waiting])).resolves.toEqual([true, true, ready]);
         expect(check).not.toHaveBeenCalled();
     });
@@ -394,8 +430,8 @@ describe("DatabaseService readiness for use", () => {
             this.isReady = true;
             return await openingAllowed.promise;
         });
-        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
-        const opening = service.openDatabase(openParameters);
+        const reset = vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase").mockResolvedValue(recreatedPouch());
+        const opening = service.openDatabase();
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
 
         const control = service.readiness;
@@ -432,11 +468,11 @@ describe("DatabaseService readiness for use", () => {
             return await initialisation.promise;
         });
         vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
-        const physicalReset = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase");
-        const firstOpen = service.openDatabase(openParameters);
+        const physicalReset = vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase");
+        const firstOpen = service.openDatabase();
         await vi.waitFor(() => expect(initialise).toHaveBeenCalledOnce());
         const oldOwner = service.localDatabase;
-        const nextOpen = service.openDatabase(openParameters);
+        const nextOpen = service.openDatabase();
         const control = service.readiness;
         if (hidden) {
             control.hold();
@@ -473,10 +509,12 @@ describe("DatabaseService readiness for use", () => {
         mockPhysicalOpen();
         const released = promiseWithResolvers<void>();
         const closePrevious = vi.spyOn(previous, "close").mockImplementation(() => released.promise);
-        const resetReplacement = vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
+        const resetReplacement = vi
+            .spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase")
+            .mockResolvedValue(recreatedPouch());
         const closing = service.closeDatabase();
         await vi.waitFor(() => expect(closePrevious).toHaveBeenCalledOnce());
-        const opening = service.openDatabase(openParameters);
+        const opening = service.openDatabase();
         const use = service.readiness.capture();
         const deleting = service.resetDatabase({ cancelPendingUse: true });
 
@@ -485,7 +523,7 @@ describe("DatabaseService readiness for use", () => {
         await closing;
         await expect(opening).resolves.toBe(true);
         await expect(deleting).resolves.toBe(false);
-        expect(previous.resetDatabase).not.toHaveBeenCalled();
+        expect(previous.recreateDatabase).not.toHaveBeenCalled();
         expect(resetReplacement).not.toHaveBeenCalled();
         expect(service.localDatabase).not.toBe(previous);
         expect(service.readiness.capture()).toBe(use);
@@ -507,20 +545,19 @@ describe("DatabaseService readiness for use", () => {
     });
 
     it("keeps the logical handle and the hold during a physical recovery reopen", async () => {
-        const service = createDatabaseService();
+        const prepareForRecovery = vi.fn(async () => true);
+        const databaseEvents = new InjectableDatabaseEventService(new ServiceContext());
+        databaseEvents.onBeforeDatabaseRecovery.addHandler(prepareForRecovery);
+        const service = createDatabaseService(undefined, databaseEvents);
         const initialise = mockPhysicalOpen();
         vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
-        await service.openDatabase(openParameters);
+        await service.openDatabase();
         const owner = service.localDatabase;
         const control = service.readiness;
         const use = control.capture();
-        const prepareForRecovery = vi.fn(async () => true);
-        const params = {
-            databaseEvents: { onBeforeDatabaseRecovery: prepareForRecovery },
-        } as unknown as openDatabaseParameters;
         const allowResume = promiseWithResolvers<boolean>();
         const resuming = control.resume(async (isCurrent) => {
-            const reopened = await service.reopenDatabase(owner, params, { prepareForRecovery: false, isCurrent });
+            const reopened = await service.reopenDatabase(owner, { prepareForRecovery: false, isCurrent });
             const allowed = await allowResume.promise;
             return reopened && allowed;
         });
@@ -542,8 +579,8 @@ describe("DatabaseService readiness for use", () => {
             mockPhysicalOpen();
             vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue();
             vi.spyOn(LiveSyncLocalDBClass.prototype, "onunload").mockImplementation(() => {});
-            vi.spyOn(LiveSyncLocalDBClass.prototype, "resetDatabase").mockResolvedValue(true);
-            await service.openDatabase(openParameters);
+            vi.spyOn(LiveSyncLocalDBClass.prototype, "recreateDatabase").mockResolvedValue(recreatedPouch());
+            await service.openDatabase();
             const control = service.readiness;
             const use = control.capture();
             const operation = promiseWithResolvers<boolean>();
@@ -556,7 +593,7 @@ describe("DatabaseService readiness for use", () => {
             const action = {
                 close: () => service.closeDatabase(),
                 reset: () => service.resetDatabase(),
-                switch: () => service.openDatabase(openParameters),
+                switch: () => service.openDatabase(),
                 stop: () => control.stop(),
             }[transition]();
             expect(use.isCurrent()).toBe(false);
@@ -583,12 +620,20 @@ it("rejects recovery when the selected database changes while work drains", asyn
     const pouchDB = vi.fn(function (name: string, options: { adapter?: string }) {
         return { name, adapter: options.adapter ?? "idb" };
     });
-    const service = new TestDatabaseService(new ServiceContext(), {
+    const context = new ServiceContext();
+    const databaseEvents = new InjectableDatabaseEventService(context);
+    databaseEvents.onBeforeDatabaseRecovery.addHandler(async () => {
+        useIndexedDBAdapter = true;
+        return true;
+    });
+    const service = new TestDatabaseService(context, {
         pouchDB: pouchDB as never,
         path: {} as never,
         vault: { getVaultName: () => "vault-current" } as never,
         setting: { currentSettings: () => ({ useIndexedDBAdapter }) } as never,
         API: { addLog: vi.fn() } as never,
+        databaseEvents,
+        replicator: { onCloseActiveReplication: vi.fn(async () => true) } as never,
     });
     vi.spyOn(LiveSyncLocalDBClass.prototype, "close").mockResolvedValue(undefined);
     vi.spyOn(LiveSyncLocalDBClass.prototype, "initializeDatabase").mockImplementation(async function () {
@@ -602,18 +647,10 @@ it("rejects recovery when the selected database changes while work drains", asyn
         this.isReady = true;
         return true;
     });
-    await service.openDatabase(openParameters);
+    await service.openDatabase();
     const originalName = (service.localDatabase.localDatabase as unknown as { name: string }).name;
     const active = service.localDatabase;
-    const params = {
-        databaseEvents: {
-            onBeforeDatabaseRecovery: async () => {
-                useIndexedDBAdapter = true;
-                return true;
-            },
-        },
-    } as openDatabaseParameters;
-    await expect(service.reopenDatabase(active, params)).resolves.toBe(false);
+    await expect(service.reopenDatabase(active)).resolves.toBe(false);
     expect(service.localDatabase).toBe(active);
     expect((service.localDatabase.localDatabase as unknown as { name: string }).name).toBe(originalName);
     expect((service.localDatabase.localDatabase as unknown as { adapter: string }).adapter).toBe("idb");

@@ -24,7 +24,7 @@ The choice is primarily about dependency direction and ownership. Mutable state 
 | Add one check, notification, or transformation to an existing contract            | Register a handler on the owning Service                              | The Service already defines the ordering, result, and lifetime.                                 |
 | Connect several Services or ServiceModules to one feature                         | serviceFeature                                                        | Dependencies remain explicit, and host-specific composition stays outside the domain operation. |
 | Retain state used only by one composed feature                                    | Private context created by a serviceFeature                           | State remains bounded without becoming a shared service locator.                                |
-| Share one long-lived operational capability between several consumers             | ServiceModule                                                         | The host constructs one typed capability and makes its lifetime explicit.                       |
+| Coordinate an operation that spans the responsibilities of several Services      | ServiceModule                                                         | The host constructs one typed capability and makes its lifetime explicit.                       |
 | Own an external resource with identity, replacement, abort, or disposal semantics | Focused class or resource owner, usually composed by a serviceFeature | The object lifetime is part of the contract rather than an implementation convenience.          |
 | Integrate with an existing legacy application Module                              | Keep the existing Module at that boundary                             | Preserve the established integration, but do not widen it into a new general pattern.           |
 
@@ -82,15 +82,15 @@ Do not bind a serviceFeature to an application object merely to obtain `this`. P
 
 When an operation has meaningful sequencing or failure behaviour, keep it independently callable and let the serviceFeature own only construction and registration.
 
-`prepareDatabaseForUse.ts` follows this split. Its operation accepts explicit collaborators and returns the application result:
+In the unreleased version of `prepareDatabaseForUse.ts`, the database Service receives its Replicator dependency at construction. The preparation operation declares the Services it uses directly.
 
 ```typescript
 type PrepareDatabaseOperationHost = NecessaryServices<
-    "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
+    "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing",
     never
 >;
 type PrepareDatabaseFeatureHost = NecessaryServices<
-    "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
+    "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing",
     never
 >;
 
@@ -233,11 +233,11 @@ Return only the focused view which another consumer needs. Do not return the pri
 
 ## Use a ServiceModule for a shared operational capability
 
-A ServiceModule is appropriate when several consumers must use the same long-lived capability or resource owner. Current examples include `storageAccess`, `databaseFileAccess`, `fileHandler`, and `rebuilder`.
+A ServiceModule owns an operation that no single Service can reasonably provide, even when only one feature uses it. For example, `rebuilder` coordinates database replacement, Vault scanning, and remote reconstruction. Other examples include `storageAccess`, `databaseFileAccess`, and `fileHandler`.
 
 Before adding one, verify all of the following:
 
-- more than one consumer needs the same identity or lifetime;
+- the operation extends beyond the responsibility of any one Service;
 - its public operations form a coherent capability;
 - construction and disposal belong to the host composition;
 - its dependencies can be declared without accepting the complete application core; and

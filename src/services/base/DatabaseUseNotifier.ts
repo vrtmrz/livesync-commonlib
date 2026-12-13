@@ -180,7 +180,10 @@ export class DatabaseUseNotifier implements DatabaseReadinessGate {
      * @returns The physical operation's result even if consumer waits were settled separately.
      * @throws Errors from the lifecycle operation.
      */
-    async trackTransition(kind: ReadinessTransition["kind"], operation: () => Promise<boolean>): Promise<boolean> {
+    async trackTransition<Result extends object | boolean>(
+        kind: ReadinessTransition["kind"],
+        operation: () => Promise<Result>
+    ): Promise<Result> {
         const transition = { kind, waiting: promiseWithResolvers<boolean>() };
         this.transition = transition;
         if (kind === "explicit" && this.hidden && !this.stopped) {
@@ -188,8 +191,9 @@ export class DatabaseUseNotifier implements DatabaseReadinessGate {
         }
         let accepted = false;
         try {
-            accepted = await operation();
-            return accepted;
+            const result = await operation();
+            accepted = result !== false;
+            return result;
         } finally {
             if (this.transition === transition) {
                 this.transition = undefined;

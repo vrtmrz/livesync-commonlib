@@ -467,6 +467,23 @@ describe("SettingService configuration encryption", () => {
         expectSecrets(await reader.decryptSettings(structuredClone(service.saved!)), service.settings);
     });
 
+    it("remembers the ASK mode key only after a successful accepted setup write", async () => {
+        const { service, askString } = createService();
+        service.settings.configPassphraseStore = "ASK_AT_LAUNCH";
+        askString.mockResolvedValue(CUSTOM_KEY);
+        const accepted = { couchDB_URI: "https://accepted.invalid" };
+
+        service.failDataWrites = 1;
+        await expect(service.saveAcceptedSetupSettings(accepted)).rejects.toThrow("synthetic settings write failure");
+        await service.saveAcceptedSetupSettings(accepted);
+        await service.saveSettingData();
+
+        expect(askString).toHaveBeenCalledTimes(2);
+        const reader = createService();
+        reader.askString.mockResolvedValue(CUSTOM_KEY);
+        expectSecrets(await reader.service.decryptSettings(structuredClone(service.saved!)), service.settings);
+    });
+
     it("commits hook patches only after a successful write", async () => {
         const { service } = createService();
         await service.saveSettingData();

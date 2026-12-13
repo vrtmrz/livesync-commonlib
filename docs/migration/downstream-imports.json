@@ -40,6 +40,7 @@
     "mock_and_interop/wrapper",
     "pouchdb/LiveSyncLocalDB",
     "pouchdb/chunks",
+    "pouchdb/localDatabaseIdentity",
     "pouchdb/negotiation",
     "pouchdb/pouchdb-browser",
     "pouchdb/utils_couchdb",

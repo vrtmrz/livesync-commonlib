@@ -23,10 +23,7 @@ function reportPreparationFailure(log: LogFunction, message: string): false {
  */
 
 export async function prepareDatabaseForUse(
-    host: NecessaryServices<
-        "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
-        never
-    >,
+    host: NecessaryServices<"appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing", never>,
     log: LogFunction,
     errorManager: UnresolvedErrorManager,
     showingNotice: boolean = false,
@@ -39,13 +36,7 @@ export async function prepareDatabaseForUse(
     appLifecycle.resetIsReady();
 
     try {
-        if (
-            reopenDatabase &&
-            !(await host.services.database.openDatabase({
-                databaseEvents: host.services.databaseEvents,
-                replicator: host.services.replicator,
-            }))
-        ) {
+        if (reopenDatabase && !(await host.services.database.openDatabase())) {
             return reportPreparationFailure(
                 log,
                 "Database preparation stopped because the local database could not be opened."
@@ -94,10 +85,7 @@ export async function prepareDatabaseForUse(
  * @param host Services container with required dependencies
  */
 export function usePrepareDatabaseForUse(
-    host: NecessaryServices<
-        "API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing" | "replicator",
-        never
-    >
+    host: NecessaryServices<"API" | "appLifecycle" | "vault" | "database" | "databaseEvents" | "fileProcessing", never>
 ) {
     const log = createInstanceLogFunction("SF:prepareDatabaseForUse", host.services.API);
     const errorManager = new UnresolvedErrorManager(host.services.appLifecycle, host.services.context.events);

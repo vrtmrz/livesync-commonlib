@@ -19,6 +19,7 @@ import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/log
 import { delay } from "octagonal-wheels/promises";
 import type { LiveSyncEventHub } from "@lib/hub/hub";
 import { EVENT_DATABASE_REBUILT } from "@lib/events/coreEvents";
+import type PouchDB from "pouchdb-core";
 import { ServiceModuleBase } from "@lib/serviceModules/ServiceModuleBase";
 import type { ControlService } from "@lib/services/base/ControlService";
 import type { IFileProcessingService, IPathService } from "@lib/services/base/IService";
@@ -109,7 +110,7 @@ export class ServiceRebuilder extends ServiceModuleBase<ServiceRebuilderDependen
     private appLifecycle: AppLifecycleService;
     private API: APIService;
     private UI: UIService;
-    private setting: SettingService;
+    protected readonly setting: SettingService;
     private remote: RemoteService;
     private databaseEvents: DatabaseEventService;
     private storageAccess: StorageAccess;
@@ -144,6 +145,12 @@ export class ServiceRebuilder extends ServiceModuleBase<ServiceRebuilderDependen
         // services.remote.tryCreateDatabase.setHandler(this._tryCreateRemoteDatabase.bind(this));
         services.setting.suspendAllSync.addHandler(this._allSuspendAllSync.bind(this));
     }
+
+    /**
+     * Allow hosts to record the recreated database before notification and transfer.
+     * @param _pouch The Pouch created by the successful reset.
+     */
+    protected async onLocalDatabaseRecreated(_pouch: PouchDB.Database<EntryDoc>): Promise<void> {}
 
     async $performRebuildDB(
         method: "localOnly" | "remoteOnly" | "rebuildBothByThisDevice" | "localOnlyWithChunks"
@@ -230,8 +237,7 @@ Please enable them from the settings screen after setup is complete.`,
             isConfigured: true,
             notifyThresholdOfRemoteStorageSize: DEFAULT_SETTINGS.notifyThresholdOfRemoteStorageSize,
         });
-        await this.control.applySettings();
-        await this.resetLocalDatabase();
+        await this.withSettingsForDatabaseSelection(() => this.resetLocalDatabase());
         await delay(1000);
         await this.prepareLocalDatabaseForRebuild();
         if (this.setting.currentSettings().remoteType === REMOTE_P2P) {
@@ -353,14 +359,16 @@ Please enable them from the settings screen after setup is complete.`,
 
     private async scheduleInitialisation(flag: string, prepareBeforeRestart?: () => Promise<void>): Promise<boolean> {
         try {
-            await this.storageAccess.writeFileAuto(flag, "");
+            if (!(await this.storageAccess.writeFileAuto(flag, ""))) {
+                throw new Error(`writeFileAuto returned false for ${flag}`);
+            }
         } catch (ex) {
             this._log(`Could not create ${flag}`, LOG_LEVEL_NOTICE);
             this._log(ex, LOG_LEVEL_VERBOSE);
             return false;
         }
 
-        this.appLifecycle.setSuspended(true);
+        const wasExplicitlySuspended = this.appLifecycle.setSuspended(true);
         try {
             await prepareBeforeRestart?.();
         } catch (ex) {
@@ -370,7 +378,9 @@ Please enable them from the settings screen after setup is complete.`,
                 this._log(`Could not remove ${flag} after restart preparation failed`, LOG_LEVEL_NOTICE);
                 this._log(cleanupError, LOG_LEVEL_VERBOSE);
             }
-            this.appLifecycle.setSuspended(false);
+            if (!wasExplicitlySuspended) {
+                this.appLifecycle.setSuspended(false);
+            }
             throw ex;
         }
 
@@ -556,8 +566,7 @@ Are you sure you wish to proceed?`;
         this.appLifecycle.resetIsReady();
         // If autoResume is disabled, do not suspend reflection even for Minio.
         await this.suspendReflectingDatabase(!autoResume);
-        await this.control.applySettings();
-        await this.resetLocalDatabase();
+        await this.withSettingsForDatabaseSelection(() => this.resetLocalDatabase());
         await this.clearFastFetchCheckpoint();
         await delay(1000);
         if (isRemediationModeActive(this.setting.currentSettings())) {
@@ -637,45 +646,14 @@ Are you sure you wish to proceed?`;
         await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
 
         this.appLifecycle.resetIsReady();
-        let checkpoint = await this.getFastFetchCheckpoint(remote);
+        const savedCheckpoint = await this.getFastFetchCheckpoint(remote);
 
         await this.suspendReflectingDatabase();
-        await this.control.applySettings();
+        const { checkpoint, localDB } = await this.withSettingsForDatabaseSelection(() =>
+            this.prepareFastFetchDatabase(remote, savedCheckpoint)
+        );
         let since = checkpoint?.sequence ?? "0";
-        let startsFresh = !checkpoint;
-        if (checkpoint) {
-            this._log(
-                `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
-                LOG_LEVEL_NOTICE,
-                "fetch-init-resume"
-            );
-            if (
-                !(await this.database.openDatabase({
-                    databaseEvents: this.databaseEvents,
-                    replicator: this.replicator,
-                }))
-            ) {
-                throw new Error("The selected local database could not be opened for Fast Fetch.");
-            }
-        } else {
-            await this.resetLocalDatabase();
-            await delay(1000);
-        }
-
-        let localDB = this.database.localDatabase.localDatabase;
-        if (checkpoint && (await localDB.info()).doc_count == 0) {
-            this._log(
-                "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
-                LOG_LEVEL_NOTICE,
-                "fetch-init-resume"
-            );
-            await this.clearFastFetchCheckpoint();
-            await this.resetLocalDatabase();
-            await delay(1000);
-            localDB = this.database.localDatabase.localDatabase;
-            since = "0";
-            startsFresh = true;
-        }
+        const startsFresh = !checkpoint;
         const securitySeed = await this.replicator.createRemoteResource(REMOTE_RESOURCE_KINDS.SECURITY_SEED, settings);
         if (!securitySeed) {
             throw new Error("The selected provider cannot supply a Security Seed for Fast Fetch.");
@@ -750,8 +728,8 @@ Are you sure you wish to proceed?`;
                     // consuming the retry budget. Each retry resumes from the latest
                     // contiguous checkpoint persisted by the previous attempt.
                     if (!isRetryableStreamingFetchFailure(ex) || attempt >= FAST_FETCH_RETRY_DELAYS.length) throw ex;
-                    checkpoint = await this.getFastFetchCheckpoint(remote);
-                    since = checkpoint?.sequence ?? since;
+                    const retryCheckpoint = await this.getFastFetchCheckpoint(remote);
+                    since = retryCheckpoint?.sequence ?? since;
                     this._log(
                         `Fast fetch interrupted. Retrying from sequence: ${since}`,
                         LOG_LEVEL_NOTICE,
@@ -852,13 +830,60 @@ Are you sure you wish to proceed?`;
         return true;
     }
 
+    /** Drain a ready database before selection, or apply settings once a cold start has selected its database. */
+    private async withSettingsForDatabaseSelection<Result>(select: () => Promise<Result>): Promise<Result> {
+        if (this.database.isDatabaseReady()) {
+            // Drain the selected owner's work before replacing its database.
+            await this.control.applySettings();
+            return select();
+        }
+        // A cold start must select the final database before applying settings.
+        const result = await select();
+        await this.control.applySettings();
+        return result;
+    }
+
+    private async prepareFastFetchDatabase(remote: string, checkpoint: FastFetchCheckpoint | undefined) {
+        if (checkpoint) {
+            if (!(await this.database.openDatabase())) {
+                throw new Error("The selected local database could not be opened for Fast Fetch.");
+            }
+            // Admission can invalidate the checkpoint when it records the selected database.
+            checkpoint = await this.getFastFetchCheckpoint(remote);
+        } else {
+            await this.resetLocalDatabase();
+            await delay(1000);
+        }
+
+        let localDB = this.database.localDatabase.localDatabase;
+        if (checkpoint && (await localDB.info()).doc_count == 0) {
+            this._log(
+                "Fast fetch checkpoint found, but the local database is empty. Starting from the beginning.",
+                LOG_LEVEL_NOTICE,
+                "fetch-init-resume"
+            );
+            await this.clearFastFetchCheckpoint();
+            await this.resetLocalDatabase();
+            await delay(1000);
+            localDB = this.database.localDatabase.localDatabase;
+            checkpoint = undefined;
+        }
+        if (checkpoint) {
+            this._log(
+                `Resuming fast database fetch from sequence: ${checkpoint.sequence}`,
+                LOG_LEVEL_NOTICE,
+                "fetch-init-resume"
+            );
+        }
+        return { checkpoint, localDB };
+    }
+
     async resetLocalDatabase() {
         const suffix = this.API.getAppID() || "";
         await this.setting.applyPartial({ additionalSuffixOfDatabaseName: suffix });
-        const reset = await this.database.resetDatabaseForCurrentSettings({
-            databaseEvents: this.databaseEvents,
-            replicator: this.replicator,
-        });
+        const reset = await this.database.resetDatabaseForCurrentSettings((pouch) =>
+            this.onLocalDatabaseRecreated(pouch)
+        );
         if (!reset) {
             throw new Error("The local database selected by the current settings could not be reset.");
         }
@@ -899,7 +924,12 @@ Are you sure you wish to proceed?`;
         );
     }
 
-    private async clearFastFetchCheckpoint(): Promise<void> {
+    /**
+     * Discard a stale initial-fetch checkpoint owned by this Rebuilder.
+     * Fetch writes checkpoints only for its recorded target, so changing the
+     * accepted database identity invalidates any checkpoint written before.
+     */
+    async clearFastFetchCheckpoint(): Promise<void> {
         await this.setting.config.delete(FAST_FETCH_CHECKPOINT_KEY);
     }
 }
