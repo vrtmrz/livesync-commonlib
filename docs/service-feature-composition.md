@@ -82,7 +82,7 @@ Do not bind a serviceFeature to an application object merely to obtain `this`. P
 
 When an operation has meaningful sequencing or failure behaviour, keep it independently callable and let the serviceFeature own only construction and registration.
 
-In the unreleased version of `prepareDatabaseForUse.ts`, the database Service receives its Replicator dependency at construction. The preparation operation declares the Services it uses directly.
+From Commonlib 0.10.0, the database Service receives its Replicator dependency at construction. `prepareDatabaseForUse.ts` declares only the Services it uses directly.
 
 ```typescript
 type PrepareDatabaseOperationHost = NecessaryServices<

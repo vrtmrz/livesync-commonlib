@@ -1,5 +1,24 @@
 # Updates
 
+## 0.10.0
+
+13th December, 2026
+
+### Fixed
+
+- The V1 text splitter keeps characters such as emoji intact at chunk boundaries. This prevents character loss when new chunks are synchronised. Previously lost characters cannot be recovered by this change. Thanks to [NginxL](https://github.com/NginxL). [Commonlib #256](https://github.com/vrtmrz/livesync-commonlib/pull/256), [Self-hosted LiveSync #1389](https://github.com/vrtmrz/obsidian-livesync/issues/1389)
+- File selection and Hidden File Sync now preserve spaces inside regular expressions. For example, `^Private Notes/` matches the folder `Private Notes/`. Review any patterns that relied on those spaces being removed. [Commonlib #259](https://github.com/vrtmrz/livesync-commonlib/pull/259), [Commonlib #246](https://github.com/vrtmrz/livesync-commonlib/issues/246)
+- Setup QR codes now store the choice to batch saves separately from the minimum delay. Update the receiving application to read both settings independently. [Commonlib #262](https://github.com/vrtmrz/livesync-commonlib/pull/262)
+
+### Improved
+
+- Hosts can reserve Fetch or Rebuild before saving setup changes. If the reservation fails, the current settings and pause state stay unchanged. Hosts can also check the local database identity before assigning a node ID and record the new identity after a reset. [Commonlib #261](https://github.com/vrtmrz/livesync-commonlib/pull/261), [Self-hosted LiveSync #1407](https://github.com/vrtmrz/obsidian-livesync/issues/1407), [Self-hosted LiveSync #1398](https://github.com/vrtmrz/obsidian-livesync/issues/1398)
+
+### Compatibility
+
+- Pass `databaseEvents` and `replicator` when constructing `DatabaseService`. Remove them from calls to open, reopen, or reset the database. Hosts with custom Services should review the [0.10.0 integration changes](https://github.com/vrtmrz/livesync-commonlib/blob/0.10.0/docs/releasing.md#0100-integration-changes).
+- Older QR codes contain only the delay. To keep the receiving device's batching choice, use `decodeQRCodeSettingsInput()`, which omits the missing `batchSave` field. `decodeSettingsFromQRCodeData()` defaults it to `false`.
+
 ## 0.9.1
 
 ### Fixed
