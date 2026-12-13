@@ -265,6 +265,12 @@ export interface IDatabaseService {
      */
     resetDatabase(options?: DatabaseResetOptions): Promise<boolean>;
 
+    /**
+     * Reset the database selected by the current Vault name and database suffix.
+     * Do not call this method after changing adapters while the previous database is still open.
+     * If the name and suffix are unchanged, the reset can destroy the database on the previous adapter.
+     * Finish the switch first, for example by restarting the host after migration.
+     */
     resetDatabaseForCurrentSettings(onRecreated?: LocalDatabaseRecreatedCallback): Promise<boolean>;
 
     onDatabaseReset: () => Promise<boolean>;

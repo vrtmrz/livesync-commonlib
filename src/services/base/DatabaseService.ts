@@ -378,7 +378,10 @@ export abstract class DatabaseService<T extends ServiceContext = ServiceContext>
      * A `LiveSyncLocalDB` captures its name when constructed, so changing a
      * suffix does not retarget the active instance. This operation selects and
      * opens the settings-derived database before resetting it when necessary.
-     * The formerly active physical database is closed but not destroyed.
+     * When the suffix changes, the formerly active physical database is closed but preserved.
+     *
+     * Do not change adapters and immediately reset. If the Vault name and suffix are unchanged,
+     * the reset reuses the open database and can destroy data on the previous adapter.
      * @param onRecreated - Called with the recreated Pouch after releasing the lifecycle lock.
      * @returns True after reset and any supplied completion callback succeed.
      */
