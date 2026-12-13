@@ -122,6 +122,35 @@ See [Local database lifecycle](database-lifecycle.md) and
 [Strict content reads and reflection](offline-scanner.md#host-recovery-integration)
 for operation ownership and host integration.
 
+### 0.10.0 integration changes
+
+Pass `databaseEvents` and `replicator` to `DatabaseService` at construction.
+Share the same event Service with the Hub and the Replicator Service. Supply it
+as `databaseEventService` when constructing `ControlService` directly.
+Remove `openDatabaseParameters` from operation calls. Use `openDatabase()`,
+`reopenDatabase(database, options)`, and `resetDatabaseForCurrentSettings(onRecreated)`.
+The recovery options and the recreation callback are optional.
+
+`resetDatabase()` returns `false` when no database is selected. An initial Fetch
+or Rebuild can still create its target. Do not change adapters and immediately
+call `resetDatabaseForCurrentSettings()`. If the Vault name and suffix are
+unchanged, the reset can destroy the open database on the previous adapter.
+
+Hosts implementing these interfaces directly must also update their implementations.
+
+| Interface | Required change |
+| --- | --- |
+| `IDatabaseService` | Implement `compareSavedIdentity()` and update the operation signatures above. |
+| `IDatabaseEventService` | Accept the initialisation purpose (`"ordinary"` or `"reset-target"`) as the second argument to `onDatabaseInitialisation()`. |
+| `IAppLifecycleService` | Return the previous suspension state from `setSuspended()`. |
+| `ISettingService` | Implement `saveAcceptedSetupSettings()` so that accepted changes become visible only after a successful write. |
+| `IReplicationService` | Set `defersSnapshotRestoration` to indicate whether restoration must wait for a reset. The standard implementation defaults to `false`. |
+| `Rebuilder` | Implement `clearFastFetchCheckpoint()` to discard the checkpoint for the previous Fetch target. |
+
+The optional `reflectionRecovery` capability lets a host retain failed reflections
+for retry. Hosts that record a new local database identity can override
+`ServiceRebuilder.onLocalDatabaseRecreated()` to do so before transfer begins.
+
 ## Preparing a release
 
 Choose the version explicitly. For the 0.2 line, start at 0.2.0. A stable candidate can use its final version on the `next` dist-tag, then be checked by exact source revision and tarball SHA-256 before the same version is promoted to `latest`. No `-next.N` or `-rc.N` version is required; use a separate prerelease version only when it is useful for a distinct candidate. Package-proof versions are local artefacts and cannot be staged.
