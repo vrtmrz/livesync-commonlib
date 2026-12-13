@@ -69,7 +69,7 @@ export const KeyIndexOfSettings: Record<keyof ObsidianLiveSyncSettings, number> 
     displayLanguage: 61,
     trashInsteadDelete: 62,
     doNotDeleteFolder: 63,
-    batchSave: 64,
+    // Older encoders overwrote batchSave with the minimum delay at index 64.
     batchSaveMinimumDelay: 64,
     batchSaveMaximumDelay: 65,
     syncMaxSizeInMB: 66,
@@ -186,5 +186,6 @@ export const KeyIndexOfSettings: Record<keyof ObsidianLiveSyncSettings, number> 
     useCouchDBCacheControlHeadersOnly: 170,
     encryptedIdDerivationKey: -1,
     acceptUnencryptedContent: 171,
+    batchSave: 172,
     localDatabaseIdentity: -1, // Private to this Vault; do not encode into the QR Code.
 } as const;

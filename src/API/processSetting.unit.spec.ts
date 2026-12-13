@@ -120,6 +120,38 @@ describe("QR Codec Round-Trip Test with Real Data", () => {
         expect(decodeSettingsFromQRCodeData(encodeAnyArray(values)).acceptUnencryptedContent).toBe(false);
     });
 
+    it("assigns a unique QR index to each encoded setting", () => {
+        const indices = Object.values(KeyIndexOfSettings).filter((index) => index >= 0);
+        expect(new Set(indices).size).toBe(indices.length);
+    });
+
+    it.each([
+        { batchSave: false, batchSaveMinimumDelay: 5 },
+        { batchSave: true, batchSaveMinimumDelay: 0 },
+    ])("keeps the batching choice and delay independent in QR data: %o", (settings) => {
+        const encoded = encodeSettingsToQRCodeData({ ...DEFAULT_SETTINGS, ...settings });
+        const values = decodeAnyArray(encoded);
+
+        expect(values[64]).toBe(settings.batchSaveMinimumDelay);
+        expect(values[172]).toBe(settings.batchSave);
+        expect(decodeQRCodeSettingsInput(encoded)).toMatchObject(settings);
+        expect(decodeSettingsFromQRCodeData(encoded)).toMatchObject(settings);
+    });
+
+    it("reads legacy QR slot 64 as the minimum delay and defaults the missing batching choice", () => {
+        const values = Array(172).fill(undefined);
+        values[64] = 7;
+        values[65] = 30;
+
+        const encoded = encodeAnyArray(values);
+        expect(decodeQRCodeSettingsInput(encoded)).not.toHaveProperty("batchSave");
+        expect(decodeSettingsFromQRCodeData(encoded)).toMatchObject({
+            batchSave: DEFAULT_SETTINGS.batchSave,
+            batchSaveMinimumDelay: 7,
+            batchSaveMaximumDelay: 30,
+        });
+    });
+
     it.each([false, true])("round-trips the LiveSync batching choice %s in QR data", (batchSaveInLiveSync) => {
         const decoded = decodeSettingsFromQRCodeData(
             encodeSettingsToQRCodeData({ ...DEFAULT_SETTINGS, batchSaveInLiveSync })
