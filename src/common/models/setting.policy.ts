@@ -67,9 +67,15 @@ export type SettingPropertyPolicy = (typeof SettingPolicies)[keyof typeof Settin
 
 const {
     Default: defaultPolicy,
-    ConnectionCredentials,
-    LocalConnection,
+    LocalOnly,
+    DeviceLocal,
     MarkdownCredentials,
+    RemoteProfiles,
+    LocalConnection,
+    ConnectionCredentials,
+    ConnectionContext,
+    E2EEPassphrase,
+    IdDerivationKey,
     RuntimeOnly,
 } = SettingPolicies;
 
@@ -80,10 +86,10 @@ const preserveLocalValue = { action: "omit", reason: "LocalOnly" } as const;
 const setupLocal = { ...defaultPolicy, acceptedSetup: preserveLocalValue } as const;
 
 /** Keep an installation-specific value out of both Markdown and accepted setup payloads. */
-const setupAndMarkdownLocal = { ...SettingPolicies.LocalOnly, acceptedSetup: preserveLocalValue } as const;
+const setupAndMarkdownLocal = { ...LocalOnly, acceptedSetup: preserveLocalValue } as const;
 
 /** Keep device-specific values on the receiving device when setup settings are accepted. */
-const setupDeviceLocal = { ...SettingPolicies.DeviceLocal, acceptedSetup: preserveLocalValue } as const;
+const setupDeviceLocal = { ...DeviceLocal, acceptedSetup: preserveLocalValue } as const;
 
 /** Keep internal-file and plug-in synchronisation disabled until enabled on the receiving device. */
 const setupOff = {
@@ -193,7 +199,7 @@ export const SETTINGS_PROPERTY_POLICY = {
             value: DEFAULT_SETTINGS.doctorProcessedVersion,
         },
     },
-    remoteConfigurations: SettingPolicies.RemoteProfiles,
+    remoteConfigurations: RemoteProfiles,
     activeConfigurationId: MarkdownCredentials,
     P2P_ActiveRemoteConfigurationId: MarkdownCredentials,
     couchDB_URI: LocalConnection,
@@ -212,7 +218,7 @@ export const SETTINGS_PROPERTY_POLICY = {
     accessKey: ConnectionCredentials,
     secretKey: ConnectionCredentials,
     bucket: LocalConnection,
-    region: SettingPolicies.ConnectionContext,
+    region: ConnectionContext,
     endpoint: LocalConnection,
     useCustomRequestHandler: defaultPolicy,
     bucketCustomHeaders: ConnectionCredentials,
@@ -221,10 +227,10 @@ export const SETTINGS_PROPERTY_POLICY = {
     remoteType: defaultPolicy,
     encrypt: defaultPolicy,
     acceptUnencryptedContent: defaultPolicy,
-    passphrase: SettingPolicies.E2EEPassphrase,
+    passphrase: E2EEPassphrase,
     idDerivationVersion: MarkdownCredentials,
     pathNormalizationVersion: MarkdownCredentials,
-    idDerivationKey: SettingPolicies.IdDerivationKey,
+    idDerivationKey: IdDerivationKey,
     usePathObfuscation: defaultPolicy,
     encryptInternalMetadata: defaultPolicy,
     E2EEAlgorithm: defaultPolicy,
