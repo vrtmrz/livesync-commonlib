@@ -59,8 +59,8 @@ remote objects remain available and readable. See the
 [Journal receive failures and recovery](docs/journal-receive-recovery.md) for
 the receive, skip, and replay boundaries.
 
-The unreleased [Journal rescan operations](docs/journal-receive-recovery.md#rescan-local-changes-or-remote-journals-unreleased)
-let hosts revisit local changes or remote keys while retaining transfer history.
+Commonlib 0.10.1 lets hosts [rescan local changes or remote Journals](docs/journal-receive-recovery.md#rescan-local-changes-or-remote-journals)
+while keeping transfer history.
 
 Commonlib 0.8.1 adds a host-backed result queue store to the `/replication` entry.
 See [saving replication results in a CLI host](docs/storage-events-and-reflection.md#saving-replication-results-in-a-cli-host)

@@ -68,10 +68,12 @@ same-database retry described above. Journal receipt also remains separate
 from Vault reflection and conflict handling; hosts must preserve their own
 failure and content-protection checks.
 
-## Rescan local changes or remote Journals (unreleased)
+<a id="rescan-local-changes-or-remote-journals-unreleased"></a>
 
-This section describes changes since Commonlib 0.10.0. The published
-stop, skip, and replay rules above still apply.
+## Rescan local changes or remote Journals
+
+Commonlib 0.10.1 adds Journal rescans. The stop, skip, and replay rules
+above still apply.
 
 An interrupted upload resumes from the last complete batch of local changes.
 If a Journal ends partway through a batch, the sender records the individual
