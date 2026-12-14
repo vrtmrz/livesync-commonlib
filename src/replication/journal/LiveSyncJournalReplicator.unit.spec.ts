@@ -23,6 +23,108 @@ afterEach(() => {
     vi.restoreAllMocks();
 });
 
+describe("manual Journal rescans", () => {
+    function createRescanFixture() {
+        const replicator = new LiveSyncJournalReplicator({} as never);
+        const client = {
+            resetAllCaches: vi.fn(),
+            requestStop: vi.fn(),
+            sync: vi.fn(async () => true),
+            rescanJournal: vi.fn(async () => true),
+            resetJournalHistory: vi.fn(async () => {}),
+        };
+        replicator._client = client as never;
+        vi.spyOn(replicator, "setupJournalSyncClient").mockReturnValue(client as never);
+        const preflight = vi.spyOn(replicator, "checkReplicationConnectivity").mockResolvedValue(true);
+        return { replicator, client, preflight };
+    }
+
+    it.each(["send", "receive"] as const)("admits the %s rescan only after preflight", async (direction) => {
+        const { replicator, client, preflight } = createRescanFixture();
+        preflight.mockResolvedValueOnce(false);
+        await expect(replicator.rescanJournal(DEFAULT_SETTINGS, direction)).resolves.toBe("failed");
+        expect(client.rescanJournal).not.toHaveBeenCalled();
+        await expect(replicator.rescanJournal(DEFAULT_SETTINGS, direction)).resolves.toBe("completed");
+        expect(client.rescanJournal).toHaveBeenCalledWith(direction, true);
+        expect(client.resetAllCaches).toHaveBeenCalledTimes(2);
+        expect(replicator.isJournalTransferActive()).toBe(false);
+    });
+
+    it("never joins an ordinary transfer to report a successful rescan, or vice versa", async () => {
+        const { replicator, client } = createRescanFixture();
+        const normal = replicator.openReplication(DEFAULT_SETTINGS, false, false);
+        await expect(replicator.rescanJournal(DEFAULT_SETTINGS, "send")).resolves.toBe("busy");
+        await expect(normal).resolves.toBe(true);
+        expect(client.rescanJournal).not.toHaveBeenCalled();
+
+        const scan = replicator.rescanJournal(DEFAULT_SETTINGS, "receive");
+        expect(replicator.isJournalTransferActive()).toBe(true);
+        const concurrent = replicator.openReplication(DEFAULT_SETTINGS, false, false);
+        const second = replicator.rescanJournal(DEFAULT_SETTINGS, "send");
+        await expect(concurrent).resolves.toBe(false);
+        await expect(second).resolves.toBe("busy");
+        await expect(scan).resolves.toBe("completed");
+        expect(client.sync).toHaveBeenCalledOnce();
+        expect(client.rescanJournal).toHaveBeenCalledOnce();
+    });
+
+    it("honours Stop during rescan preflight and releases the next transfer", async () => {
+        const { replicator, client } = createRescanFixture();
+        const scan = replicator.rescanJournal(DEFAULT_SETTINGS, "send");
+        await replicator.terminateSync();
+        await expect(scan).resolves.toBe("stopped");
+        expect(client.rescanJournal).not.toHaveBeenCalled();
+        await expect(replicator.openReplication(DEFAULT_SETTINGS, false, false)).resolves.toBe(true);
+    });
+
+    it("excludes history changes in both directions until the active operation settles", async () => {
+        const { replicator, client } = createRescanFixture();
+        const change = vi.fn(async () => {});
+        const scan = replicator.rescanJournal(DEFAULT_SETTINGS, "receive");
+        await expect(replicator.runJournalMaintenance(change)).resolves.toBe(false);
+        expect(change).not.toHaveBeenCalled();
+        await expect(scan).resolves.toBe("completed");
+
+        const pending = replicator.runJournalMaintenance(change);
+        const rescan = replicator.rescanJournal(DEFAULT_SETTINGS, "send");
+        const transfer = replicator.replicateAllFromServer(DEFAULT_SETTINGS);
+        await expect(rescan).resolves.toBe("busy");
+        await expect(transfer).resolves.toBe(false);
+        await expect(pending).resolves.toBe(true);
+        expect(change).toHaveBeenCalledOnce();
+        expect(client.rescanJournal).toHaveBeenCalledOnce();
+        expect(replicator.isJournalTransferActive()).toBe(false);
+    });
+
+    it("resets local history offline and excludes scans until the write settles", async () => {
+        const { replicator, client, preflight } = createRescanFixture();
+        const change = replicator.resetJournalHistory(DEFAULT_SETTINGS, "receive");
+        await expect(replicator.rescanJournal(DEFAULT_SETTINGS, "send")).resolves.toBe("busy");
+        await expect(change).resolves.toBe("completed");
+        expect(client.resetJournalHistory).toHaveBeenCalledExactlyOnceWith("receive");
+        expect(preflight).not.toHaveBeenCalled();
+        const scan = replicator.rescanJournal(DEFAULT_SETTINGS, "send");
+        await expect(replicator.resetJournalHistory(DEFAULT_SETTINGS, "both")).resolves.toBe("busy");
+        await expect(scan).resolves.toBe("completed");
+        expect(client.resetJournalHistory).toHaveBeenCalledOnce();
+    });
+
+    it("reports history storage failure and allows a retry", async () => {
+        const { replicator, client } = createRescanFixture();
+        client.resetJournalHistory.mockRejectedValueOnce(new Error("no space"));
+        await expect(replicator.resetJournalHistory(DEFAULT_SETTINGS, "send")).resolves.toBe("failed");
+        await expect(replicator.resetJournalHistory(DEFAULT_SETTINGS, "send")).resolves.toBe("completed");
+    });
+
+    it("reports a failed rescan even when the transfer throws", async () => {
+        const { replicator, client } = createRescanFixture();
+        client.rescanJournal.mockRejectedValueOnce(new Error("checkpoint failed"));
+        await expect(replicator.rescanJournal(DEFAULT_SETTINGS, "send")).resolves.toBe("failed");
+        expect(replicator.isJournalTransferActive()).toBe(false);
+        await expect(replicator.openReplication(DEFAULT_SETTINGS, false, false)).resolves.toBe(true);
+    });
+});
+
 describe("LiveSyncJournalReplicator initialisation", () => {
     it("throws synchronously before reconfiguring a client with an unsupported version", () => {
         const replicator = new LiveSyncJournalReplicator({} as never);

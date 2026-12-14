@@ -67,3 +67,65 @@ separate reconstruction and completion rules. Repeating Fetch is not the
 same-database retry described above. Journal receipt also remains separate
 from Vault reflection and conflict handling; hosts must preserve their own
 failure and content-protection checks.
+
+## Rescan local changes or remote Journals (unreleased)
+
+This section describes changes since Commonlib 0.10.0. The published
+stop, skip, and replay rules above still apply.
+
+An interrupted upload resumes from the last complete batch of local changes.
+If a Journal ends partway through a batch, the sender records the individual
+revisions it sent and checks that batch again on retry. A restart after upload
+but before saving the checkpoint can deliver the same revision again.
+
+The receiver now lists all pages from one hour before the earlier of the
+newest received key's timestamp and the start of the last successful listing.
+The first receive with an older checkpoint lists from the beginning. The
+overlap catches late arrivals within the window. A longer delay or a clock
+difference can still leave an older key outside it.
+
+On the active `LiveSyncJournalReplicator`, call
+`rescanJournal(settings, direction)` for the selected Object Storage connection.
+
+- `"send"` runs ordinary receipt first. On success it rewinds only
+  `lastLocalSeq`, reads local changes from the beginning, and sends the
+  revisions and Chunks absent from both transfer histories. This can pick up
+  changes skipped by an older sender if the local database still holds them.
+- `"receive"` lists all remote keys and downloads unprocessed Journals.
+  It preserves explicit skips and sends no local changes. An interrupted scan
+  starts listing from the beginning on the next receive.
+
+Both operations can require a long scan. They retain the records of items
+already processed, so they cannot verify or restore an object that disappeared
+after a successful transfer. Use the replay procedure above for a Journal
+that was explicitly skipped.
+
+The result is `"completed"`, `"busy"`, `"stopped"`, or `"failed"`. A busy
+request did not start. A stopped or failed request can retain partial progress.
+
+### Reset local Journal history
+
+For deliberate replay, call `resetJournalHistory(settings, scope)` on the
+active Journal Replicator. This operation only writes the local checkpoint.
+It does not need a network connection, start replication, or delete remote
+objects. A successful write returns `"completed"`. A concurrent transfer or
+maintenance operation returns `"busy"`, and a write failure returns `"failed"`.
+
+- `"send"` clears the local sequence and sent records, retaining received
+  history. The next send can retransmit previously sent changes.
+- `"receive"` clears received records, known revisions, and the previous
+  listing time. The next receive includes previously skipped Journals and
+  continues to recognise this device's uploads.
+- `"both"` resets the entire local checkpoint, including the Journal epoch.
+
+For Fresh Start Wipe only, reserve the operation with
+`runJournalMaintenance(operation)` and call the temporary client's
+`resetBucket({ clearLocalHistoryFirst: true })`. This **deletes remote data**
+and may stop after only some objects have been deleted. The reservation
+excludes transfers on this Replicator. Keep other devices stopped throughout.
+
+### Storage adapters
+
+Custom storage adapters can provide `listFilePages(from)` to follow native
+continuation tokens. Otherwise `listFiles(from)` must return ordered keys
+strictly after `from` and an empty array at the end.

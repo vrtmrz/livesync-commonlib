@@ -2,6 +2,7 @@ import {
     DeleteObjectsCommand,
     GetObjectCommand,
     HeadBucketCommand,
+    type ListObjectsV2CommandOutput,
     PutObjectCommand,
     S3,
     type ServiceInputTypes,
@@ -219,19 +220,53 @@ export class MinioStorageAdapter implements IJournalStorage {
     }
 
     async listFiles(from: string, limit?: number): Promise<string[]> {
+        const objects = await this.listObjectsPage(from, limit);
+        return this.getFileKeys(objects);
+    }
+
+    async *listFilePages(from: string): AsyncIterable<string[]> {
+        let continuationToken: string | undefined;
+        const seenContinuationTokens = new Set<string>();
+
+        while (true) {
+            const objects = await this.listObjectsPage(from, undefined, continuationToken);
+            yield this.getFileKeys(objects);
+
+            if (!objects.IsTruncated) return;
+
+            const nextContinuationToken = objects.NextContinuationToken;
+            if (!nextContinuationToken || seenContinuationTokens.has(nextContinuationToken)) {
+                throw new Error(
+                    "Truncated Object Storage listing made no progress: the continuation token was missing or repeated"
+                );
+            }
+            seenContinuationTokens.add(nextContinuationToken);
+            continuationToken = nextContinuationToken;
+        }
+    }
+
+    private async listObjectsPage(from: string, limit?: number, continuationToken?: string) {
         const client = this._getClient();
-        const objects = await this.runTrackedRequest(() =>
+        return await this.runTrackedRequest(() =>
             client.listObjectsV2({
                 Bucket: this._settings.bucket,
                 Prefix: this._settings.bucketPrefix,
-                StartAfter: `${this._settings.bucketPrefix || ""}${from || ""}`,
+                ...(continuationToken === undefined
+                    ? { StartAfter: `${this._settings.bucketPrefix || ""}${from || ""}` }
+                    : { ContinuationToken: continuationToken }),
                 ...(limit ? { MaxKeys: limit } : {}),
             })
         );
-        if (!objects.Contents) return [];
-        return objects.Contents.filter((e) => e.Key?.startsWith(this._settings.bucketPrefix)).map((e) =>
-            e.Key?.substring(this._settings.bucketPrefix.length)
-        ) as string[];
+    }
+
+    private getFileKeys(objects: ListObjectsV2CommandOutput): string[] {
+        const prefix = this._settings.bucketPrefix;
+        const keys: string[] = [];
+        for (const object of objects.Contents ?? []) {
+            const key = object.Key;
+            if (key?.startsWith(prefix)) keys.push(key.substring(prefix.length));
+        }
+        return keys;
     }
 
     async deleteFiles(keys: string[]): Promise<boolean> {

@@ -153,6 +153,34 @@ describe.each([false, true])("NFC Journal transport with encryption and obfuscat
             await sendAndReceive();
             expect((await target.info()).update_seq).toBe(beforeRestart);
 
+            // Recreate an old sender checkpoint beyond an unsent revision and an old
+            // receiver whose window excludes the new upload. Neither history is reset.
+            const missedPath = "Cafe\u0301/late.md" as FilePathWithPrefix;
+            const missedId = await path.path2id(missedPath);
+            const missed = await source.put({ ...metadata, _id: missedId, path: missedPath });
+            const advanced = (await source.info()).update_seq;
+            const previous = await sender.client.updateCheckPointInfo((info) => ({ ...info, lastLocalSeq: advanced }));
+            const future = Date.now() + 2 * 60 * 60 * 1000;
+            await receiver.client.updateCheckPointInfo((info) => ({
+                ...info,
+                lastListingStartedAt: future,
+                receivedFiles: new Set([...info.receivedFiles, `${future}-docs.jsonl.gz`]),
+            }));
+
+            expect(await sender.rescanJournal(settings, "send")).toBe("completed");
+            const rescanned = await sender.client.getCheckpointInfo();
+            expect(rescanned.sentIDs).toEqual(new Set([...previous.sentIDs, `${missedId}-${missed.rev}`]));
+            expect(rescanned.sentFiles.size).toBe(previous.sentFiles.size + 1);
+            expect(await receiver.replicateAllFromServer(settings)).toBe(true);
+            await expect(target.get(missedId)).rejects.toMatchObject({ status: 404 });
+            expect(await receiver.rescanJournal(settings, "receive")).toBe("completed");
+            expect(await target.get(missedId)).toMatchObject({
+                _rev: missed.rev,
+                path: missedPath,
+                children: [firstChunk._id],
+            });
+            expect((await target.get<EntryLeaf>(firstChunk._id)).data).toBe(firstChunk.data);
+
             const renamedPath = "Cafe\u0301/renamed.md" as FilePathWithPrefix;
             const renamedID = await path.path2id(renamedPath);
             const renamed = { ...metadata, _id: renamedID, path: renamedPath, children: [secondChunk._id], mtime: 4 };

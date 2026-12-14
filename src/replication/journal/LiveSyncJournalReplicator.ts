@@ -23,7 +23,14 @@ import { MinioStorageAdapter } from "./objectstore/MinioStorageAdapter.ts";
 
 import { LiveSyncAbstractReplicator, type RemoteDBStatus } from "@lib/replication/LiveSyncAbstractReplicator.ts";
 import { ensureRemoteIsCompatible, type ENSURE_DB_RESULT } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
-import type { CheckPointInfo, StoppedJournal } from "./JournalSyncTypes.ts";
+import type {
+    CheckPointInfo,
+    JournalHistoryScope,
+    JournalMaintenanceResult,
+    JournalRescanDirection,
+    JournalRescanResult,
+    StoppedJournal,
+} from "./JournalSyncTypes.ts";
 import type { SimpleStore } from "@lib/common/utils.ts";
 
 import { getEffectiveTweakValues } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
@@ -88,6 +95,7 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
     private hasEnteredReplication = false;
     /** Transfers whose settlement must be observed by an admitted Stop request. */
     private activeJournalTransfers?: Set<Promise<boolean>>;
+    private journalMaintenanceActive = false;
     /** Shared settlement for repeated Stop requests at the same boundary. */
     private journalTransferStopSettlement?: Promise<void>;
     /** Monotonic fence which prevents a preflight crossing a later Stop boundary. */
@@ -266,7 +274,12 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
      * The client owns transfer mechanics, while this Replicator owns the
      * settlement required by its active-transfer cancellation contract.
      */
-    private runJournalTransfer(run: (stopGeneration: number) => Promise<boolean>): Promise<boolean> {
+    private runJournalTransfer(run: (stopGeneration: number) => Promise<boolean>, exclusive = false): Promise<boolean> {
+        if (this.journalMaintenanceActive) return Promise.resolve(false);
+        if (exclusive && (this.isJournalTransferActive() || this.journalTransferStopSettlement)) {
+            return Promise.resolve(false);
+        }
+        this.journalMaintenanceActive = exclusive;
         const stopGeneration = this.journalTransferStopGeneration;
         let resolveTask!: (value: boolean | PromiseLike<boolean>) => void;
         let rejectTask!: (reason?: unknown) => void;
@@ -276,7 +289,10 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
         });
         const activeTransfers = (this.activeJournalTransfers ??= new Set());
         activeTransfers.add(task);
-        const release = () => activeTransfers.delete(task);
+        const release = () => {
+            activeTransfers.delete(task);
+            if (exclusive) this.journalMaintenanceActive = false;
+        };
         void task.then(release, release);
 
         // Register settlement before starting setup: a synchronous client hook
@@ -376,7 +392,8 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
         setting: RemoteDBSettings,
         showingNotice: boolean | undefined,
         transfer: (client: JournalSyncCore) => Promise<boolean>,
-        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder
+        recordCompatibilityDecision?: CentralCompatibilityDecisionRecorder,
+        rescan = false
     ): Promise<boolean> {
         return await this.runJournalTransfer(async (stopGeneration) => {
             const client = this.setupJournalSyncClient(setting);
@@ -400,7 +417,7 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
             } finally {
                 client.resetAllCaches();
             }
-        });
+        }, rescan);
     }
 
     /** Capture only the compatibility decision made by this exact borrowed client. */
@@ -419,6 +436,59 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
         } catch (error) {
             return replicationFailed(error, centralCompatibilityRecoveryHint(decision));
         }
+    }
+
+    /** A history change must not overlap an admitted transfer, including its connectivity checks. */
+    isJournalTransferActive(): boolean {
+        return !!this.activeJournalTransfers?.size;
+    }
+
+    /** Reserve the current checkpoint for a host history change. A busy request does not run. */
+    runJournalMaintenance(operation: () => Promise<void>): Promise<boolean> {
+        return this.runJournalTransfer(async () => {
+            await operation();
+            return true;
+        }, true);
+    }
+
+    /** Reset local history for this connection. No remote preflight or transfer is needed. */
+    async resetJournalHistory(
+        setting: RemoteDBSettings,
+        scope: JournalHistoryScope
+    ): Promise<JournalMaintenanceResult> {
+        try {
+            const completed = await this.runJournalMaintenance(() =>
+                this.setupJournalSyncClient(setting).resetJournalHistory(scope)
+            );
+            return completed ? "completed" : "busy";
+        } catch (error) {
+            Logger(error, LOG_LEVEL_VERBOSE);
+            return "failed";
+        }
+    }
+
+    /** Scan all retained keys or all local changes, preserving transfer history in both directions. */
+    async rescanJournal(
+        setting: RemoteDBSettings,
+        direction: JournalRescanDirection,
+        showingNotice = true
+    ): Promise<JournalRescanResult> {
+        if (this.isJournalTransferActive() || this.journalTransferStopSettlement) return "busy";
+        const generation = this.journalTransferStopGeneration;
+        let completed = false;
+        try {
+            completed = await this.runDirectionalReplication(
+                setting,
+                showingNotice,
+                (client) => client.rescanJournal(direction, showingNotice),
+                undefined,
+                true
+            );
+        } catch (error) {
+            Logger(error, LOG_LEVEL_VERBOSE);
+        }
+        if (generation !== this.journalTransferStopGeneration) return "stopped";
+        return completed ? "completed" : "failed";
     }
 
     async replicateAllToServer(setting: RemoteDBSettings, showingNotice?: boolean) {

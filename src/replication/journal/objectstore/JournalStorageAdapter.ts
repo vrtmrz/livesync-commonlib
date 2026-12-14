@@ -27,6 +27,7 @@ export interface IJournalStorage {
     download(key: string, ignoreCache?: boolean): Promise<Uint8Array | false>;
     downloadWithResult(key: string, ignoreCache?: boolean): Promise<JournalStorageReadResult<Uint8Array>>;
     listFiles(from: string, limit?: number): Promise<string[]>;
+    listFilePages?(from: string): AsyncIterable<string[]>;
     deleteFiles(keys: string[]): Promise<boolean>;
     isAvailable(): Promise<boolean>;
     getUsage(): Promise<false | RemoteDBStatus>;

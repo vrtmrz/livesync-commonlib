@@ -1,5 +1,7 @@
 export type CheckPointInfo = {
     lastLocalSeq: number | string;
+    /** Local time immediately before listing, saved only after successful receipt. */
+    lastListingStartedAt?: number;
     journalEpoch: string;
     knownIDs: Set<string>;
     sentIDs: Set<string>;
@@ -14,6 +16,11 @@ export const CheckPointInfoDefault: CheckPointInfo = {
     receivedFiles: new Set<string>(),
     sentFiles: new Set<string>(),
 };
+
+export type JournalRescanDirection = "send" | "receive";
+export type JournalHistoryScope = JournalRescanDirection | "both";
+export type JournalMaintenanceResult = "completed" | "busy" | "stopped" | "failed";
+export type JournalRescanResult = JournalMaintenanceResult;
 
 /** Processing stages at which one identified Journal can stop receipt. */
 export type JournalReceiveFailureStage =
