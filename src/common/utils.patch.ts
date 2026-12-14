@@ -176,8 +176,14 @@ export function mergeObject(
                 //if type is not match, replace completely.
                 setOwnProperty(ret, key, v);
             } else {
-                if (typeof v == "object" && typeof value == "object" && !Array.isArray(v) && !Array.isArray(value)) {
-                    // TODO: Null handling
+                if (
+                    v !== null &&
+                    value !== null &&
+                    typeof v == "object" &&
+                    typeof value == "object" &&
+                    !Array.isArray(v) &&
+                    !Array.isArray(value)
+                ) {
                     setOwnProperty(
                         ret,
                         key,

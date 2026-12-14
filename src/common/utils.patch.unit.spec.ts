@@ -163,4 +163,18 @@ describe("JSON object patches", () => {
         assertIntrinsicsUnchanged();
         expect(result).toEqual(target);
     });
+
+    it.each([
+        [null, [{ id: "queued" }]],
+        [null, { queued: true }],
+        [[{ id: "queued" }], null],
+        [{ queued: true }, null],
+        [null, null],
+    ])("replaces null and object values without recursing (%#)", (left, right) => {
+        const result = mergeObject(
+            { autoArchiveQueue: left },
+            { autoArchiveQueue: right }
+        ) as { autoArchiveQueue: unknown };
+        expect(result.autoArchiveQueue).toEqual(right);
+    });
 });
