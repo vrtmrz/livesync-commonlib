@@ -22,6 +22,7 @@ import type {
     FileReflectionProvenanceRecord,
 } from "@lib/interfaces/FileReflectionProvenance";
 import type { LogFunction } from "@lib/services/lib/logUtils";
+import type { FileStatusStore } from "@lib/serviceFeatures/offlineScanner/fileStatus";
 
 /** Services captured when the host constructs its file-handler facade. */
 export interface ServiceFileHandlerDependencies {
@@ -56,6 +57,14 @@ export interface ServiceFileHandlerDependencies {
      * waiting for readiness.
      */
     fileReflectionProvenance?: FileReflectionProvenance;
+    /**
+     * Key-value store holding the offline scanner's last-seen records.
+     *
+     * This is optional. When supplied, a completed deletion or move forgets the
+     * record of the path which no longer holds the file, so a later scan restores
+     * a file which another device brings back instead of treating it as deleted.
+     */
+    keyValueDB?: FileStatusStore;
 }
 
 /** Exact storage bytes and the provenance observed alongside them. */
@@ -162,6 +171,8 @@ export interface FileHandlerContext {
     readonly vault: VaultService;
     /** Optional device-local record store captured at construction. */
     readonly provenance?: FileReflectionProvenance;
+    /** Optional store of the offline scanner's last-seen records captured at construction. */
+    readonly lastSeenStore?: FileStatusStore;
     /** Per-instance mutable hashes and deferred hooks. */
     readonly state: FileHandlerState;
     /** Public methods and getters resolved dynamically at use time. */
@@ -186,6 +197,7 @@ export function createFileHandlerContext(
         setting: services.setting,
         vault: services.vault,
         provenance: services.fileReflectionProvenance,
+        lastSeenStore: services.keyValueDB,
         host,
         state: { contentHashes: new WeakMap(), deferredConflictChecks: new Map() },
     };

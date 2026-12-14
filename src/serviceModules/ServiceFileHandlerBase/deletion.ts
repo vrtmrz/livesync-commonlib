@@ -4,6 +4,7 @@ import { withFileEventPaths, queueConflictCheckFor } from "./locking";
 import { infoToStub } from "./storage";
 import { deleteProvenance, getProvenance, findUniqueContentRevision } from "./provenance";
 import { applyDatabaseEntryToStorage, IncompleteFileReflectionError } from "./reflection";
+import { forgetLastSeen, isScannedPath } from "./lastSeen";
 
 import { LOG_LEVEL_INFO, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
@@ -27,7 +28,31 @@ export async function deleteFileFromDB(
     ctx: FileHandlerContext,
     info: UXFileInfoStub | UXInternalFileInfoStub | FilePath
 ): Promise<boolean> {
-    return await withFileEventPaths(ctx, [getStoragePathFromUXFileInfo(info)], () => deleteFileFromDBCore(ctx, info));
+    return await withFileEventPaths(ctx, [getStoragePathFromUXFileInfo(info)], async () =>
+        forgetDeletedPath(ctx, info, await deleteFileFromDBCore(ctx, info))
+    );
+}
+
+/**
+ * Forget the last-seen record of an ordinary path once its storage deletion is accepted.
+ * @param ctx - The captured services, per-instance state, and dynamic host seams.
+ * @param info - The supplied file observation or path.
+ * @param accepted - The result of the deletion.
+ * @returns The deletion result, unchanged.
+ * @remarks The caller holds the document lock. A stale record could otherwise turn a later restoration by another
+ * device into an apparent offline deletion.
+ */
+async function forgetDeletedPath(
+    ctx: FileHandlerContext,
+    info: UXFileInfoStub | UXInternalFileInfoStub | FilePath,
+    accepted: boolean
+): Promise<boolean> {
+    // A namespaced path names a file of another feature. Its storage path, without the prefix, can be an ordinary
+    // path whose record belongs to a different file.
+    if (accepted && (typeof info === "string" ? isScannedPath(info) : !info.isInternal)) {
+        await forgetLastSeen(ctx, [getStoragePathFromUXFileInfo(info)]);
+    }
+    return accepted;
 }
 
 /**
@@ -45,8 +70,8 @@ export async function deleteFileFromDBIfPresent(
     // Database lookups accept ordinary observations or namespaced paths, not statless internal stubs.
     const target = typeof info !== "string" && info.isInternal ? getDatabasePathFromUXFileInfo(info) : info;
     const entry = await ctx.host.db().fetchEntryMeta(target, undefined, true);
-    if (!entry || entry.deleted || entry._deleted) return true;
-    return await deleteFileFromDBCore(ctx, info);
+    if (!entry || entry.deleted || entry._deleted) return await forgetDeletedPath(ctx, info, true);
+    return await forgetDeletedPath(ctx, info, await deleteFileFromDBCore(ctx, info));
 }
 
 /**

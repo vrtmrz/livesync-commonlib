@@ -7,6 +7,7 @@ import type { LogFunction } from "@lib/services/lib/logUtils";
 import { ScanInterruptedError, type ScanFileOperations } from "./database";
 import {
     captureFileStatus,
+    noteForgottenDuringScan,
     forgetFileMTime,
     getFileMTimeFromMap,
     rememberFileMTime,
@@ -108,6 +109,8 @@ export function resolveFilePairAction(state: FilePairState, options: FullScanOpt
 
 /**
  * Process a single file pair based on the determined action from the file pair state and scan options.
+ * @remarks The pair holds what the caller observed earlier. A path which ordinary file handling empties while the
+ * pair is processed, for example because reflecting the current revision deletes the file, is not recorded again.
  */
 export async function processFilePair(
     host: NecessaryServices<"setting" | "vault" | "path" | "keyValueDB", "storageAccess" | "fileHandler">,
@@ -115,11 +118,13 @@ export async function processFilePair(
     pair: FilePair,
     options: FullScanOptions
 ): Promise<FilePairProcessResult> {
-    return await processFilePairWithContext(host, pair, {
-        options,
-        fileStatus: captureFileStatus(host.services.keyValueDB),
-        log,
-    });
+    const fileStatus = captureFileStatus(host.services.keyValueDB);
+    const endNote = noteForgottenDuringScan(fileStatus);
+    try {
+        return await processFilePairWithContext(host, pair, { options, fileStatus, log });
+    } finally {
+        endNote();
+    }
 }
 
 /**

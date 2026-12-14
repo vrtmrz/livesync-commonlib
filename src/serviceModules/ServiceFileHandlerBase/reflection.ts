@@ -21,6 +21,7 @@ import {
     setProvenance,
 } from "./provenance";
 import { preserveUnsyncedStorageAsConflict, preserveUnobservedFilename, recheckIncomingStorage } from "./protection";
+import { forgetLastSeen } from "./lastSeen";
 
 import type { LoadedEntry, ObsidianLiveSyncSettings } from "@lib/common/types";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
@@ -283,6 +284,8 @@ export async function applyDatabaseEntryToStorage(
     if (!existOnDB && !existDoc) {
         ctx.host.log(`File ${path} seems to be deleted, but already not on storage`, LOG_LEVEL_VERBOSE);
         await deleteProvenance(ctx, path);
+        // The file can have left storage without its record, for example while the application was not running.
+        await forgetLastSeen(ctx, [path]);
         return FILE_REFLECTION_COMPLETED;
     }
     if (!existOnDB && existDoc) {
@@ -561,13 +564,17 @@ async function applyIncomingDeletion(
         return FILE_REFLECTION_CANCELLED;
     }
     await ctx.host.storage().deleteVaultItem(path);
+    // The deletion removed one file, which earlier observations can have recorded under any of these spellings.
+    const removedPaths = [observedPath, existDoc.path, path];
     const clearedKeys = new Set<FilePathWithPrefix>();
-    for (const candidate of [observedPath, existDoc.path, path]) {
+    for (const candidate of removedPaths) {
         const key = getProvenancePath(ctx, candidate);
         if (clearedKeys.has(key)) continue;
         clearedKeys.add(key);
         await deleteProvenance(ctx, candidate);
     }
+    // A record left for the deleted file would make a later restoration look like a local deletion.
+    await forgetLastSeen(ctx, removedPaths);
     return FILE_REFLECTION_COMPLETED;
 }
 
