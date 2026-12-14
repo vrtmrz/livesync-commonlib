@@ -1,5 +1,21 @@
 # Updates
 
+## Unreleased
+
+### Fixed
+
+- Interrupted Journal uploads resume without skipping the unsent part of a
+  batch. [#247](https://github.com/vrtmrz/livesync-commonlib/issues/247)
+- Journal receipt checks all listing pages and looks back one hour for
+  uploads that became visible out of order. Hosts can also
+  [rescan local changes or remote Journals](docs/journal-receive-recovery.md#rescan-local-changes-or-remote-journals-unreleased)
+  without clearing transfer history. [#248](https://github.com/vrtmrz/livesync-commonlib/issues/248)
+
+### Improved
+
+- Hosts can [reset local Journal history](docs/journal-receive-recovery.md#reset-local-journal-history)
+  for sending, receiving, or both without accessing the bucket.
+
 ## 0.10.0
 
 13th December, 2026

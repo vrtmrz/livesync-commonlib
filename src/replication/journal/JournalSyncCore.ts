@@ -29,7 +29,9 @@ import { wrappedDeflate, wrappedInflate } from "@lib/pouchdb/compress.ts";
 import {
     type CheckPointInfo,
     CheckPointInfoDefault,
+    type JournalHistoryScope,
     type JournalReceiveFailureStage,
+    type JournalRescanDirection,
     type StoppedJournal,
 } from "./JournalSyncTypes.ts";
 import type { LiveSyncJournalReplicatorEnv } from "./LiveSyncJournalReplicatorEnv.ts";
@@ -58,6 +60,7 @@ import {
 import { assertDatabasePathIdentity } from "@lib/pouchdb/pathIdentityCompatibility.ts";
 
 import { decodeJournalRecords, serializeDoc, type ProcessingEntry } from "./journalRecords.ts";
+import { journalFilePages, journalListingCursor } from "./journalListing.ts";
 import { JournalReceiveFailure, isJournalReceiveFailure } from "./JournalReceiveFailure.ts";
 import {
     partitionJournalDocuments,
@@ -87,6 +90,21 @@ function isJournalKey(key: string): boolean {
     return !key.startsWith("_");
 }
 
+function clearJournalHistory(info: CheckPointInfo, scope: JournalHistoryScope): CheckPointInfo {
+    const cleared = { ...info };
+    if (scope === "send" || scope === "both") {
+        cleared.lastLocalSeq = 0;
+        cleared.sentIDs = new Set();
+        cleared.sentFiles = new Set();
+    }
+    if (scope === "receive" || scope === "both") {
+        cleared.lastListingStartedAt = undefined;
+        cleared.knownIDs = new Set();
+        cleared.receivedFiles = new Set();
+    }
+    return cleared;
+}
+
 export class JournalSyncCore {
     _settings: BucketSyncSetting;
     storage: IJournalStorage;
@@ -109,6 +127,7 @@ export class JournalSyncCore {
     private receiveTask?: Promise<boolean>;
     private stoppedJournal?: StoppedJournalState;
     private checkpointGeneration = 0;
+    private readonly sendJournalTaskKey = Symbol("send_journal_stream");
 
     private receiveConfiguration(): string {
         return JSON.stringify([
@@ -331,13 +350,14 @@ export class JournalSyncCore {
     }
 
     async resetCheckpointInfo() {
-        await this.updateCheckPointInfo(() => ({
-            ...CheckPointInfoDefault,
-            knownIDs: new Set<string>(),
-            sentIDs: new Set<string>(),
-            receivedFiles: new Set<string>(),
-            sentFiles: new Set<string>(),
-        }));
+        await this.updateCheckPointInfo(() => clearJournalHistory(CheckPointInfoDefault, "both"));
+    }
+
+    /** Clear local transfer records without listing, writing, or deleting bucket objects. */
+    async resetJournalHistory(scope: JournalHistoryScope): Promise<void> {
+        if (scope === "both") return this.resetCheckpointInfo();
+        if (scope !== "send" && scope !== "receive") throw new Error("Unknown Journal history scope");
+        await this.updateCheckPointInfo((info) => clearJournalHistory(info, scope));
     }
 
     private getJournalEpochFromSyncParams(params: SyncParameters): string {
@@ -393,6 +413,7 @@ export class JournalSyncCore {
         await this.updateCheckPointInfo((info) => ({
             ...info,
             journalEpoch,
+            lastListingStartedAt: undefined,
             knownIDs: new Set<string>(),
             sentIDs: new Set<string>(),
             receivedFiles: new Set<string>(),
@@ -404,9 +425,14 @@ export class JournalSyncCore {
         return await this.storage.isAvailable();
     }
 
-    async resetBucket(): Promise<boolean> {
+    async resetBucket({ clearLocalHistoryFirst = false } = {}): Promise<boolean> {
         this.resetAllCaches();
         try {
+            // Fresh Start Wipe drops transfer records before deletion. Only a completed
+            // wipe can retire the epoch. Ordinary bucket resets still clear on success.
+            if (clearLocalHistoryFirst) {
+                await this.updateCheckPointInfo((info) => clearJournalHistory(info, "both"));
+            }
             // Retain identity and decryption evidence until every Journal has been deleted.
             const skippedFiles: string[] = [];
             let from = "";
@@ -536,12 +562,12 @@ export class JournalSyncCore {
 
     async _createJournalPack(override?: number | string) {
         const checkPointInfo = await this.getCheckpointInfo();
-        const from = override || checkPointInfo.lastLocalSeq;
+        const from = override ?? checkPointInfo.lastLocalSeq;
         Logger(`Journal reading from seq:${from}`, LOG_LEVEL_VERBOSE);
         let knownKeyCount = 0;
         const allChangesTask = this.db.changes({
             live: false,
-            since: override || from,
+            since: from,
             conflicts: true,
             limit: this.batchSize,
             return_docs: true,
@@ -559,30 +585,47 @@ export class JournalSyncCore {
         if (allChanges.results.length == 0) {
             return { changes: [], hasNext: false, packLastSeq: allChanges.last_seq };
         }
+        const requested = allChanges.results.flatMap((entry) =>
+            entry.changes.map((change) => ({ id: entry.id, rev: change.rev }))
+        );
         const bd = await this.db.bulkGet({
-            docs: allChanges.results.map((e) => e.changes.map((change) => ({ id: e.id, rev: change.rev }))).flat(),
+            docs: requested,
             revs: true,
         });
         const packLastSeq = allChanges.last_seq;
         const dbInfo = await this.db.info();
         const hasNext = packLastSeq < dbInfo.update_seq;
-        const docs = bd.results.map((e) => e.docs).flat();
+        const outstandingRevisions = new Set(requested.map(({ id, rev }) => `${id}\u0000${rev}`));
+        const docs: EntryDoc[] = [];
+        for (const result of bd.results) {
+            for (const revision of result.docs) {
+                if (!("ok" in revision)) {
+                    throw new Error("Could not retrieve every changed local Journal revision");
+                }
+                const doc = revision.ok as EntryDoc;
+                const revisionKey = `${doc._id}\u0000${doc._rev}`;
+                if (!outstandingRevisions.delete(revisionKey)) {
+                    throw new Error("bulkGet returned an unexpected local Journal revision");
+                }
+                docs.push(doc);
+            }
+        }
+        if (outstandingRevisions.size > 0) {
+            throw new Error("bulkGet did not return every changed local Journal revision");
+        }
 
-        const docChanges = docs
-            .filter((e) => "ok" in e)
-            .map((e) => e.ok as EntryDoc)
-            .filter((doc) => {
-                const key = this.getDocKey(doc);
-                if (this._currentCheckPointInfo.knownIDs.has(key)) {
-                    knownKeyCount++;
-                    return false;
-                }
-                if (this._currentCheckPointInfo.sentIDs.has(key)) {
-                    knownKeyCount++;
-                    return false;
-                }
-                return true;
-            });
+        const docChanges = docs.filter((doc) => {
+            const key = this.getDocKey(doc);
+            if (this._currentCheckPointInfo.knownIDs.has(key)) {
+                knownKeyCount++;
+                return false;
+            }
+            if (this._currentCheckPointInfo.sentIDs.has(key)) {
+                knownKeyCount++;
+                return false;
+            }
+            return true;
+        });
         Logger(
             `Checked ${allChanges.results.length} changed entries, selected ${docChanges.length} docs (${knownKeyCount} keys already known)`,
             LOG_LEVEL_DEBUG
@@ -590,27 +633,31 @@ export class JournalSyncCore {
         return { changes: docChanges, hasNext, packLastSeq };
     }
 
-    private _createSendReadableStream(startSeq: number, logLevel: LOG_LEVEL, MSG_KEY: string) {
-        let currentLastSeq = startSeq;
+    private _createSendReadableStream(
+        startSeq: number,
+        logLevel: LOG_LEVEL,
+        MSG_KEY: string,
+        onRead: (lastSeq: number | string) => void
+    ) {
+        let currentLastSeq: number | string = startSeq;
         return new ReadableStream({
             pull: async (controller) => {
-                while (true) {
-                    if (this.requestedStop) {
-                        Logger("Packing Journal : Stop requested", logLevel, MSG_KEY);
-                        controller.close();
-                        return;
-                    }
-                    const { changes, hasNext, packLastSeq } = await this._createJournalPack(currentLastSeq);
-                    currentLastSeq = packLastSeq as number;
-                    if (changes.length > 0) {
-                        controller.enqueue({ changes, packLastSeq });
-                        return;
-                    }
-                    if (!hasNext) {
-                        controller.close();
-                        return;
-                    }
+                if (this.requestedStop) {
+                    Logger("Packing Journal : Stop requested", logLevel, MSG_KEY);
+                    controller.close();
+                    return;
                 }
+                const { changes, hasNext, packLastSeq } = await this._createJournalPack(currentLastSeq);
+                currentLastSeq = packLastSeq;
+                onRead(packLastSeq);
+                if (this.requestedStop) {
+                    Logger("Packing Journal : Stop requested", logLevel, MSG_KEY);
+                    controller.close();
+                    return;
+                }
+                // Empty batches carry confirmed positions through known-only changes pages.
+                controller.enqueue({ changes, packLastSeq });
+                if (!hasNext) controller.close();
             },
         });
     }
@@ -627,15 +674,15 @@ export class JournalSyncCore {
         let outBuf: Uint8Array[] = [];
         let binarySize = 0;
         let batchSentIDs: string[] = [];
-        let lastProcessedSeq = startSeq;
+        let lastProcessedSeq: number | string = startSeq;
 
         return new TransformStream({
             transform: async (chunk, controller) => {
-                lastProcessedSeq = chunk.packLastSeq as number;
-                const currentSeq = lastProcessedSeq - startSeq;
+                const currentSeq = Number(chunk.packLastSeq) - startSeq;
                 Logger(`Packing Journal: ${currentSeq} / ${seqToProcess}`, logLevel, MSG_KEY);
 
-                for (const row of chunk.changes) {
+                for (let rowIndex = 0; rowIndex < chunk.changes.length; rowIndex++) {
+                    const row = chunk.changes[rowIndex];
                     const serialized = serializeDoc(row);
                     batchSentIDs.push(this.getDocKey(row));
                     binarySize += serialized.length;
@@ -645,12 +692,15 @@ export class JournalSyncCore {
                     if (outBuf.length > maxOutBufLength || binarySize > maxBinarySize) {
                         const sendBuf = concatUInt8Array(outBuf);
                         const bin = await wrappedDeflate(sendBuf, { consume: true, level: 8 });
-                        controller.enqueue({ bin, packLastSeq: chunk.packLastSeq, sentIDs: [...batchSentIDs] });
+                        const packLastSeq =
+                            rowIndex === chunk.changes.length - 1 ? chunk.packLastSeq : lastProcessedSeq;
+                        controller.enqueue({ bin, packLastSeq, sentIDs: [...batchSentIDs] });
                         outBuf = [];
                         binarySize = 0;
                         batchSentIDs = [];
                     }
                 }
+                lastProcessedSeq = chunk.packLastSeq;
             },
             flush: async (controller) => {
                 if (outBuf.length > 0) {
@@ -675,7 +725,13 @@ export class JournalSyncCore {
                 const filename = `${sendTimeStamp}-docs.jsonl.gz`;
                 const mime = "application/octet-stream";
 
+                if (this.requestedStop) {
+                    throw new Error("Journal send stopped before encryption");
+                }
                 const encryptedBin = await this.encryptForUpload(filename, chunk.bin, this.currentSettings);
+                if (this.requestedStop) {
+                    throw new Error("Journal send stopped before upload");
+                }
 
                 const ret = await this.storage.upload(filename, encryptedBin, mime);
                 if (!ret) {
@@ -693,8 +749,8 @@ export class JournalSyncCore {
                 await this.updateCheckPointInfo((info) => ({
                     ...info,
                     lastLocalSeq: chunk.packLastSeq,
-                    sentIDs: setAllItems(info.sentIDs, chunk.sentIDs),
-                    sentFiles: info.sentFiles.add(filename),
+                    sentIDs: setAllItems(new Set(info.sentIDs), chunk.sentIDs),
+                    sentFiles: setAllItems(new Set(info.sentFiles), [filename]),
                 }));
 
                 Logger(`Uploading journal: ${sentFilesCount} / ...`, logLevel, MSG_KEY);
@@ -703,27 +759,54 @@ export class JournalSyncCore {
     }
 
     async sendLocalJournal(showMessage = false) {
-        await assertDatabasePathIdentity(this.db, this.currentSettings);
-        this.updateInfo({ syncStatus: "JOURNAL_SEND" });
-        return await shareRunningResult("send_journal_stream", async () => {
+        return await shareRunningResult(this.sendJournalTaskKey, async () => {
             this.requestedStop = false;
+            this.updateInfo({ syncStatus: "JOURNAL_SEND" });
             const logLevel = showMessage ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO;
             const MSG_KEY = "pack_journal";
 
+            await assertDatabasePathIdentity(this.db, this.currentSettings);
+            if (this.requestedStop) {
+                this.updateInfo({ syncStatus: "CLOSED" });
+                return false;
+            }
             const max = (await this.db.info()).update_seq as number;
+            if (this.requestedStop) {
+                this.updateInfo({ syncStatus: "CLOSED" });
+                return false;
+            }
             const checkPointInfo = await this.getCheckpointInfo();
+            if (this.requestedStop) {
+                this.updateInfo({ syncStatus: "CLOSED" });
+                return false;
+            }
             const startSeq = checkPointInfo.lastLocalSeq as number;
             const seqToProcess = max - startSeq;
+            let lastReadSeq: number | string = startSeq;
 
             Logger(`Packing Journal: Start sending`, logLevel, MSG_KEY);
 
             const stats = { packedDocs: 0, uploadedFiles: 0 };
-            const readable = this._createSendReadableStream(startSeq, logLevel, MSG_KEY);
+            const readable = this._createSendReadableStream(startSeq, logLevel, MSG_KEY, (seq) => {
+                lastReadSeq = seq;
+            });
             const transform = this._createSendCompressTransformStream(startSeq, seqToProcess, logLevel, MSG_KEY, stats);
             const writable = this._createSendUploadWritableStream(max, logLevel, `${MSG_KEY}_upload`, stats);
 
             try {
                 await readable.pipeThrough(transform).pipeTo(writable);
+                if (this.requestedStop) {
+                    this.updateInfo({ syncStatus: "CLOSED" });
+                    return false;
+                }
+                const checkpoint = await this.getCheckpointInfo();
+                if (checkpoint.lastLocalSeq !== lastReadSeq) {
+                    await this.updateCheckPointInfo((info) => ({ ...info, lastLocalSeq: lastReadSeq }));
+                }
+                if (this.requestedStop) {
+                    this.updateInfo({ syncStatus: "CLOSED" });
+                    return false;
+                }
                 if (seqToProcess != 0) {
                     Logger(
                         `Packing Journal: Finished. Processed ${stats.packedDocs} doc(s) into ${stats.uploadedFiles} chunk(s)`,
@@ -745,7 +828,7 @@ export class JournalSyncCore {
             } catch (ex) {
                 Logger(`Packing Journal Error`, logLevel);
                 Logger(ex, LOG_LEVEL_VERBOSE);
-                this.updateInfo({ syncStatus: "ERRORED" });
+                this.updateInfo({ syncStatus: this.requestedStop ? "CLOSED" : "ERRORED" });
                 return false;
             }
         });
@@ -755,13 +838,18 @@ export class JournalSyncCore {
         return (await this.storage.listFiles("", 1)).some(isJournalKey);
     }
 
-    async _getRemoteJournals() {
-        const checkPointInfo = await this.getCheckpointInfo();
-        const StartAfter = [...checkPointInfo.receivedFiles.keys()].sort((a, b) =>
-            b.localeCompare(a, undefined, { numeric: true })
-        )[0];
-        const files = (await this.storage.listFiles(StartAfter)).filter(isJournalKey);
-        if (!files) return [];
+    async _getRemoteJournals(snapshot?: CheckPointInfo) {
+        const checkpoint = snapshot ?? (await this.getCheckpointInfo());
+        const files: string[] = [];
+        if (this.requestedStop) return files;
+        for await (const page of journalFilePages(this.storage, journalListingCursor(checkpoint))) {
+            if (this.requestedStop) break;
+            for (const key of page) {
+                if (isJournalKey(key) && !checkpoint.receivedFiles.has(key)) {
+                    files.push(key);
+                }
+            }
+        }
         return files.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     }
 
@@ -972,11 +1060,11 @@ export class JournalSyncCore {
         return this.receiveTask ?? this.startReceive(showMessage);
     }
 
-    private startReceive(showMessage: boolean, stopped?: StoppedJournalState): Promise<boolean> {
+    private startReceive(showMessage: boolean, stopped?: StoppedJournalState, fromBeginning = false): Promise<boolean> {
         this.stoppedJournal = undefined;
         this.requestedStop = false;
         const task = Promise.resolve()
-            .then(() => this.performReceive(showMessage, stopped))
+            .then(() => this.performReceive(showMessage, stopped, fromBeginning))
             .finally(() => {
                 if (this.receiveTask === task) this.receiveTask = undefined;
             });
@@ -1025,30 +1113,32 @@ export class JournalSyncCore {
         }
     }
 
-    private async receiveJournalFiles(files: string[], logLevel: LOG_LEVEL): Promise<boolean> {
-        if (this.requestedStop) {
-            this.updateInfo({ syncStatus: "CLOSED" });
-            return false;
-        }
+    private async receiveJournalFiles(files: string[], logLevel: LOG_LEVEL): Promise<void> {
+        if (this.requestedStop) return;
         if (files.length === 0) {
             Logger("Receiving Journal: No journals needs to be downloaded", logLevel, "receivejournal");
-            this.updateInfo({ syncStatus: "COMPLETED" });
-            return true;
+            return;
         }
         const readable = this._createReceiveReadableStream(files);
         const transform = this._createReceiveTransformStream(logLevel);
         const writable = this._createReceiveWritableStream();
         await readable.pipeThrough(transform).pipeTo(writable);
-        if (this.requestedStop) {
-            Logger("Receive Journal closed after the active operation", LOG_LEVEL_NOTICE, "receivejournal");
-            this.updateInfo({ syncStatus: "CLOSED" });
-            return false;
-        }
-        this.updateInfo({ syncStatus: "COMPLETED" });
-        return true;
     }
 
-    private async performReceive(showMessage: boolean, stopped?: StoppedJournalState): Promise<boolean> {
+    private async finishReceive(files: string[], logLevel: LOG_LEVEL, lastListingStartedAt: number): Promise<boolean> {
+        await this.receiveJournalFiles(files, logLevel);
+        if (!this.requestedStop) {
+            await this.updateCheckPointInfo((info) => ({ ...info, lastListingStartedAt }));
+        }
+        this.updateInfo({ syncStatus: this.requestedStop ? "CLOSED" : "COMPLETED" });
+        return !this.requestedStop;
+    }
+
+    private async performReceive(
+        showMessage: boolean,
+        stopped: StoppedJournalState | undefined,
+        fromBeginning: boolean
+    ): Promise<boolean> {
         const database = this.db;
         const store = this.store;
         const configuration = this.receiveConfiguration();
@@ -1058,7 +1148,16 @@ export class JournalSyncCore {
         let skippedKey: string | undefined;
         try {
             Logger("Receiving Journal: Getting list of remote journal", logLevel, "receivejournal");
-            let files = await this._getRemoteJournals();
+            // Keep the full scan restartable even if a failed key is outside the usual window.
+            if (this.requestedStop) {
+                this.updateInfo({ syncStatus: "CLOSED" });
+                return false;
+            }
+            const checkpoint = fromBeginning
+                ? await this.updateCheckPointInfo((info) => ({ ...info, lastListingStartedAt: undefined }))
+                : await this.getCheckpointInfo();
+            const lastListingStartedAt = Date.now();
+            let files = await this._getRemoteJournals(checkpoint);
             if (this.requestedStop) {
                 this.updateInfo({ syncStatus: "CLOSED" });
                 return false;
@@ -1078,7 +1177,7 @@ export class JournalSyncCore {
                     "receivejournal"
                 );
             }
-            return await this.receiveJournalFiles(files, logLevel);
+            return await this.finishReceive(files, logLevel, lastListingStartedAt);
         } catch (error) {
             Logger(
                 this.requestedStop
@@ -1095,6 +1194,24 @@ export class JournalSyncCore {
                 Logger("Receiving Journal: explicitly skipped " + skippedKey, LOG_LEVEL_NOTICE, "receivejournal");
             }
         }
+    }
+
+    /** Revisit retained history without clearing the sets that prevent duplicate transfers. */
+    async rescanJournal(direction: JournalRescanDirection, showResult = false): Promise<boolean> {
+        if (this.receiveTask) return false;
+        if (direction === "receive") return await this.startReceive(showResult, undefined, true);
+        if (direction !== "send") return false;
+
+        // Persist the rewind only after receiving successfully. A restart then continues the
+        // scan from the last confirmed batch even if the old position was too far ahead.
+        const database = this.db;
+        const store = this.store;
+        const configuration = this.receiveConfiguration();
+        if (!(await this.receiveRemoteJournal(showResult)) || this.requestedStop) return false;
+        if (database !== this.db || store !== this.store || configuration !== this.receiveConfiguration()) return false;
+        await this.updateCheckPointInfo((info) => ({ ...info, lastLocalSeq: 0 }));
+        if (this.requestedStop) return false;
+        return await this.sendLocalJournal(showResult);
     }
 
     async sync(showResult = false) {

@@ -241,6 +241,103 @@ describe("MinioStorageAdapter physical request activity", () => {
         expect(responseCount.value).toBe(4);
     });
 
+    it("lists prefixed files across continuation pages, including empty pages", async () => {
+        const responses = [
+            {
+                Contents: [{ Key: "test/first" }, { Key: "other/ignored" }],
+                IsTruncated: true,
+                NextContinuationToken: "page-2",
+            },
+            { Contents: [], IsTruncated: true, NextContinuationToken: "page-3" },
+            {
+                Contents: [{ Key: "test/metadata-only" }],
+                IsTruncated: true,
+                NextContinuationToken: "page-4",
+            },
+            { Contents: [{ Key: "test/last" }], IsTruncated: false },
+        ];
+        const listObjectsV2 = vi.fn(() => Promise.resolve(responses.shift() ?? {}));
+        const { adapter, requestCount, responseCount } = createAdapter({ listObjectsV2, send: vi.fn() });
+        const pages: string[][] = [];
+
+        const iterator = adapter.listFilePages?.("resume-from");
+        expect(iterator).toBeDefined();
+        if (!iterator) return;
+        for await (const page of iterator) pages.push(page);
+
+        expect(pages).toEqual([["first"], [], ["metadata-only"], ["last"]]);
+        expect(listObjectsV2.mock.calls).toEqual([
+            [{ Bucket: "bucket", Prefix: "test/", StartAfter: "test/resume-from" }],
+            [{ Bucket: "bucket", Prefix: "test/", ContinuationToken: "page-2" }],
+            [{ Bucket: "bucket", Prefix: "test/", ContinuationToken: "page-3" }],
+            [{ Bucket: "bucket", Prefix: "test/", ContinuationToken: "page-4" }],
+        ]);
+        expect(requestCount.value).toBe(4);
+        expect(responseCount.value).toBe(4);
+    });
+
+    it("fails a truncated listing without a continuation token", async () => {
+        const listObjectsV2 = vi.fn(() => Promise.resolve({ Contents: [{ Key: "test/first" }], IsTruncated: true }));
+        const { adapter } = createAdapter({ listObjectsV2, send: vi.fn() });
+
+        const iterator = adapter.listFilePages?.("");
+        expect(iterator).toBeDefined();
+        if (!iterator) return;
+        const pages: string[][] = [];
+
+        await expect(async () => {
+            for await (const page of iterator) pages.push(page);
+        }).rejects.toThrow(/truncated.*progress/i);
+
+        expect(pages).toEqual([["first"]]);
+        expect(listObjectsV2).toHaveBeenCalledOnce();
+    });
+
+    it("fails a truncated listing when a continuation token repeats", async () => {
+        const listObjectsV2 = vi
+            .fn()
+            .mockResolvedValueOnce({
+                Contents: [{ Key: "test/first" }],
+                IsTruncated: true,
+                NextContinuationToken: "page-2",
+            })
+            .mockResolvedValueOnce({ Contents: [], IsTruncated: true, NextContinuationToken: "page-2" });
+        const { adapter } = createAdapter({ listObjectsV2, send: vi.fn() });
+
+        const iterator = adapter.listFilePages?.("");
+        expect(iterator).toBeDefined();
+        if (!iterator) return;
+        const pages: string[][] = [];
+
+        await expect(async () => {
+            for await (const page of iterator) pages.push(page);
+        }).rejects.toThrow(/truncated.*progress/i);
+
+        expect(pages).toEqual([["first"], []]);
+        expect(listObjectsV2).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps listFiles limited to one request for one-key probes", async () => {
+        const listObjectsV2 = vi.fn(() =>
+            Promise.resolve({
+                Contents: [{ Key: "test/first" }],
+                IsTruncated: true,
+                NextContinuationToken: "unused-next-page",
+            })
+        );
+        const { adapter } = createAdapter({ listObjectsV2, send: vi.fn() });
+
+        await expect(adapter.listFiles("resume-from", 1)).resolves.toEqual(["first"]);
+
+        expect(listObjectsV2).toHaveBeenCalledOnce();
+        expect(listObjectsV2).toHaveBeenCalledWith({
+            Bucket: "bucket",
+            Prefix: "test/",
+            StartAfter: "test/resume-from",
+            MaxKeys: 1,
+        });
+    });
+
     it("tracks the custom request-handler path once at the SDK command boundary", async () => {
         const request = promiseWithResolvers<{ response: HttpResponse }>();
         const handle = vi.fn(() => request.promise);

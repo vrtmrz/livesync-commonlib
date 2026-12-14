@@ -170,6 +170,187 @@ describe("JournalSyncCore receive failure recovery", () => {
         virtualStorage.set(key, await compressJournal(records));
     }
 
+    describe("local Journal history maintenance", () => {
+        beforeEach(() => {
+            checkpoint = {
+                lastLocalSeq: 127,
+                journalEpoch: "current",
+                lastListingStartedAt: 1_790_000_000_000,
+                knownIDs: new Set(["known"]),
+                receivedFiles: new Set(["received"]),
+                sentIDs: new Set(["sent"]),
+                sentFiles: new Set(["uploaded"]),
+            };
+        });
+
+        it.each(["send", "receive", "both"] as const)("clears only %s history in one local write", async (scope) => {
+            const before = cloneCheckpoint(checkpoint);
+            await core.resetJournalHistory(scope);
+            expect(checkpoint).toEqual({
+                ...before,
+                ...(scope === "both" ? { journalEpoch: "" } : {}),
+                ...(scope !== "receive" ? { lastLocalSeq: 0, sentIDs: new Set(), sentFiles: new Set() } : {}),
+                ...(scope !== "send"
+                    ? { lastListingStartedAt: undefined, knownIDs: new Set(), receivedFiles: new Set() }
+                    : {}),
+            });
+            expect(store.set).toHaveBeenCalledOnce();
+            expect(storage.listFiles).not.toHaveBeenCalled();
+            expect(storage.upload).not.toHaveBeenCalled();
+            expect(storage.downloadWithResult).not.toHaveBeenCalled();
+        });
+
+        it("rejects an unknown scope without touching either history", async () => {
+            await expect(core.resetJournalHistory("bad" as never)).rejects.toThrow();
+            expect(store.set).not.toHaveBeenCalled();
+        });
+
+        it("keeps the epoch until a requested Fresh Start Wipe actually finishes", async () => {
+            vi.mocked(storage.listFiles).mockRejectedValueOnce(new Error("offline"));
+            await expect(core.resetBucket({ clearLocalHistoryFirst: true })).resolves.toBe(false);
+            expect(checkpoint).toEqual({ ...CheckPointInfoDefault, journalEpoch: "current" });
+            expect(store.set).toHaveBeenCalledOnce();
+        });
+
+        it("does not begin a Fresh Start Wipe when the local reset fails", async () => {
+            const before = cloneCheckpoint(checkpoint);
+            vi.mocked(store.set).mockRejectedValueOnce(new Error("write failed"));
+            await expect(core.resetBucket({ clearLocalHistoryFirst: true })).resolves.toBe(false);
+            expect(storage.listFiles).not.toHaveBeenCalled();
+            expect(checkpoint).toEqual(before);
+        });
+    });
+
+    describe("Journal listing and rescans", () => {
+        const latest = 1_790_000_000_000;
+        const hour = 3_600_000;
+        const key = (time: number) => `${time}-docs.jsonl.gz`;
+
+        it("finds an earlier Journal published after this device observed its own upload", async () => {
+            checkpoint.sentFiles.add(key(latest));
+            virtualStorage.set(key(latest), new Uint8Array());
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            expect(checkpoint.receivedFiles.has(key(latest))).toBe(true);
+            await putJournal(key(latest - 51), [metadata("late", "1-late", "")]);
+
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            await expect(localDB.get("late")).resolves.toMatchObject({ _rev: "1-late" });
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            expect(downloadCount(storage, key(latest))).toBe(0);
+            expect(downloadCount(storage, key(latest - 51))).toBe(1);
+        });
+
+        it.each([0, 10_000, -10_000])("includes the exact boundary with a listing offset of %i ms", async (offset) => {
+            const start = latest + offset;
+            const boundary = Math.min(start, latest) - hour;
+            checkpoint.receivedFiles.add(key(latest));
+            checkpoint.lastListingStartedAt = start;
+            await putJournal(key(boundary - 1), [metadata("old", "1-old", "")]);
+            await putJournal(key(boundary), [metadata("boundary", "1-boundary", "")]);
+            await putJournal(key(boundary + 1), [metadata("after", "1-after", "")]);
+
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            expect(downloadCount(storage, key(boundary - 1))).toBe(0);
+            expect(downloadCount(storage, key(boundary))).toBe(1);
+            expect(downloadCount(storage, key(boundary + 1))).toBe(1);
+        });
+
+        it("migrates an old checkpoint by listing from the beginning, retaining the start of an empty scan", async () => {
+            checkpoint.receivedFiles.add(key(latest));
+            const now = vi.spyOn(Date, "now").mockReturnValue(latest);
+            vi.mocked(storage.listFiles).mockImplementationOnce(async (from) => {
+                expect(from).toBe("");
+                now.mockReturnValue(latest + hour);
+                return [];
+            });
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            expect(checkpoint.lastListingStartedAt).toBe(latest);
+            expect(checkpoint.receivedFiles).toEqual(new Set([key(latest)]));
+        });
+
+        it("uses the raw page cursor through full known and control-only pages", async () => {
+            for (let i = 0; i < 1000; i++) {
+                checkpoint.receivedFiles.add(key(latest + i));
+                virtualStorage.set(key(latest + i), new Uint8Array());
+            }
+            virtualStorage.set("_control", new Uint8Array());
+            await putJournal("late-legacy.jsonl.gz", [metadata("tail", "1-tail", "")]);
+            const list = vi.mocked(storage.listFiles).getMockImplementation()!;
+            vi.mocked(storage.listFiles).mockImplementation((from) => list(from, from ? 1 : 1000));
+
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            await expect(localDB.get("tail")).resolves.toMatchObject({ _rev: "1-tail" });
+            expect(storage.downloadWithResult).toHaveBeenCalledTimes(1);
+        });
+
+        it("fails a stalled listing without committing a new start time", async () => {
+            checkpoint.lastListingStartedAt = latest;
+            vi.mocked(storage.listFiles).mockResolvedValue(["_repeated"]);
+            await expect(core.receiveRemoteJournal()).resolves.toBe(false);
+            expect(checkpoint.lastListingStartedAt).toBe(latest);
+            expect(storage.listFiles).toHaveBeenCalledTimes(2);
+        });
+
+        it("stops between pages and leaves the previous successful listing time unchanged", async () => {
+            checkpoint.lastListingStartedAt = latest;
+            storage.listFilePages = async function* () {
+                core.requestStop();
+                yield ["_control"];
+                throw new Error("unexpected next page");
+            };
+            await expect(core.receiveRemoteJournal()).resolves.toBe(false);
+            expect(checkpoint.lastListingStartedAt).toBe(latest);
+            expect(env.services.replicator.replicationStatics.value.syncStatus).toBe("CLOSED");
+        });
+
+        it("retries an interrupted full scan from the beginning without replaying known or skipped keys", async () => {
+            const missing = key(latest - 2 * hour);
+            const skipped = key(latest - 3 * hour);
+            const known = key(latest - 4 * hour);
+            checkpoint.lastListingStartedAt = latest;
+            checkpoint.receivedFiles = new Set([key(latest), known, skipped]);
+            for (const file of [missing, skipped, known]) virtualStorage.set(file, new Uint8Array([1]));
+            await expect(core.rescanJournal("receive")).resolves.toBe(false);
+            expect(core.getStoppedJournal()?.key).toBe(missing);
+            expect(checkpoint.lastListingStartedAt).toBeUndefined();
+
+            await putJournal(missing, [metadata("recovered", "1-recovered", "")]);
+            const restarted = new JournalSyncCore(pickBucketSyncSettings(settings), store, env, storage);
+            restarted.processReplication = async () => true;
+            await expect(restarted.receiveRemoteJournal()).resolves.toBe(true);
+            await expect(localDB.get("recovered")).resolves.toMatchObject({ _rev: "1-recovered" });
+            expect(downloadCount(storage, known)).toBe(0);
+            expect(downloadCount(storage, skipped)).toBe(0);
+            expect(storage.upload).not.toHaveBeenCalled();
+        });
+
+        it("does not complete a receive when saving the listing time fails", async () => {
+            checkpoint.lastListingStartedAt = latest;
+            vi.mocked(store.set).mockRejectedValueOnce(new Error("store unavailable"));
+            await expect(core.receiveRemoteJournal()).resolves.toBe(false);
+            expect(checkpoint.lastListingStartedAt).toBe(latest);
+            expect(env.services.replicator.replicationStatics.value.syncStatus).toBe("ERRORED");
+        });
+
+        it("rewinds only the send position after successful receipt and retains progress on interruption", async () => {
+            checkpoint.lastLocalSeq = 300;
+            checkpoint.sentIDs.add("sent");
+            checkpoint.knownIDs.add("known");
+            checkpoint.sentFiles.add(key(latest));
+            checkpoint.receivedFiles.add(key(latest));
+            const send = vi.spyOn(core, "sendLocalJournal").mockResolvedValue(false);
+            const old = cloneCheckpoint(checkpoint);
+            vi.mocked(storage.listFiles).mockRejectedValueOnce(new Error("offline"));
+            await expect(core.rescanJournal("send")).resolves.toBe(false);
+            expect(send).not.toHaveBeenCalled();
+            expect(checkpoint).toEqual(old);
+
+            await expect(core.rescanJournal("send")).resolves.toBe(false);
+            expect(send).toHaveBeenCalledOnce();
+            expect(checkpoint).toEqual({ ...old, lastLocalSeq: 0, lastListingStartedAt: expect.any(Number) });
+        });
+    });
+
     it("stops at the first failed Journal even if an obsolete skip toggle is present", async () => {
         Object.assign(settings, { ignoreBrokenJournals: true });
         virtualStorage.set("001-first.jsonl.gz", new Uint8Array([1]));
