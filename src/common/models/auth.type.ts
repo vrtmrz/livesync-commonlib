@@ -1,4 +1,4 @@
-export type CouchDBCredentials = BasicCredentials | JWTCredentials;
+export type CouchDBCredentials = BasicCredentials | JWTCredentials | NoneCredentials;
 export type JWTAlgorithm = "HS256" | "HS512" | "ES256" | "ES512" | "";
 
 export type Credential = {
@@ -9,6 +9,10 @@ export type BasicCredentials = {
     username: string;
     password: string;
     type: "basic";
+};
+
+export type NoneCredentials = {
+    type: "none";
 };
 
 export type JWTCredentials = {

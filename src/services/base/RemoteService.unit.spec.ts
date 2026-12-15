@@ -647,6 +647,57 @@ describe("RemoteService request activity", () => {
         expect(database.close).toHaveBeenCalledOnce();
     });
 
+    it("isolates concurrent proxy and Basic connections on the same service", async () => {
+        const { service, webCompatFetch } = createService(async () => createDatabaseInfoResponse());
+        const proxy = connectionArguments(true);
+        proxy[1] = { type: "none" };
+        proxy[8] = { "X-Test-Client": "proxy" };
+        const basic = connectionArguments(true);
+        basic[8] = { "X-Test-Client": "basic" };
+        await Promise.all(
+            [proxy, basic].map(async (args) => {
+                const connection = await service.connect(...args);
+                if (typeof connection === "string") throw new Error(connection);
+                try {
+                    await connection.db.info();
+                } finally {
+                    await connection.close();
+                }
+            })
+        );
+        const sent = webCompatFetch.mock.calls.map(([, options]) => {
+            const headers = new Headers(options?.headers);
+            return [headers.get("X-Test-Client"), headers.get("Authorization")];
+        });
+        expect(sent).toHaveLength(2);
+        expect(sent).toContainEqual(["proxy", null]);
+        expect(sent).toContainEqual(["basic", "Basic dXNlcjpwYXNzd29yZA=="]);
+    });
+
+    it.each([false, true])("preserves proxy authentication through PouchDB (native %s)", async (native) => {
+        const { service, nativeFetch, webCompatFetch } = createService(async () => createDatabaseInfoResponse());
+        const args = connectionArguments(false);
+        args[1] = { type: "none" };
+        args[9] = native;
+        const transport = native ? nativeFetch : webCompatFetch;
+
+        for (const custom of [undefined, "Bearer fixture"]) {
+            args[8] = custom ? { Authorization: custom } : {};
+            const connection = await service.connect(...args);
+            if (typeof connection === "string") throw new Error(connection);
+            try {
+                await connection.db.info();
+                expect(transport).toHaveBeenCalledTimes(2);
+                for (const [, options] of transport.mock.calls) {
+                    expect(new Headers(options?.headers).get("authorization")).toBe(custom ?? null);
+                }
+            } finally {
+                await connection.close();
+                transport.mockClear();
+            }
+        }
+    });
+
     it("balances the counters after a CouchDB adapter request settles", async () => {
         const { requestCount, responseCount, service } = createService(() =>
             Promise.resolve(createDatabaseInfoResponse())

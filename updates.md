@@ -1,5 +1,11 @@
 # Updates
 
+## Unreleased
+
+### Improved
+
+- Hosts can leave both CouchDB credentials empty with JWT disabled to let a proxy handle authentication. Commonlib preserves explicit custom `Authorization` headers. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
+
 ## 0.10.1
 
 14th December, 2026

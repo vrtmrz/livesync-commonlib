@@ -1389,6 +1389,31 @@ describe("checkRemoteFeaturesForInitialSync", () => {
         expect(headers.get("Accept")).toBe("application/json");
     });
 
+    it("omits Authorization on the actual feature probe when authHeader is undefined", async () => {
+        fetchMock.mockResolvedValueOnce(remoteFeatureResponse(undefined, 0));
+
+        await checkRemoteFeaturesForInitialSync(remoteDbUrl, undefined);
+
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        const headers = new Headers(init.headers);
+        expect(headers.get("Authorization")).toBeNull();
+        expect(headers.get("Accept")).toBe("application/json");
+    });
+
+    it("preserves explicit custom Authorization on the actual feature probe when authHeader is undefined", async () => {
+        fetchMock.mockResolvedValueOnce(remoteFeatureResponse(undefined, 0));
+
+        await checkRemoteFeaturesForInitialSync(remoteDbUrl, undefined, {
+            authorization: "Bearer synthetic-custom",
+            "X-Custom-Header": "synthetic-value",
+        });
+
+        const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+        const headers = new Headers(init.headers);
+        expect(headers.get("Authorization")).toBe("Bearer synthetic-custom");
+        expect(headers.get("X-Custom-Header")).toBe("synthetic-value");
+    });
+
     it("classifies authentication and transport failures", async () => {
         fetchMock.mockResolvedValueOnce(new Response("unauthorised", { status: 401 }));
         await expect(checkRemoteFeaturesForInitialSync(remoteDbUrl, "Basic test")).rejects.toMatchObject({

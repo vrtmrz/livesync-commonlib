@@ -35,7 +35,7 @@ import {
     isRetryableStreamingFetchFailure,
 } from "@lib/pouchdb/StreamingFetch";
 import { getConfiguredFunctionsForEncryption } from "@lib/pouchdb/encryption";
-import { AuthorizationHeaderGenerator, generateCredentialObject } from "@lib/replication/httplib";
+import { createCouchDBAuth, generateCredentialObject } from "@lib/replication/httplib";
 import {
     getUnencryptedContentRejection,
     isUnencryptedContentRejectedError,
@@ -638,9 +638,7 @@ Are you sure you wish to proceed?`;
         const remote =
             settings.couchDB_URI.replace(/\/+$/, "") +
             (settings.couchDB_DBNAME == "" ? "" : "/" + settings.couchDB_DBNAME);
-        const authHeader = await new AuthorizationHeaderGenerator().getAuthorizationHeader(
-            generateCredentialObject(settings)
-        );
+        const authHeader = await createCouchDBAuth(generateCredentialObject(settings)).getAuthorizationHeader();
         const customHeaders = parseHeaderValues(settings.couchDB_CustomHeaders);
         await this.checkPathIdentitiesBeforeReconstruction(false);
         await checkRemoteFeaturesForInitialSync(remote, authHeader, customHeaders, settings);
