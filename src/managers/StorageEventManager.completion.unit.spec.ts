@@ -157,6 +157,7 @@ function createHarness(overrides: Partial<typeof DEFAULT_SETTINGS> = {}) {
         },
         storageAccessManager: {
             isFileProcessing: () => false,
+            isFileReading: () => false,
             recentlyTouched: () => false,
         },
         APIService: { addLog: vi.fn(), addOnLogEntry: vi.fn() },

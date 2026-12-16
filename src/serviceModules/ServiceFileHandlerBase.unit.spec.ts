@@ -351,6 +351,9 @@ function createRenameHandler(
         return path === "new.md" ? false : oldEntry;
     };
     const databaseFileAccess = {
+        readRevisionPath: vi.fn(async () => undefined),
+        readRevisionInfo: vi.fn(async (path: FilePathWithPrefix) => entryFor(path)),
+        hasDeletionFromRevision: vi.fn().mockResolvedValue(false),
         get readEntryMeta() { return this.fetchEntryMeta; },
         get readEntryFromMeta() { return this.fetchEntryFromMeta; },
         get readEntry() { return this.fetchEntry; },
@@ -362,7 +365,8 @@ function createRenameHandler(
             const entry = entryFor(pathOf(file));
             return entry === false ? false : { ...entry, data: "stored content" };
         }),
-        delete: vi.fn(async (file: UXFileInfoStub | FilePathWithPrefix) => {
+        delete: vi.fn().mockResolvedValue(true),
+        deleteIfCurrent: vi.fn(async (file: UXFileInfoStub | FilePathWithPrefix) => {
             databaseEntries.set(pathOf(file), false);
             return true;
         }),
@@ -388,6 +392,14 @@ function createRenameHandler(
         events: createLiveSyncEventHub(),
         API: { addLog: vi.fn() },
         databaseFileAccess,
+        fileReflectionProvenance: {
+            get: async (path: FilePathWithPrefix) => {
+                const entry = entryFor(path);
+                return entry ? { revision: entry._rev, observedStorageMtime: entry.mtime } : undefined;
+            },
+            set: vi.fn(),
+            delete: vi.fn(),
+        },
         storageAccess,
         fileProcessing: {
             processFileEvent: {
@@ -465,9 +477,13 @@ function createRestoredEventHandler(
     };
     const pathService = {
         path2id: vi.fn(async (path: string) => (options.caseInsensitiveIds ? path.toLowerCase() : path)),
+        markChangesAreSame: vi.fn(),
         getPath: (entry: MetaEntry) => entry.path,
     };
     const databaseFileAccess = {
+        readRevisionPath: vi.fn(async () => undefined),
+        readRevisionInfo: vi.fn(async (path: FilePathWithPrefix) => databaseEntry(path)),
+        hasDeletionFromRevision: vi.fn().mockResolvedValue(false),
         get readEntryMeta() { return this.fetchEntryMeta; },
         get readEntryFromMeta() { return this.fetchEntryFromMeta; },
         get readEntry() { return this.fetchEntry; },
@@ -490,7 +506,8 @@ function createRestoredEventHandler(
             await saveRevision(file, "3-conflicted-revision")
         ),
         storeDeletionWithBaseRevision: vi.fn().mockResolvedValue("4-deletion-revision"),
-        delete: vi.fn(async (file: UXFileInfoStub | FilePathWithPrefix) => {
+        delete: vi.fn().mockResolvedValue(true),
+        deleteIfCurrent: vi.fn(async (file: UXFileInfoStub | FilePathWithPrefix) => {
             databaseEntries.set(storagePath(file), false);
             return true;
         }),
@@ -514,6 +531,14 @@ function createRestoredEventHandler(
         events: createLiveSyncEventHub(),
         API: { addLog: vi.fn() },
         databaseFileAccess,
+        fileReflectionProvenance: {
+            get: async (path: FilePathWithPrefix) => {
+                const entry = databaseEntry(path);
+                return entry ? { revision: entry._rev, observedStorageMtime: entry.mtime } : undefined;
+            },
+            set: vi.fn(),
+            delete: vi.fn(),
+        },
         storageAccess,
         fileProcessing: {
             processFileEvent: {
@@ -547,6 +572,7 @@ function expectNoDatabaseWrites(databaseFileAccess: RestoredEventDatabaseAccess)
     expect(databaseFileAccess.storeAsConflictedRevisionWithResult).not.toHaveBeenCalled();
     expect(databaseFileAccess.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
     expect(databaseFileAccess.createChunks).not.toHaveBeenCalled();
+    expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
     expect(databaseFileAccess.delete).not.toHaveBeenCalled();
 }
 
@@ -578,6 +604,10 @@ function createConflictedOperationHandler() {
     };
     const storageFile = createStorageFile("note.md", "edited displayed content");
     const databaseFileAccess = {
+        readRevisionPath: vi.fn(async () => "note.md"),
+        readRevisionInfo: vi.fn(async () => ({ ...winner, _conflicts: [displayedRevision] })),
+        hasDeletionFromRevision: vi.fn().mockResolvedValue(false),
+        deleteIfCurrent: vi.fn().mockResolvedValue(true),
         get readEntryMeta() { return this.fetchEntryMeta; },
         get readEntryFromMeta() { return this.fetchEntryFromMeta; },
         get readEntry() { return this.fetchEntry; },
@@ -590,9 +620,10 @@ function createConflictedOperationHandler() {
                 ? { ...createMeta("note.md", "displayed content", displayedRevision), data: "displayed content" }
                 : winner;
         }),
-        fetchEntryMeta: vi.fn().mockImplementation(async (file: UXFileInfoStub | FilePathWithPrefix) => {
+        fetchEntryMeta: vi.fn().mockImplementation(async (file: UXFileInfoStub | FilePathWithPrefix, rev?: string) => {
             const path = typeof file === "string" ? file : file.path;
-            return path === "new.md" ? false : winner;
+            if (path === "new.md") return false;
+            return rev === displayedRevision ? createMeta(path, "displayed content", displayedRevision) : winner;
         }),
         getConflictedRevs: vi.fn().mockImplementation(async (file: UXFileInfoStub | FilePathWithPrefix) => {
             const path = typeof file === "string" ? file : file.path;
@@ -623,7 +654,7 @@ function createConflictedOperationHandler() {
     const storageAccess = {
         normalisePath: vi.fn((path: string) => path),
         getFileStub: vi.fn().mockResolvedValue(storageFile),
-        getStub: vi.fn().mockResolvedValue(storageFile),
+        getStub: vi.fn(async (path: string): Promise<UXFileInfoStub | null> => path === "old.md" ? null : storageFile),
         triggerFileEvent: vi.fn(),
         readStubContent: vi
             .fn()
@@ -752,6 +783,7 @@ describe("ServiceFileHandlerBase.renameFileInDB", () => {
         expect(pathService.path2id).toHaveBeenNthCalledWith(1, "Calculus.md");
         expect(pathService.path2id).toHaveBeenNthCalledWith(2, "calculus.md");
         expect(databaseFileAccess.storeWithBaseRevision).toHaveBeenCalledWith(file, "2-remote", true);
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -761,11 +793,11 @@ describe("ServiceFileHandlerBase.renameFileInDB", () => {
 
         await expect(handler.renameFileInDB(file, "old.md" as FilePath)).resolves.toBe(true);
 
-        expect(databaseFileAccess.fetchEntryMeta).toHaveBeenCalledWith("old.md", undefined, true);
+        expect(databaseFileAccess.readRevisionInfo).toHaveBeenCalledWith("old.md");
         expect(databaseFileAccess.storeWithBaseRevision.mock.invocationCallOrder[0]).toBeLessThan(
-            databaseFileAccess.delete.mock.invocationCallOrder[0]
+            databaseFileAccess.deleteIfCurrent.mock.invocationCallOrder[0]
         );
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith("old.md");
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith("old.md", "2-remote");
     });
 
     it("preserves the source when storing the rename target fails", async () => {
@@ -775,6 +807,7 @@ describe("ServiceFileHandlerBase.renameFileInDB", () => {
 
         await expect(handler.renameFileInDB(file, "old.md" as FilePath)).resolves.toBe(false);
 
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -785,6 +818,7 @@ describe("ServiceFileHandlerBase.renameFileInDB", () => {
         await expect(handler.renameFileInDB(file, "old.md" as FilePath)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeWithBaseRevision).toHaveBeenCalled();
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -814,9 +848,9 @@ describe("ServiceFileHandlerBase.renameFileInDB", () => {
         const deleteGate = new Promise<void>((resolve) => {
             releaseDelete = resolve;
         });
-        const originalDelete = databaseFileAccess.delete.getMockImplementation();
+        const originalDelete = databaseFileAccess.deleteIfCurrent.getMockImplementation();
         if (!originalDelete) throw new Error("Rename database delete fixture is missing its implementation");
-        databaseFileAccess.delete.mockImplementationOnce(async (...args) => {
+        databaseFileAccess.deleteIfCurrent.mockImplementationOnce(async (...args) => {
             notifyDeleteStarted?.();
             await deleteGate;
             return await originalDelete(...args);
@@ -842,13 +876,14 @@ describe("ServiceFileHandlerBase current storage deletions", () => {
     it.each(["parent/test3/note.md", "parent/Test3/note.md"])(
         "preserves a current file at %s when an older deletion is processed (#1168)",
         async (currentPath) => {
-            const saved = createStorageStub("parent/test3/note.md", "unchanged body");
-            const current = createStorageStub(currentPath, "unchanged body");
-            const { processFileEvent, databaseFileAccess } = createRestoredEventHandler({
+            const saved = createStorageStub("parent/test3/note.md", "stored content");
+            const current = createStorageStub(currentPath, "stored content");
+            const { processFileEvent, databaseFileAccess, storageAccess } = createRestoredEventHandler({
                 caseInsensitiveIds: true,
                 currentItems: { [saved.path]: current },
             });
 
+            storageAccess.readStubContent.mockResolvedValue(createStorageFile(currentPath, "stored content"));
             await expect(
                 processFileEvent({ type: "DELETE", args: { file: saved }, key: "stale-delete" })
             ).resolves.toBe(true);
@@ -899,7 +934,7 @@ describe("ServiceFileHandlerBase current storage deletions", () => {
             processFileEvent({ type: "DELETE", args: { file: saved }, key: "confirmed-delete" })
         ).resolves.toBe(true);
 
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith(saved);
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith(saved.path, "2-remote");
     });
 
     it("does not mistake a distinct document returned by storage for the deleted document", async () => {
@@ -911,7 +946,7 @@ describe("ServiceFileHandlerBase current storage deletions", () => {
 
         await processFileEvent({ type: "DELETE", args: { file: saved }, key: "distinct-document-delete" });
 
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith(saved);
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith(saved.path, "2-remote");
     });
 
     it.each([false, true])(
@@ -955,7 +990,7 @@ describe("ServiceFileHandlerBase current storage deletions", () => {
                 ...(restored ? { restoredFromPreviousRuntime: true } : {}),
             } as FileEventItem);
 
-            expect(databaseFileAccess.delete).toHaveBeenCalledOnce();
+            expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledOnce();
         }
     );
 
@@ -1007,11 +1042,12 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
     it("suppresses a restored deletion when the path is occupied now", async () => {
         const saved = createStorageStub("note.md", "saved");
-        const current = createStorageStub("note.md", "current");
-        const { processFileEvent, databaseFileAccess } = createRestoredEventHandler({
+        const current = createStorageStub("note.md", "stored content");
+        const { processFileEvent, databaseFileAccess, storageAccess } = createRestoredEventHandler({
             currentItems: { "note.md": current },
         });
 
+        storageAccess.readStubContent.mockResolvedValue(createStorageFile("note.md", "stored content"));
         await expect(processFileEvent(createRestoredEvent("DELETE", saved))).resolves.toBe(true);
 
         expectNoDatabaseWrites(databaseFileAccess);
@@ -1023,7 +1059,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         await expect(processFileEvent(createRestoredEvent("DELETE", saved))).resolves.toBe(true);
 
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith("note.md");
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith("note.md", "2-remote");
     });
 
     it("suppresses a restored deletion when current storage inspection fails", async () => {
@@ -1064,7 +1100,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         expect(storageAccess.readStubContent).toHaveBeenCalledWith(current);
         expectDatabaseRevisionWrite(databaseFileAccess, "new.md");
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith("old.md");
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith("old.md", "2-remote");
     });
 
     it("includes the current rename target without deleting a source which still exists", async () => {
@@ -1079,6 +1115,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         expect(storageAccess.readStubContent).toHaveBeenCalledWith(currentNew);
         expectDatabaseRevisionWrite(databaseFileAccess, "new.md");
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -1090,7 +1127,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         await expect(processFileEvent(createRestoredEvent("RENAME", saved, "old.md"))).resolves.toBe(true);
 
-        expect(databaseFileAccess.delete).toHaveBeenCalledWith("old.md");
+        expect(databaseFileAccess.deleteIfCurrent).toHaveBeenCalledWith("old.md", "2-remote");
         expect(databaseFileAccess.storeWithBaseRevision).not.toHaveBeenCalled();
         expect(databaseFileAccess.storeIndependentRevision).not.toHaveBeenCalled();
         expect(databaseFileAccess.storeAsConflictedRevisionWithResult).not.toHaveBeenCalled();
@@ -1123,6 +1160,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         expect(storageAccess.readStubContent).toHaveBeenCalledWith(current);
         expectDatabaseRevisionWrite(databaseFileAccess, "note.md");
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -1151,6 +1189,7 @@ describe("ServiceFileHandlerBase restored storage events", () => {
 
         expect(storageAccess.readStubContent).toHaveBeenCalledWith(current);
         expectDatabaseRevisionWrite(databaseFileAccess, "new.md");
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
     });
 
@@ -2703,6 +2742,7 @@ describe("ServiceFileHandlerBase conflicted storage operations", () => {
         await expect(handler.deleteFileFromDB(storageFile)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeDeletionWithBaseRevision).toHaveBeenCalledWith("note.md", displayedRevision);
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
         expect(provenance.delete).toHaveBeenCalledWith("note.md");
         expect(conflict.queueCheckFor).toHaveBeenCalledWith("note.md");
@@ -2715,17 +2755,20 @@ describe("ServiceFileHandlerBase conflicted storage operations", () => {
         await expect(handler.deleteFileFromDB("note.md" as FilePath)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
         expect(conflict.queueCheckFor).toHaveBeenCalledWith("note.md");
     });
 
     it("extends the displayed revision for a case-only rename", async () => {
         const { handler, databaseFileAccess, provenance, displayedRevision } = createConflictedOperationHandler();
+        databaseFileAccess.readRevisionPath.mockResolvedValue("Note.md");
         const renamedFile = createStorageFile("note.md", "renamed case content");
 
         await expect(handler.renameFileInDB(renamedFile, "Note.md" as FilePath)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeWithBaseRevision).toHaveBeenCalledWith(renamedFile, displayedRevision, true);
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
         expect(provenance.delete).toHaveBeenCalledWith("Note.md");
         expect(provenance.set).toHaveBeenCalledWith("note.md", expect.objectContaining({
@@ -2742,6 +2785,7 @@ describe("ServiceFileHandlerBase conflicted storage operations", () => {
         await expect(handler.renameFileInDB(renamedFile, "old.md" as FilePath)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeDeletionWithBaseRevision).toHaveBeenCalledWith("old.md", displayedRevision);
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
         expect(provenance.delete).toHaveBeenCalledWith("old.md");
         expect(conflict.queueCheckFor).toHaveBeenCalledWith("old.md");
@@ -2756,6 +2800,7 @@ describe("ServiceFileHandlerBase conflicted storage operations", () => {
         await expect(handler.renameFileInDB(renamedFile, "old.md" as FilePath)).resolves.toBe(true);
 
         expect(databaseFileAccess.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
+        expect(databaseFileAccess.deleteIfCurrent).not.toHaveBeenCalled();
         expect(databaseFileAccess.delete).not.toHaveBeenCalled();
         expect(conflict.queueCheckFor).toHaveBeenCalledWith("old.md");
     });

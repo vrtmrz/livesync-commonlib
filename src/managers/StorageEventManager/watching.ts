@@ -18,9 +18,14 @@ export interface StorageEventWatchEffects<TFile, TFolder> {
     adapter(): Pick<IStorageEventManagerAdapter<TFile, TFolder>, "typeGuard" | "converter">;
     /** Report a currently processed path for notification suppression; rename bypasses this check. */
     isProcessing(path: FilePath): boolean;
+    /** Report whether the path is inside an actual read operation. */
+    isFileReading(path: FilePath): boolean;
     /** Complete facade admission without awaiting the admitted file handlers. */
     append(events: FileEvent[], ctx?: unknown): Promise<void>;
 }
+
+/** Only the incoming notification carries this flag. Queued intent never includes it. */
+export const READ_ADMITTED = Symbol("readAdmitted");
 
 /**
  * Narrow a host-supplied path at the watcher boundary.
@@ -63,9 +68,10 @@ export function isWatchedFile<TFile, TFolder>(
 
 /**
  * Forward a validated notification through the facade's admission callback.
- * Create, change, and delete suppress notifications while the path is being processed.
- * Rename retains its distinct route: it bypasses that suppression and batching
- * so the queue can preserve the source/destination ordering as one operation.
+ * Create, change, and delete suppress notifications while the path is being processed,
+ * except for ordinary events on a confirmed read. Rename retains its distinct route:
+ * it bypasses that suppression and batching so the queue can preserve the
+ * source/destination ordering as one operation.
  * This returns after admission starts; append owns asynchronous failure reporting.
  *
  * @typeParam TFile - The platform file representation accepted by the adapter.
@@ -86,13 +92,15 @@ export function forwardVaultEvent<TFile, TFolder>(
     const adapter = effects.adapter();
     const file = notification.file;
     if (!isWatchedFile(file, adapter.typeGuard)) return;
-    if (notification.type !== "RENAME" && effects.isProcessing(file.path)) return;
+    const busy = notification.type !== "RENAME" && effects.isProcessing(file.path);
+    if (busy && !effects.isFileReading(file.path)) return;
     const fileInfo =
         notification.type === "DELETE" ? adapter.converter.toFileInfo(file, true) : adapter.converter.toFileInfo(file);
-    const event: FileEvent =
+    const event: FileEvent & { [READ_ADMITTED]?: true } =
         notification.type === "RENAME"
             ? { type: "RENAME", file: fileInfo, oldPath: notification.oldPath, skipBatchWait: true }
             : { type: notification.type, file: fileInfo };
+    if (busy) event[READ_ADMITTED] = true;
     void effects.append([event], ctx);
 }
 

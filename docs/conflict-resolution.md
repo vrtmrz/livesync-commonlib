@@ -140,7 +140,24 @@ A successful non-deleted reconciliation records the exact selected or newly crea
 
 Hosts may construct the namespaced store handle during service composition, before its backing database is open. Store operations begin only after the host's storage lifecycle is ready. They fail rather than wait when that lifecycle contract is violated, because an implicit readiness wait could hang after failed initialisation or wait on its own initialisation handler. Database reset is a transient unavailable boundary; the host must avoid file processing during it and reconstruct derived provenance after reopening.
 
-For ordinary saving and incoming reflection, an absent or unreadable recorded base without matching saved content evidence permits reconstruction only from exactly one matching current non-deleted leaf. Multiple matches avoid duplicate storage without guessing branch identity. No current match creates a fresh independent root, even when an ancestor has the same bytes. Deletion and rename retain their existing provenance-recovery contracts.
+For ordinary saving and incoming reflection, an absent or unreadable recorded base without matching saved content evidence permits reconstruction only from exactly one matching current non-deleted leaf. Multiple matches avoid duplicate storage without guessing branch identity. No current match creates a fresh independent root, even when an ancestor has the same bytes.
+
+### A storage deletion can race with an incoming edit
+
+The device may have saved or reflected revision r1 while the database already
+holds its child r2. This can happen before any conflict exists. For a deletion
+or the source of a move, the file handler compares the recorded revision
+with the winner and conflicts returned by `readRevisionInfo`. If r1 is the
+only current revision, `deleteIfCurrent` checks it again when writing and
+honours the metadata retention setting. A concurrent change leaves the
+deletion pending for another attempt. If r2 has arrived, the handler writes
+a logical deletion below r1 and leaves r2 available for review. A retry checks
+the parent of each current logical deletion before creating another branch.
+
+If a record is missing, the handler preserves the database entry without
+notifying the user. This also applies to hosts that omit the device-local
+provenance store. A failed read or write still requires retry. The current contents of a rename destination
+alone cannot establish which revision the device had at the source.
 
 An unchanged stale file is not saved below the winner. When the database has advanced without a conflict, the existing database-to-storage path reflects it; a conflict instead remains subject to the host's reflection and resolution policy. Independent roots retain the file's modification time and use the existing Metadata/Chunks format, with fresh revision identifiers and reusable chunks. They have no shared ancestor with unrelated existing branches, including after replication. This does not disable a host's explicit newer-file option.
 
@@ -203,7 +220,7 @@ If the actual spelling in storage has no confirmed base, ordinary synchronisatio
 
 Automatic content resolution requires both compared revisions to record the same full path, including case. Path identity version `0` compares the recorded spelling directly. Version `1` applies NFC before comparison. Different or unknown names require a host decision. A successful three-way merge returns the recorded spelling as its save path when that spelling still identifies the reviewed document. If it identifies a different document under the current settings, the save path is the original lookup path. After selection, the host reflects the surviving revision using its recorded spelling, or the document's effective path when no name was recorded.
 
-The built-in `DatabaseFileAccess` reads the original spelling directly from revision metadata. Custom adapters can provide `readRevisionPath(documentId, revision)` and honour the filename filter on `readLiveContentRevisions`. Return `undefined` when the revision or its stored path is absent, and propagate I/O errors. The filename filter runs before loading candidate chunks.
+The built-in `DatabaseFileAccess` reads the original spelling directly from revision metadata. Custom adapters must provide `readRevisionPath(documentId, revision)` and honour the filename filter on `readLiveContentRevisions`. Return `undefined` when the revision or its stored path is absent, and propagate I/O errors. The filename filter runs before loading candidate chunks.
 
 A host offering concatenation with a choice of filename can use `storeWithLiveBaseRevision(file, displayedWinnerRev)`. Before saving, the host checks that the chosen name still identifies the reviewed document. If the name identifies another document, both revisions remain available. The chosen name goes on a new child of the displayed winner. The two versions can have independent roots. Retire the other reviewed leaf only after the write succeeds. If the displayed parent has advanced, the write is refused and the current versions remain available for review.
 
@@ -227,7 +244,7 @@ Device A may resolve the conflict while Device B still displays the bytes from r
 
 A host may create the namespaced provenance handle while composing services. It then opens the backing key-value database in its sequential settings lifecycle before enabling scans, storage watchers, or replication. If opening fails, start-up stops; a provenance operation is not held waiting for a readiness state which may never arrive.
 
-During a local-database reset, the store is temporarily unavailable. A racing lookup fails promptly and is treated as unknown provenance, selecting the conservative behaviours above. Once the database has reopened, saving or reflection can reconstruct a record from a unique matching current non-deleted leaf.
+During a local-database reset, the store is temporarily unavailable. A racing lookup fails promptly. A storage deletion remains pending for retry if the lookup fails. Once the database has reopened, saving or reflection can reconstruct a record from a unique matching current non-deleted leaf.
 
 ## Unsafe shortcuts
 

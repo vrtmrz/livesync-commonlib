@@ -1,5 +1,18 @@
 # Updates
 
+## Unreleased
+
+### Fixed
+
+- Commonlib now accepts deletion events during a file read. Previously, moving the file during that read could leave the old path in the database and restore an outdated copy on restart. [Self-hosted LiveSync #1424](https://github.com/vrtmrz/obsidian-livesync/issues/1424)
+- A local deletion or move now applies to the revision last reflected in storage. A concurrent edit that has only reached the database remains available for conflict resolution. If the recorded revision cannot be verified, Commonlib preserves the database entry.
+
+### Compatibility
+
+- Custom storage managers must implement `IStorageAccessManager.isFileReading` to distinguish reads from writes. Custom file handlers must implement `IFileHandler.deleteFileFromDBIfStorageMissing` and distinguish a skipped deletion from a failed one.
+- `StorageAccessManager.processingFiles` now maps each path to `"read"` or `"write"`. Use `isFileProcessing` to check whether either operation is in progress.
+- Custom `DatabaseFileAccess` implementations must provide `readRevisionPath`, `readRevisionInfo`, `hasDeletionFromRevision`, and `deleteIfCurrent`. Use `deleteIfCurrent` for a normal deletion only while the recorded revision is current and has no conflicts.
+
 ## 0.10.1
 
 14th December, 2026

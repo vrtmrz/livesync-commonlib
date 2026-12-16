@@ -71,6 +71,8 @@ function admission(state: StorageEventState, operations: Map<PendingFileEvent, F
         acceptedAt: 1,
         failureBoundary: 0,
         flushRequested: false,
+        affectedKeys: [],
+        requiresOrderedAdmission: false,
         completion: completion.promise,
         operations,
     };

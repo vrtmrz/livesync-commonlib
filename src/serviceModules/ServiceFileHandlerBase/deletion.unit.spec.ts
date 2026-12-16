@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { EntryTypes, type LoadedEntry, type FilePath } from "@lib/common/types";
+import { type FilePath } from "@lib/common/types";
 import { createFileHandlerFixture, makeFile, makeMetaEntry } from "../../../_tools/fixtures/file-handler-context";
 import {
     deleteFileFromDB,
@@ -10,18 +10,13 @@ import {
 
 const path = "note.md" as FilePath;
 
-/** Return the decoded database entry promised by fetchEntry, including its content datatype. */
-function loaded(revision: string, options: { deleted?: boolean; _deleted?: boolean } = {}): LoadedEntry {
-    return { ...makeMetaEntry(path, revision, options), data: "database bytes", datatype: EntryTypes.NOTE_PLAIN };
-}
-
 /** Seed readable storage and a real provenance record while mocking only the database service. */
 function fixture(present: boolean) {
     const f = createFileHandlerFixture();
     const file = makeFile(path, "displayed bytes");
     if (present) f.files.set(path, file);
     f.provenanceRecords.set(path, { revision: "1-displayed" });
-    f.db.fetchEntry.mockResolvedValue(loaded("2-current"));
+    f.db.readRevisionInfo.mockResolvedValue(makeMetaEntry(path, "1-displayed"));
     f.db.fetchEntryMeta.mockResolvedValue(makeMetaEntry(path, "1-displayed"));
     return { ...f, file, info: present ? file : path };
 }
@@ -36,10 +31,13 @@ describe("exported deletion decisions", () => {
         { present: true, state: "tombstone" },
     ])("refuses an ordinary deletion with storage=$present and database=$state", async ({ present, state }) => {
         const f = fixture(present);
-        f.db.fetchEntry.mockResolvedValue(
-            state === "absent" ? false : loaded("1-old", state === "deleted" ? { deleted: true } : { _deleted: true })
+        f.db.readRevisionInfo.mockResolvedValue(
+            state === "absent"
+                ? false
+                : makeMetaEntry(path, "2-deleted", { deleted: state === "deleted", _deleted: state === "tombstone" })
         );
         await expect(deleteFileFromDB(f.ctx, f.info)).resolves.toBe(false);
+        expect(f.db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(f.db.delete).not.toHaveBeenCalled();
         expect(f.db.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
         expect(f.provenance.delete).not.toHaveBeenCalled();
@@ -55,9 +53,10 @@ describe("exported deletion decisions", () => {
         "clears provenance only after an accepted unconflicted delete: $present/$deleted",
         async ({ present, deleted }) => {
             const f = fixture(present);
-            f.db.delete.mockResolvedValue(deleted);
+            f.db.deleteIfCurrent.mockResolvedValue(deleted);
             await expect(deleteFileFromDB(f.ctx, f.info)).resolves.toBe(deleted);
-            expect(f.db.delete).toHaveBeenCalledExactlyOnceWith(f.info);
+            expect(f.db.deleteIfCurrent).toHaveBeenCalledExactlyOnceWith(path, "1-displayed");
+            expect(f.db.delete).not.toHaveBeenCalled();
             expect(f.db.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
             expect(f.provenance.delete).toHaveBeenCalledTimes(deleted ? 1 : 0);
             expect(f.provenanceRecords.has(path)).toBe(!deleted);
@@ -67,14 +66,16 @@ describe("exported deletion decisions", () => {
     it.each([false, true])("preserves unknown conflict ancestry when storage exists: %s", async (present) => {
         const f = fixture(present);
         f.provenanceRecords.clear();
-        f.db.getConflictedRevs.mockResolvedValue(["1-displayed", "2-other"]);
+        f.db.findContentRevisions.mockResolvedValue(["1-displayed"]);
+        f.db.readRevisionInfo.mockResolvedValue({ ...makeMetaEntry(path, "1-other"), _conflicts: ["1-displayed"] });
         await expect(deleteFileFromDB(f.ctx, f.info)).resolves.toBe(true);
+        expect(f.db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(f.db.delete).not.toHaveBeenCalled();
         expect(f.db.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
         expect(f.conflict.queueCheckFor).toHaveBeenCalledExactlyOnceWith(path);
         expect(f.provenance.delete).not.toHaveBeenCalled();
         if (present) {
-            expect(f.db.findContentRevisions).toHaveBeenCalledWith(f.file, f.file.body);
+            expect(f.db.findContentRevisions).not.toHaveBeenCalled();
             expect(await f.files.get(path)?.body.text()).toBe("displayed bytes");
         }
     });
@@ -86,38 +87,25 @@ describe("exported deletion decisions", () => {
         { present: true, accepted: true },
     ])("targets only the proven displayed branch: $present/$accepted", async ({ present, accepted }) => {
         const f = fixture(present);
-        f.db.getConflictedRevs.mockResolvedValue(["1-displayed", "2-other"]);
+        f.db.readRevisionInfo.mockResolvedValue({ ...makeMetaEntry(path, "1-other"), _conflicts: ["1-displayed"] });
         f.db.storeDeletionWithBaseRevision.mockResolvedValue(accepted ? "2-deleted" : false);
         await expect(deleteFileFromDB(f.ctx, f.info)).resolves.toBe(accepted);
         expect(f.db.storeDeletionWithBaseRevision).toHaveBeenCalledExactlyOnceWith(path, "1-displayed");
+        expect(f.db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(f.db.delete).not.toHaveBeenCalled();
         expect(f.provenance.delete).toHaveBeenCalledTimes(accepted ? 1 : 0);
         expect(f.conflict.queueCheckFor).toHaveBeenCalledTimes(accepted ? 1 : 0);
         expect(f.provenanceRecords.has(path)).toBe(!accepted);
     });
 
-    it("refuses a reconstructed branch deletion without clearing its unacknowledged provenance", async () => {
-        const f = fixture(true);
-        f.provenanceRecords.clear();
-        f.db.getConflictedRevs.mockResolvedValue(["1-displayed", "2-other"]);
-        f.db.findContentRevisions.mockResolvedValue(["1-displayed"]);
-        f.db.storeDeletionWithBaseRevision.mockResolvedValue(false);
-        await expect(deleteFileFromDB(f.ctx, f.file)).resolves.toBe(false);
-        expect(f.db.storeDeletionWithBaseRevision).toHaveBeenCalledExactlyOnceWith(path, "1-displayed");
-        expect(f.provenance.delete).not.toHaveBeenCalled();
-        expect(f.conflict.queueCheckFor).not.toHaveBeenCalled();
-        expect(await f.files.get(path)?.body.text()).toBe("displayed bytes");
-    });
-
-    it.each(["absent", "deleted", "tombstone"])("accepts an already represented deletion: %s", async (state) => {
+    it.each(["absent", "deleted"] as const)("accepts an already represented deletion: %s", async (status) => {
         const f = fixture(false);
-        f.db.fetchEntryMeta.mockResolvedValue(
-            state === "absent"
-                ? false
-                : makeMetaEntry(path, "2-deleted", state === "deleted" ? { deleted: true } : { _deleted: true })
+        f.db.readRevisionInfo.mockResolvedValue(
+            status === "absent" ? false : makeMetaEntry(path, "2-deleted", { deleted: true })
         );
         await expect(deleteFileFromDBIfPresent(f.ctx, path)).resolves.toBe(true);
         expect(f.db.fetchEntry).not.toHaveBeenCalled();
+        expect(f.db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(f.db.delete).not.toHaveBeenCalled();
         expect(f.provenance.delete).not.toHaveBeenCalled();
     });
@@ -156,7 +144,7 @@ describe("exported deletion decisions", () => {
     it("propagates database deletion errors and keeps provenance for retry", async () => {
         const f = fixture(false);
         const error = new Error("database unavailable");
-        f.db.delete.mockRejectedValue(error);
+        f.db.deleteIfCurrent.mockRejectedValue(error);
         await expect(deleteFileFromDB(f.ctx, path)).rejects.toBe(error);
         expect(f.provenance.delete).not.toHaveBeenCalled();
         expect(f.provenanceRecords.get(path)).toEqual({ revision: "1-displayed" });

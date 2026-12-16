@@ -4,6 +4,12 @@ import type { FileEventItem } from "./fileaccess.type";
 /** Keep the runtime brand private so callers construct requests through the factory. */
 const RECONCILE_FILE_EVENT = Symbol("reconcileFileEvent");
 
+/** Only a live handler invocation can defer cleanup until its saved intent is gone. */
+export const AFTER_FILE_EVENT_ACKNOWLEDGED = Symbol("afterFileEventAcknowledged");
+export type FileEventRequest = FileEventItem & {
+    [AFTER_FILE_EVENT_ACKNOWLEDGED]?: (cleanup: () => Promise<void>) => void;
+};
+
 /**
  * A transient request to re-evaluate an event against current storage and database state.
  *
@@ -39,4 +45,9 @@ export function createReconcileEvent(event: FileEventItem): ReconcileFileEvent {
  */
 export function isReconcileEvent(event: FileEventItem): event is ReconcileFileEvent {
     return RECONCILE_FILE_EVENT in event && event[RECONCILE_FILE_EVENT] === true;
+}
+
+/** Restart and in-session retry both require a fresh check of the saved intent. */
+export function requiresFileEventReconciliation(event?: FileEventItem): boolean {
+    return !!event && (event.restoredFromPreviousRuntime || isReconcileEvent(event));
 }

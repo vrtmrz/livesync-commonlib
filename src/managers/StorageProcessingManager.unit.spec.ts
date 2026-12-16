@@ -15,8 +15,11 @@ describe("StorageAccessManager", () => {
     });
 
     describe("Initialization", () => {
-        it("should initialize with empty processingFiles set", () => {
-            expect(storageAccessManager.processingFiles).toEqual(new Set());
+        it("should start idle with no tracked files", () => {
+            const filePath = "test/file.txt" as FilePathWithPrefix;
+            expect(storageAccessManager.isFileProcessing(filePath)).toBe(false);
+            expect(storageAccessManager.isFileReading(filePath)).toBe(false);
+            expect(storageAccessManager.processingFiles.size).toBe(0);
         });
 
         it("should initialize with empty touchedFiles array", () => {
@@ -39,6 +42,7 @@ describe("StorageAccessManager", () => {
             const filePath = "test/file.txt" as FilePathWithPrefix;
             const processor = vi.fn(() => {
                 expect(storageAccessManager.processingFiles.has(filePath)).toBe(true);
+                expect(storageAccessManager.isFileReading(filePath)).toBe(false);
                 return Promise.resolve("result");
             });
 
@@ -107,11 +111,13 @@ describe("StorageAccessManager", () => {
             const filePath = "test/file.txt" as FilePathWithPrefix;
             const processor = vi.fn(() => {
                 expect(storageAccessManager.processingFiles.has(filePath)).toBe(true);
+                expect(storageAccessManager.isFileReading(filePath)).toBe(true);
                 return Promise.resolve("data");
             });
 
             await storageAccessManager.processReadFile(filePath, processor);
 
+            expect(storageAccessManager.isFileReading(filePath)).toBe(false);
             expect(storageAccessManager.processingFiles.has(filePath)).toBe(false);
         });
 
@@ -133,6 +139,7 @@ describe("StorageAccessManager", () => {
             const processor = vi.fn().mockRejectedValue(error);
 
             await expect(storageAccessManager.processReadFile(filePath, processor)).rejects.toThrow("read error");
+            expect(storageAccessManager.isFileReading(filePath)).toBe(false);
 
             expect(storageAccessManager.processingFiles.has(filePath)).toBe(false);
         });

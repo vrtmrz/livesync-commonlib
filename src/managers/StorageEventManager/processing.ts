@@ -3,7 +3,11 @@
  * Ordered predecessors need only settle; related prerequisites must succeed before processing starts.
  */
 import type { FileEventItem, FilePath } from "@lib/common/types";
-import { createReconcileEvent } from "@lib/common/models/fileaccess.definition";
+import {
+    AFTER_FILE_EVENT_ACKNOWLEDGED,
+    createReconcileEvent,
+    type FileEventRequest,
+} from "@lib/common/models/fileaccess.definition";
 import type { FileProcessingService } from "@lib/services/base/FileProcessingService";
 import { withLock } from "octagonal-wheels/concurrency/lock";
 import { withSemaphore, type SemaphoreObject } from "octagonal-wheels/concurrency/semaphore";
@@ -84,7 +88,7 @@ function prepareAttempt(
  * Wait for captured dependencies and invoke the host processor when the batch gate permits it.
  * @param state - The manager state used to associate a transient reconciliation event with its durable operation.
  * @param operation - The durable operation being attempted.
- * @param attempt - The current attempt and its captured dependency boundaries.
+ * @param completion - The current attempt and its eventual snapshot acknowledgement.
  * @param canProceed - Whether initialisation granted this operation the batch gate.
  * @param effects - Host callbacks for dependency waits, semaphore access, and processing.
  * @returns A promise which settles after dependency handling and the host processing request complete.
@@ -95,10 +99,11 @@ function prepareAttempt(
 async function executeAttempt(
     state: StorageEventState,
     operation: PendingFileEvent,
-    attempt: FileEventAttempt,
+    completion: SnapshotCompletion,
     canProceed: boolean,
     effects: StorageEventAttemptEffects
 ): Promise<void> {
+    const { attempt } = completion;
     if (!canProceed) {
         if (!attempt.successor)
             throw new Error(`Storage operation cancelled without a successor: ${operation.event.args.file.path}`);
@@ -110,7 +115,16 @@ async function executeAttempt(
     assertSuccessfulFileEvents(await effects.wait(attempt.prerequisites!));
     await withSemaphore(effects.semaphore(), async () => {
         assertFileEventAdmission(attempt);
-        const event = attempt.reconcile ? createReconcileEvent(operation.event) : operation.event;
+        let event: FileEventRequest = attempt.reconcile ? createReconcileEvent(operation.event) : operation.event;
+        if (event.type === "RENAME") {
+            // Keep the handler's cleanup on this attempt, never on the serialised intent.
+            event = {
+                ...event,
+                [AFTER_FILE_EVENT_ACKNOWLEDGED]: (cleanup) => {
+                    completion.cleanup = cleanup;
+                },
+            };
+        }
         state.operations.set(event, operation);
         await effects.requestProcessQueue(event);
     });
@@ -146,9 +160,10 @@ export async function processStorageEventAttempt(
         assertFileEventAdmission(attempt);
         const canProceed = await gate;
         assertFileEventAdmission(attempt);
-        await executeAttempt(state, operation, attempt, canProceed, effects);
+        const completion: SnapshotCompletion = { entry, attempt };
+        await executeAttempt(state, operation, completion, canProceed, effects);
         assertFileEventAdmission(attempt);
-        await effects.completeSnapshot({ entry, attempt });
+        await effects.completeSnapshot(completion);
         completeFileEventAttempt(state, operation, attempt);
     } catch (error) {
         effects.cancelWaiting(operation.event);

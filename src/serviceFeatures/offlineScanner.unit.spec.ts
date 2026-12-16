@@ -25,6 +25,7 @@ import {
     useOfflineScanner,
 } from "./offlineScanner";
 import { prepareDatabaseForUse } from "./prepareDatabaseForUse";
+import { captureFileStatus, flushFileStatus } from "./offlineScanner/fileStatus";
 import { type LogFunction, createInstanceLogFunction } from "@lib/services/lib/logUtils";
 import { BASE_IS_NEW, EVEN, TARGET_IS_NEW } from "@lib/common/models/shared.const.symbols";
 import type { MetaEntry, UXFileInfoStub, FilePathWithPrefix, ObsidianLiveSyncSettings } from "@lib/common/types";
@@ -2136,7 +2137,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         let sizeLimitActive = true;
         let persistedFileStatus: Record<string, number> = {};
         const reflectDatabaseEntryMock = vi.fn().mockResolvedValue({ status: "completed" });
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(true);
+        const deleteFileFromDBMock = vi.fn().mockResolvedValue("deleted");
 
         async function* mockFindAllNormalDocs() {
             yield {
@@ -2187,7 +2188,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
@@ -2298,11 +2299,15 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
     });
 
     it("should treat db-only entry as offline local deletion when last seen mtime is newer", async () => {
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(true);
+        const deleteFileFromDBMock = vi.fn(async (path: string) => (path === "gone.md" ? "deleted" : "skipped"));
+        const log = vi.fn();
+        const set = vi.fn().mockResolvedValue(undefined);
         const reflectDatabaseEntryMock = vi.fn().mockResolvedValue({ status: "completed" });
 
         async function* mockFindAllNormalDocs() {
-            yield { _id: "gone.md", path: "gone.md", size: 100, mtime: 10000, type: "newnote", children: [] };
+            for (const path of ["unknown.md", "gone.md"]) {
+                yield { _id: path, path, size: 100, mtime: 10000, type: "newnote", children: [] };
+            }
         }
 
         const host = {
@@ -2328,8 +2333,8 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 }),
                 keyValueDB: {
                     kvDB: {
-                        get: vi.fn().mockResolvedValue({ "gone.md": 20000 }),
-                        set: vi.fn().mockResolvedValue(undefined),
+                        get: vi.fn().mockResolvedValue({ "gone.md": 20000, "unknown.md": 20000 }),
+                        set,
                     },
                 },
             },
@@ -2341,21 +2346,26 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
 
-        await synchroniseAllFilesBetweenDBandStorage(host, logger, {} as any, {
+        const result = await synchroniseAllFilesBetweenDBandStorage(host, log, {} as any, {
             mode: FullScanModes.NEWER_WINS,
         });
 
+        expect(result).toBe(true);
         expect(deleteFileFromDBMock).toHaveBeenCalledWith("gone.md");
+        expect(deleteFileFromDBMock).toHaveBeenCalledWith("unknown.md");
+        expect(log.mock.calls.some(([, level]) => level === LOG_LEVEL_NOTICE)).toBe(false);
+        await flushFileStatus(captureFileStatus(host.services.keyValueDB));
+        expect(set).toHaveBeenCalledWith("fileStatusMap", { "unknown.md": 20000 });
         expect(reflectDatabaseEntryMock).not.toHaveBeenCalled();
     });
 
     it("should leave a mismatched metadata ID unresolved before an offline deletion decision", async () => {
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(true);
+        const deleteFileFromDBMock = vi.fn().mockResolvedValue("deleted");
         const reflectDatabaseEntryMock = vi.fn().mockResolvedValue({ status: "completed" });
 
         async function* mockFindAllNormalDocs() {
@@ -2405,7 +2415,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
@@ -2505,7 +2515,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         vi.useFakeTimers();
         let persistedFileStatus: Record<string, number> = {};
         const reflectDatabaseEntryMock = vi.fn().mockRejectedValue(new Error("Synthetic reflection failure"));
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(true);
+        const deleteFileFromDBMock = vi.fn().mockResolvedValue("deleted");
         const eventMock = vi.fn();
         const logSpy = vi.fn();
 
@@ -2558,7 +2568,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
@@ -2600,7 +2610,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
         // tombstoned), the delete-db path must not clear the file's last-seen
         // record. Otherwise the next scan reclassifies the doc as database-only
         // and resurrects the deleted file.
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(false);
+        const deleteFileFromDBMock = vi.fn().mockResolvedValue("failed");
         const reflectDatabaseEntryMock = vi.fn().mockResolvedValue({ status: "completed" });
         const kvDBSetMock = vi.fn().mockResolvedValue(undefined);
         const logSpy = vi.fn();
@@ -2645,7 +2655,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
@@ -2670,11 +2680,11 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
     });
 
     it("should keep db-only entry when database mtime is newer than last seen", async () => {
-        const deleteFileFromDBMock = vi.fn().mockResolvedValue(true);
+        const deleteFileFromDBMock = vi.fn().mockResolvedValue("deleted");
         const reflectDatabaseEntryMock = vi.fn().mockResolvedValue({ status: "completed" });
 
         async function* mockFindAllNormalDocs() {
-            yield {
+            const remote = {
                 _id: "remote-new.md",
                 path: "remote-new.md",
                 size: 100,
@@ -2682,6 +2692,8 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 type: "newnote",
                 children: [],
             };
+            yield remote;
+            yield { ...remote, _id: "moved-away.md", path: "moved-away.md", deleted: true };
         }
 
         const host = {
@@ -2707,7 +2719,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 }),
                 keyValueDB: {
                     kvDB: {
-                        get: vi.fn().mockResolvedValue({ "remote-new.md": 10000 }),
+                        get: vi.fn().mockResolvedValue({ "remote-new.md": 10000, "moved-away.md": 10000 }),
                         set: vi.fn().mockResolvedValue(undefined),
                     },
                 },
@@ -2720,7 +2732,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                 fileHandler: {
                     reflectDatabaseEntry: reflectDatabaseEntryMock,
                     storeFileToDB: vi.fn(),
-                    deleteFileFromDB: deleteFileFromDBMock,
+                    deleteFileFromDBIfStorageMissing: deleteFileFromDBMock,
                 },
             },
         } as any;
@@ -2729,7 +2741,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
             mode: FullScanModes.NEWER_WINS,
         });
 
-        expect(reflectDatabaseEntryMock).toHaveBeenCalledWith(
+        expect(reflectDatabaseEntryMock).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ path: "remote-new.md" }),
             null,
             true,
@@ -2783,7 +2795,7 @@ describe("synchroniseAllFilesBetweenDBandStorage", () => {
                     fileHandler: {
                         reflectDatabaseEntry: vi.fn().mockResolvedValue({ status: "completed" }),
                         storeFileToDB: vi.fn().mockResolvedValue(true),
-                        deleteFileFromDB: vi.fn().mockResolvedValue(true),
+                        deleteFileFromDBIfStorageMissing: vi.fn().mockResolvedValue("deleted"),
                     },
                 },
             } as any;

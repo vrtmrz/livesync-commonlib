@@ -18,6 +18,7 @@ import type { LogFunction } from "@lib/services/lib/logUtils.ts";
 import { assertDatabasePathIdentity } from "@lib/pouchdb/pathIdentityCompatibility";
 import {
     deleteDBEntryByPath,
+    deleteDBEntryByPathIfCurrent,
     getDBEntryByPath,
     getDBEntryFromMeta,
     getDBEntryMetaByPath,
@@ -128,6 +129,12 @@ export class EntryManager {
     async deleteDBEntry(path: FilePathWithPrefix | FilePath, opt?: PouchDB.Core.GetOptions): Promise<boolean> {
         await this.checkPathIdentity();
         return await deleteDBEntryByPath(this.serviceHost, this, path, opt);
+    }
+
+    /** Apply the ordinary deletion policy only while the recorded revision is the sole live revision. */
+    async deleteDBEntryIfCurrent(path: FilePathWithPrefix | FilePath, recordedRevision: string): Promise<boolean> {
+        await this.checkPathIdentity();
+        return await deleteDBEntryByPathIfCurrent(this.serviceHost, this, path, recordedRevision);
     }
 
     async storeDeletionAtRevision(path: FilePathWithPrefix | FilePath, baseRevision: string) {

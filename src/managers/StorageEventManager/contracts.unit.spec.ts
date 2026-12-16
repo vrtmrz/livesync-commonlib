@@ -7,13 +7,14 @@ import { createFileEventAttempt } from "./operations";
 import { handleStorageFileEvent, processStorageEventAttempt, type StorageEventAttemptEffects } from "./processing";
 import { appendPendingEventBuffer, persistFileEventSnapshot } from "./snapshot";
 import { createStorageEventState, retainFileEvent, type QueuedFileEvent, type StorageEventBuffer } from "./state";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 import { Semaphore } from "octagonal-wheels/concurrency/semaphore";
 
 /** Create a valid ordinary notification without sharing mutable argument objects between cases. */
-function notification(type: FileEvent["type"] = "CHANGED"): FileEvent {
+function notification(type: FileEvent["type"] = "CHANGED", path = "new.md"): FileEvent {
     return {
         type,
-        file: { path: "new.md" as FilePath, name: "new.md", stat: { ctime: 1, mtime: 2, size: 3, type: "file" } },
+        file: { path: path as FilePath, name: path, stat: { ctime: 1, mtime: 2, size: 3, type: "file" } },
     };
 }
 
@@ -67,6 +68,84 @@ function admissionFixture() {
 }
 
 describe("exported storage-event boundary decisions", () => {
+    it.each([
+        ["RENAME", "CHANGED", "new.md", 0, true],
+        ["RENAME", "CREATE", "OLD.md", 0, true],
+        ["DELETE", "CREATE", "new.md", 0, true],
+        ["CHANGED", "DELETE", "new.md", 0, true],
+        ["CHANGED", "CHANGED", "new.md", 0, false],
+        ["RENAME", "CREATE", "Café.md", 0, false],
+        ["RENAME", "CREATE", "Café.md", 1, true],
+    ] as const)("orders %s before %s on %s with normalisation v%i when required", async (first, next, path, version, waits) => {
+        const { effects, state } = admissionFixture();
+        effects.settings = () => ({
+            ...DEFAULT_SETTINGS, isConfigured: true, handleFilenameCaseSensitive: false, pathNormalizationVersion: version,
+        });
+        const selected = promiseWithResolvers<boolean>();
+        vi.mocked(effects.isTarget).mockImplementationOnce(() => selected.promise);
+        const oldPath = path === "Café.md" ? path.normalize("NFD") : "old.md";
+        const admit = (event: FileEvent) => admitStorageEvents(state, [event], undefined, effects);
+        const earlier = admit(first === "RENAME" ? { ...notification(first), oldPath } : notification(first));
+        const later = admit(notification(next, path));
+        try {
+            await admit(notification("CREATE", "other.md"));
+            // Only the blocked selection and the unrelated file can start when ordering is required.
+            expect(effects.isTarget).toHaveBeenCalledTimes(waits ? 2 : 3);
+            if (!waits) await later;
+        } finally {
+            selected.resolve(true);
+        }
+        await Promise.all([earlier, later]);
+        const related = vi.mocked(effects.enqueue).mock.calls
+            .map(([event]) => event)
+            .filter((event) => event.args.file.path !== "other.md");
+        expect(related.map((event) => event.type)).toEqual(waits ? [first, next] : [next, first]);
+        expect(state.admissions.size).toBe(0);
+    });
+
+    it("keeps a re-entrant deletion behind an admission which has just started", async () => {
+        const { effects, state } = admissionFixture();
+        let nested: Promise<void> | undefined;
+        vi.mocked(effects.onStorageFileEvent).mockImplementationOnce(() => {
+            nested = admitStorageEvents(state, [notification("DELETE")], undefined, effects);
+        });
+        await admitStorageEvents(state, [notification("CHANGED")], undefined, effects);
+        await nested;
+        expect(vi.mocked(effects.enqueue).mock.calls.map(([event]) => event.type)).toEqual(["CHANGED", "DELETE"]);
+        expect(state.admissions.size).toBe(0);
+    });
+
+    it.each(["filtered", "failed"])("releases a %s middle rename only after its predecessor", async (outcome) => {
+        const { effects, state } = admissionFixture();
+        const selected = promiseWithResolvers<boolean>();
+        vi.mocked(effects.isTarget).mockImplementationOnce(() => selected.promise);
+        const middle = notification("RENAME", "c.md");
+        const failure = new Error("selection failed");
+        effects.isFolder = (file) => {
+            if (file !== middle.file) return false;
+            if (outcome === "failed") throw failure;
+            return true;
+        };
+        const admit = (event: FileEvent) => admitStorageEvents(state, [event], undefined, effects);
+        const first = admit({ ...notification("RENAME", "b.md"), oldPath: "a.md" });
+        const second = admit({ ...middle, oldPath: "b.md" });
+        const last = admit(notification("DELETE", "c.md"));
+        const settled = Promise.allSettled([first, second, last]);
+        try {
+            await admit(notification("CREATE", "other.md"));
+            expect(effects.enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ type: "CREATE" }));
+        } finally {
+            selected.resolve(true);
+        }
+        const results = await settled;
+        expect(results.map((result) => result.status)).toEqual([
+            "fulfilled", outcome === "failed" ? "rejected" : "fulfilled", "fulfilled",
+        ]);
+        if (outcome === "failed") expect(effects.reportFailure).toHaveBeenCalledExactlyOnceWith(failure);
+        expect(vi.mocked(effects.enqueue).mock.calls.map(([event]) => event.type)).toEqual(["CREATE", "RENAME", "DELETE"]);
+        expect(state.admissions.size).toBe(0);
+    });
+
     it("uses the opt-in selector only for internal events", async () => {
         const f = admissionFixture();
         f.effects.settings = () => ({ ...DEFAULT_SETTINGS, isConfigured: true, syncInternalFiles: false });

@@ -9,9 +9,10 @@ import {
     canApplyRestoredDeletion,
 } from "./selection";
 import { storeFileToDBFromRevision } from "./saving";
-import { deleteFileFromDBIfPresent } from "./deletion";
+import { deleteFileFromDBIfPresent, reconcileRecreatedFile } from "./deletion";
 import { renameFileInDBCore } from "./renaming";
-import { isFolderInfo } from "./storage";
+import { isFileAtExactPath, isFolderInfo } from "./storage";
+import { isDeletedEntry } from "@lib/common/utils.doc";
 import { dbToStorageCore } from "./reflection";
 
 import { LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
@@ -25,7 +26,7 @@ import type {
     UXFolderInfo,
 } from "@lib/common/types";
 
-import { isReconcileEvent } from "@lib/common/models/fileaccess.definition";
+import { requiresFileEventReconciliation } from "@lib/common/models/fileaccess.definition";
 
 import { EVENT_CONFLICT_CANCELLED } from "@lib/events/coreEvents";
 import { shouldBeIgnored } from "@lib/string_and_binary/path";
@@ -41,7 +42,7 @@ import type { FileHandlerContext, RestoredFileEventAction } from "./context";
  * @remarks Operation intent is revalidated under related document locks. Policy skips, retained failures, and conservative conflict handling retain their original meanings.
  */
 export async function processFileEvent(ctx: FileHandlerContext, item: FileEventItem): Promise<boolean> {
-    if (item.restoredFromPreviousRuntime || isReconcileEvent(item)) {
+    if (requiresFileEventReconciliation(item)) {
         return await processRestoredFileEvent(ctx, item);
     }
     // Acquire ordinary content only when its queued operation runs. Restored
@@ -55,7 +56,7 @@ export async function processFileEvent(ctx: FileHandlerContext, item: FileEventI
     }
     const relatedPath = type === "RENAME" ? eventItem.oldPath : type === "DELETE" ? eventItem.renameTarget : undefined;
     const eventPaths = relatedPath === undefined ? [path] : [path, relatedPath as FilePathWithPrefix];
-    return await withFileEventPaths(ctx, eventPaths, async () => {
+    return await withFileEventPaths(ctx, eventPaths, async (isSameDocument) => {
         if (!(await isCurrentPathSelected(ctx, path))) {
             return shouldBeIgnored(path) || !(await ctx.vault.isTargetFile(path, { skipCaseCollisionCheck: true }));
         }
@@ -70,16 +71,24 @@ export async function processFileEvent(ctx: FileHandlerContext, item: FileEventI
             }
             case "DELETE":
                 try {
-                    if (!(await canRecordStorageDeletion(ctx, item))) return true;
+                    if (!(await canRecordStorageDeletion(ctx, item))) {
+                        // A move out of selection can only remove the source. An ordinary
+                        // DELETE can also reveal a recreation with no subsequent CREATE.
+                        return await reconcileRecreatedFile(ctx, path, item);
+                    }
                 } catch {
                     return false;
                 }
-                return await deleteFileFromDBIfPresent(ctx, item.args.file);
+                return await deleteFileFromDBIfPresent(ctx, item.args.file, item);
             case "RENAME":
+                // Reuse the IDs compared when taking the locks. A change of spelling
+                // within one document must never delete that document as the source.
                 return await renameFileInDBCore(
                     ctx,
                     item.args.file as UXFileInfoStub,
-                    item.args.oldPath as FilePathWithPrefix
+                    item.args.oldPath as FilePathWithPrefix,
+                    isSameDocument,
+                    item
                 );
             case "INTERNAL":
                 // this should be handled on the other module.
@@ -129,9 +138,9 @@ async function processRestoredFileEvent(ctx: FileHandlerContext, item: FileEvent
                 return stored && action.complete !== false;
             }
             case "delete":
-                return await deleteFileFromDBIfPresent(ctx, action.path);
+                return await deleteFileFromDBIfPresent(ctx, action.path, item);
             case "rename":
-                return await renameFileInDBCore(ctx, action.file, action.oldPath, true);
+                return await renameFileInDBCore(ctx, action.file, action.oldPath, isSameDocument, item);
         }
     });
 }
@@ -166,6 +175,9 @@ async function planRestoredFileEvent(
                     : { kind: "none" };
             }
             const current = await ctx.host.storage().getStub(path);
+            if (isFileAtExactPath(current, path) && (await isCurrentFileSelected(ctx, current))) {
+                return { kind: "store", file: current };
+            }
             return current === null && (await canApplyRestoredDeletion(ctx, path))
                 ? { kind: "delete", path: path as FilePath }
                 : { kind: "none" };
@@ -257,7 +269,7 @@ export async function processReplicatedDocument(
  * @param newPath - The current rename destination.
  * @param oldPath - The original rename source.
  * @returns A current-target save, a remaining rename, or a selection skip.
- * @remarks The caller holds the shared document lock. The current target and stored path are inspected in the original order.
+ * @remarks The rename handler checks the recorded spelling under the same lock.
  */
 async function planSameDocumentRename(
     ctx: FileHandlerContext,
@@ -267,15 +279,6 @@ async function planSameDocumentRename(
     const currentTarget = getExactCurrentFile(ctx, await ctx.host.storage().getStub(newPath), newPath);
     if (!currentTarget || !(await isCurrentFileSelected(ctx, currentTarget))) {
         return { kind: "none" };
-    }
-    const entry = await ctx.host.db().readEntryMeta(newPath, undefined, true);
-    if (
-        entry &&
-        !entry.deleted &&
-        !entry._deleted &&
-        ctx.host.storage().normalisePath(ctx.host.getPath(entry)) === ctx.host.storage().normalisePath(newPath)
-    ) {
-        return { kind: "store", file: currentTarget };
     }
     return { kind: "rename", file: currentTarget, oldPath };
 }
@@ -310,8 +313,9 @@ async function planCrossDocumentRename(
         if (!sourceWasInspected || currentSourceItem !== null || !(await canApplyRestoredDeletion(ctx, oldPath))) {
             return { kind: "store", file: currentTarget, complete: sourceWasInspected };
         }
-        const sourceEntry = await ctx.host.db().readEntryMeta(oldPath, undefined, true);
-        if (!sourceEntry || sourceEntry.deleted || sourceEntry._deleted) {
+        const db = ctx.host.db();
+        const sourceEntry = await db.readEntryMeta(oldPath, undefined, true);
+        if (!sourceEntry || (isDeletedEntry(sourceEntry) && !(await db.readConflictedRevs(oldPath)).length)) {
             // The source deletion is already represented. Reconcile the
             // current target without forcing another rename revision.
             return { kind: "store", file: currentTarget };

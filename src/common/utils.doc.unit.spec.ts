@@ -1,14 +1,29 @@
 import { describe, expect, it } from "vitest";
-import { isDeletedEntry, isNotFoundError, isTombstoneRevision } from "./utils.doc";
+import {
+    hasReportedConflicts,
+    isDeletedEntry,
+    isLogicalDeletion,
+    isNotFoundError,
+    isTombstoneRevision,
+} from "./utils.doc";
+
+describe("hasReportedConflicts", () => {
+    it("requires at least one reported revision", () => {
+        expect(hasReportedConflicts({})).toBe(false);
+        expect(hasReportedConflicts({ _conflicts: [] })).toBe(false);
+        expect(hasReportedConflicts({ _conflicts: ["2-other"] })).toBe(true);
+    });
+});
 
 describe("revision deletion markers", () => {
     it.each([
-        { entry: {}, tombstone: false, deleted: false },
-        { entry: { _deleted: false, deleted: true }, tombstone: false, deleted: true },
-        { entry: { _deleted: true, deleted: false }, tombstone: true, deleted: true },
-        { entry: { _deleted: true, deleted: true }, tombstone: true, deleted: true },
-    ])("classifies the raw markers $entry", ({ entry, tombstone, deleted }) => {
+        { entry: {}, tombstone: false, logical: false, deleted: false },
+        { entry: { _deleted: false, deleted: true }, tombstone: false, logical: true, deleted: true },
+        { entry: { _deleted: true, deleted: false }, tombstone: true, logical: false, deleted: true },
+        { entry: { _deleted: true, deleted: true }, tombstone: true, logical: false, deleted: true },
+    ])("classifies the raw markers $entry", ({ entry, tombstone, logical, deleted }) => {
         expect(isTombstoneRevision(entry)).toBe(tombstone);
+        expect(isLogicalDeletion(entry)).toBe(logical);
         expect(isDeletedEntry(entry)).toBe(deleted);
     });
 });

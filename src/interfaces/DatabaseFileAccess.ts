@@ -25,6 +25,9 @@ export interface LiveContentFilename {
     normalizationVersion: number;
 }
 
+/** Current Metadata and competing revisions from the same database read. */
+export type RevisionInfo = Pick<MetaEntry, "_id" | "_rev" | "_conflicts" | "_deleted" | "deleted">;
+
 export interface DatabaseFileAccess {
     /** Strict reads preserve ordinary absence but reject failed I/O or incomplete content. */
     readEntryMeta: DatabaseFileAccess["fetchEntryMeta"];
@@ -36,8 +39,18 @@ export interface DatabaseFileAccess {
      * Read the spelling stored on an exact revision of a known document, without loading Chunks.
      * Missing revisions and unrecorded names return undefined. Other read failures reject.
      */
-    readRevisionPath?(documentId: DocumentID, revision: string): Promise<string | undefined>;
+    readRevisionPath(documentId: DocumentID, revision: string): Promise<string | undefined>;
+    /** Include deleted Metadata and the current conflict list. Missing entries return false. */
+    readRevisionInfo(path: FilePathWithPrefix): Promise<RevisionInfo | false>;
+    /** Check whether a current logical deletion is a direct child of the recorded revision. */
+    hasDeletionFromRevision(current: RevisionInfo, recordedRevision: string): Promise<boolean>;
+    /** A supplied revision discards that specific branch during conflict resolution. */
     delete: (file: UXFileInfoStub | FilePathWithPrefix, rev?: string) => Promise<boolean>;
+    /**
+     * Apply normal deletion settings only if the recorded revision is still current and unconflicted.
+     * Return false if the file is no longer selected or the write cannot be completed.
+     */
+    deleteIfCurrent(path: FilePathWithPrefix, recordedRevision: string): Promise<boolean>;
     store: (file: UXFileInfo, force?: boolean, skipCheck?: boolean) => Promise<boolean>;
     /**
      * Store a child of the exact supplied revision, even after that branch has advanced.

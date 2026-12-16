@@ -56,7 +56,7 @@ function fixture(paths: string[] = [], documents: string[] = []) {
     let selectedKV = kv;
     const fileHandler = {
         storeFileToDB: vi.fn(async (_file: { path: string }) => true),
-        deleteFileFromDB: vi.fn(async (_path: string) => true),
+        deleteFileFromDBIfStorageMissing: vi.fn(async (_path: string) => "deleted" as const),
         canSkipUnchangedFile: vi.fn(async (_file: { path: string }) => false),
         tryRecordUntrackedFileRevision: vi.fn().mockResolvedValue(false),
     };
@@ -317,9 +317,10 @@ describe("offline scan database readiness", () => {
                     scan.kv.get.mockImplementation(async (key: string) =>
                         key === "fileStatusMap" ? { [path]: 10000 } : undefined
                     );
-                    scan.fileHandler.deleteFileFromDB.mockImplementation(() => {
+                    scan.fileHandler.deleteFileFromDBIfStorageMissing.mockImplementation(async () => {
                         started.resolve();
-                        return finish.promise;
+                        await finish.promise;
+                        return "deleted" as const;
                     });
                 }
                 const options = side === "storage" ? { extraOnRemote: ExtraOnRemote.DELETE_LOCAL_MISSING } : {};

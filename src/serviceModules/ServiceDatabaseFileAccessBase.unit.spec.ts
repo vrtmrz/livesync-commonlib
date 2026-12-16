@@ -150,6 +150,48 @@ describe("ServiceDatabaseFileAccessBase local database observers", () => {
         await expect(service.findLiveContentRevisions(path, "local bytes")).resolves.toEqual([]);
     });
 
+    describe("hasDeletionFromRevision", () => {
+        const current = { _id: "deleted.md" as DocumentID, _rev: "2-edit" };
+        const edit = { ok: current };
+        const deletion = { _rev: "2-deletion", deleted: true, _revisions: { start: 2, ids: ["deletion", "base"] } };
+
+        function checkDeletion(leaves: unknown) {
+            const database = new PouchDB<EntryDoc>(`deletion-history-${++databaseSequence}`, { adapter: "memory" });
+            databases.push(database);
+            const service = createService(database, current._id, undefined, undefined, async () => leaves);
+            return service.hasDeletionFromRevision(current, "1-base");
+        }
+
+        it.each([
+            { reason: "unexpected response", leaves: {} },
+            { reason: "winner advanced between reads", leaves: [{ ok: deletion }] },
+            { reason: "missing leaf after a match", leaves: [edit, { ok: deletion }, { missing: "2-other" }] },
+        ])("requires a retry for an incomplete tree ($reason)", async ({ leaves }) => {
+            await expect(checkDeletion(leaves)).rejects.toMatchObject({
+                failure: {
+                    documentId: current._id,
+                    resources: ["local-database"],
+                    cause: new Error("Incomplete revision tree"),
+                },
+            });
+        });
+
+        it.each([undefined, { start: 2, ids: [] }, { start: 2, ids: ["other", "base"] }])(
+            "requires a retry when the deletion history does not identify the leaf (%j)",
+            async (_revisions) => {
+                await expect(checkDeletion([edit, { ok: { ...deletion, _revisions } }])).rejects.toMatchObject({
+                    failure: { documentId: current._id, cause: new Error("Invalid deletion history") },
+                });
+            }
+        );
+
+        it("cannot prove a deletion from a tombstone or a history without the parent", async () => {
+            await expect(checkDeletion([edit, { ok: { ...deletion, _deleted: true } }])).resolves.toBe(false);
+            const truncated = { ...deletion, _revisions: { start: 2, ids: ["deletion"] } };
+            await expect(checkDeletion([edit, { ok: truncated }])).resolves.toBe(false);
+        });
+    });
+
     it("passes the per-call observer to conflicted-revision metadata reads", async () => {
         const id = "local-conflicts.md" as DocumentID;
         const path = "local-conflicts.md" as FilePathWithPrefix;
@@ -320,6 +362,9 @@ describe("ServiceDatabaseFileAccessBase.hasContentInRevisionHistory", () => {
         expect([after._rev, ...(after._conflicts ?? [])]).toContain(response.rev);
         expect(after._conflicts).toHaveLength(1);
         const service = createService(target, id);
+        const current = { _id: id, _rev: after._rev };
+        await expect(service.hasDeletionFromRevision(current, displayedRevision)).resolves.toBe(true);
+        await expect(service.hasDeletionFromRevision(current, targetBase._rev)).resolves.toBe(false);
         await expect(service.findContentRevisions(path, "displayed edit", response.rev)).resolves.not.toContain(
             response.rev
         );

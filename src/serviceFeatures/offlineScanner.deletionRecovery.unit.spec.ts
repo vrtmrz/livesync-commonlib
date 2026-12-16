@@ -223,15 +223,15 @@ it("flushes a previous mode's pending observation before the next scan reloads i
     vi.useFakeTimers();
     const f = fixture();
     f.doc.deleted = false;
-    const deleteFileFromDB = vi.fn(async () => true);
+    const deleteFileFromDBIfStorageMissing = vi.fn(async () => "deleted" as const);
     Object.assign(f.host.serviceModules.fileHandler, {
         reflectDatabaseEntry: vi.fn(async () => ({ status: "completed" })),
-        deleteFileFromDB,
+        deleteFileFromDBIfStorageMissing,
     });
     await synchroniseAllFilesBetweenDBandStorage(f.host as any, vi.fn(), {} as any, { mode: FullScanModes.DB_APPLY });
     f.files.clear();
     await synchroniseAllFilesBetweenDBandStorage(f.host as any, vi.fn(), {} as any, { mode: FullScanModes.NEWER_WINS });
-    expect(deleteFileFromDB).toHaveBeenCalledExactlyOnceWith(f.doc.path);
+    expect(deleteFileFromDBIfStorageMissing).toHaveBeenCalledExactlyOnceWith(f.doc.path);
 });
 
 it("retains post-removal warning and cause in scan diagnostics", async () => {

@@ -92,6 +92,7 @@ export async function persistFileEventSnapshot(
 ): Promise<void> {
     retainBufferedFileEvents(state, buffer.read());
     for (const event of io.waitingEvents()) retainFileEvent(state, event, false);
+    let cleanup: SnapshotCompletion["cleanup"];
     // Preserve the original microtask start, including the first save.
     const save = state.snapshotTail.then(async () => {
         if (!markCompletion(state, completion)) return;
@@ -105,12 +106,17 @@ export async function persistFileEventSnapshot(
             throw error;
         }
         for (const entry of plan.completed) {
-            if (state.pendingSnapshot.get(entry.event) === entry) state.pendingSnapshot.delete(entry.event);
+            if (state.pendingSnapshot.get(entry.event) !== entry) continue;
+            state.pendingSnapshot.delete(entry.event);
+            if (entry === completion?.entry) cleanup = completion.cleanup;
         }
         io.updateStatus();
     });
     state.snapshotTail = save.catch(() => {});
     await save;
+    // A failed save still needs the recorded revision for replay. Only clean up
+    // after success and outside the snapshot writer, as cleanup may reacquire a document lock.
+    if (cleanup) await cleanup();
 }
 
 const APPEND_YIELD_MS = 50;
@@ -189,14 +195,15 @@ export function appendPendingEventBuffer(
 }
 
 /** Acknowledge one entry in memory, deleting its buffer only when the last entry completes. */
-export function acknowledgeOrderedEntry(
+export async function acknowledgeOrderedEntry(
     state: StorageEventState,
     ordered: OrderedStorageEventState,
     entry: PendingSnapshotEntry,
     updateStatus: () => void,
     completion?: SnapshotCompletion
 ): Promise<void> {
-    return writeOrderedStore(state, async () => {
+    let cleanup: (() => Promise<void>)[] | undefined;
+    await writeOrderedStore(state, async () => {
         if (completion) assertFileEventAdmission(completion.attempt);
         if (state.pendingSnapshot.get(entry.event) !== entry) return;
         if (completion && entry.operation?.attempt !== completion.attempt) return;
@@ -204,10 +211,18 @@ export function acknowledgeOrderedEntry(
         const buffer = entry.savedBuffer!;
         if (buffer.remaining === 1) await ordered.store.remove(buffer.key);
         buffer.remaining--;
+        // A restart replays the whole buffer. Keep each entry's cleanup until
+        // the last acknowledgement successfully removes the buffer.
+        if (completion?.cleanup) (buffer.cleanup ??= []).push(completion.cleanup);
+        if (buffer.remaining === 0) cleanup = buffer.cleanup;
         if (entry.operation) ordered.pendingOperations--;
         state.pendingSnapshot.delete(entry.event);
         updateStatus();
     });
+    if (cleanup) {
+        // Run in acknowledgement order outside the writer so tasks can reacquire document locks.
+        for (const task of cleanup) await task();
+    }
 }
 
 /** Retire a saved buffer with no effects to replay. */

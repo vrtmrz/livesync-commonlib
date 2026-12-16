@@ -88,7 +88,7 @@ This ordering does not mean that storage unconditionally overwrites the replay r
 
 The storage-event snapshot retains every accepted operation while it is buffered, waiting for a batch boundary, or in a handler. It remains there until the operation has a durable local result, is proved already represented or safely covered by a successful successor, or ends in a skip explicitly allowed by policy. A `false` handler result or exception leaves the saved operation pending. A failed initial snapshot prevents the handler from starting; a later snapshot failure is reported and cannot be treated as completion. Ordered snapshot writes prevent an older asynchronous save from replacing a newer pending view. The snapshot records operation intent, not file content, and cannot recover bytes or events which the host never persisted or delivered; the full scan continues to observe current storage state.
 
-A restored event is an operation intent which must be revalidated against the current exact storage path before it can cause a database side effect. Its saved file stub, timestamps, and optional editor cache describe the earlier observation; they are not authoritative file content after a restart. Whenever an inclusion is still applicable, the handler reads a fresh stub and current content when the operation runs. Whenever an ordinary deletion's expected absence is contradicted by a current storage item, that deletion is suppressed and the full scan evaluates that current item instead.
+A restored event is an operation intent which must be revalidated against the current exact storage path before it can cause a database side effect. Its saved file stub, timestamps, and optional editor cache describe the earlier observation; they are not authoritative file content after a restart. Whenever an inclusion is still applicable, the handler reads a fresh stub and current content when the operation runs. A current item at the saved path prevents an ordinary deletion. The built-in handler reconciles a selected file recreated at that exact path, even if no further notification arrives.
 
 For this check, an exact path means that the canonical path returned by storage has the saved spelling after ordinary separator normalisation. A file returned only through a case-insensitive lookup does not prove the saved inclusion path. A same-ID rename remains the explicit case-change path described below.
 
@@ -99,7 +99,7 @@ The standard-file revalidation contract is:
 | `CREATE` or `CHANGED`                   | The path is still a selected regular file                           | Store the current stub and content; do not use saved content as a historical version |
 | `CREATE` or `CHANGED`                   | The path is absent, no longer selected, or no longer a regular file | Do not replay the inclusion                                                          |
 | `DELETE` without `renameTarget`          | The selected path remains absent                                    | Apply the saved path's deletion intent                                               |
-| `DELETE` without `renameTarget`          | Any current storage item occupies the path                          | Suppress the stale deletion                                                          |
+| `DELETE` without `renameTarget`          | Any current storage item occupies the path                          | Suppress the deletion and reconcile a selected file at the exact path               |
 | `DELETE` retaining `renameTarget`       | Current source selection and rename-exclusion checks permit deletion | Apply the old document's deletion, including a deliberately excluded same-ID destination |
 | `RENAME` between distinct document IDs  | The new selected path exists                                        | Admit the inclusion half using the new path's current stub and content               |
 | `RENAME` between distinct document IDs  | The old selected path is absent                                     | Admit the deletion half for the old path                                             |
@@ -153,6 +153,13 @@ These names explain the table only. The source constants remain the API.
 
 The Cartesian `resolveFilePairAction` unit test is the executable counterpart of this matrix. Change the implementation, table, and test together.
 
+The last-seen timestamp selects a candidate for deletion. The file handler
+then checks that the file is still absent and identifies the revision last
+saved or reflected on this device. The scanner clears the last-seen record
+only when `deleteFileFromDBIfStorageMissing` returns `deleted`. If the recorded
+revision cannot be verified, the handler returns `skipped` and the scan
+continues. Read and write failures remain retryable.
+
 ## Pair processing result
 
 Each selected pair finishes in one of three states:
@@ -205,7 +212,7 @@ Focused two-pass coverage starts with a `DB_APPLY` reflection whose file handler
 - the failed path is retried through `dbToStorage`;
 - no success event or success log is emitted;
 - the database mtime does not enter the last-seen map; and
-- `deleteFileFromDB` is not called.
+- `deleteFileFromDBIfStorageMissing` is not called.
 
 Full-scan coverage also verifies that the strict default returns `false`, an ordinary-start-up scan which explicitly continues returns `completed-with-file-failures` while logging the affected path at verbose level, and a later clean scan returns `true`.
 

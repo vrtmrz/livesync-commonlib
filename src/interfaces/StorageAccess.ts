@@ -14,6 +14,8 @@ export interface IStorageAccessManager {
     processWriteFile<T>(file: UXFileInfoStub | FilePathWithPrefix, proc: () => Promise<T>): Promise<T>;
     processReadFile<T>(file: UXFileInfoStub | FilePathWithPrefix, proc: () => Promise<T>): Promise<T>;
     isFileProcessing(file: UXFileInfoStub | FilePathWithPrefix): boolean;
+    /** Report whether the path is inside an actual read operation. */
+    isFileReading(file: UXFileInfoStub | FilePathWithPrefix): boolean;
     recentlyTouched(file: FileWithStatAsProp | FileWithFileStat): boolean;
     touch(file: FileWithStatAsProp | FileWithFileStat): void;
     clearTouched(): void;
