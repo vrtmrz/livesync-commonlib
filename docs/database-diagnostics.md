@@ -9,6 +9,8 @@ status: unreleased
 
 The focused `/diagnostics` entry supplies read-only database usage analysis and integrity inspection. Hosts choose original names or temporary pseudonyms before each run, provide progress and cancellation controls, and present the resulting reports. Analysis uses the original identifiers; name projection happens afterwards.
 
+For recovery of initial-format files, pass an exact raw revision to `isLegacyInlineNote`. Once identified, `readLegacyInlineContent` returns the decoded bytes as a Blob, or `undefined` for a deletion without a retained body. Invalid Base64 raises an error. Both helpers are read-only. [Sunset of the initial inline file format](adr/2026_12_inline_note_sunset.md).
+
 Usage retains the existing available-revision selection and incremental chunk accounting. The first processed reference counts a chunk as unique; later references count it as shared. Sizes count JavaScript string units, as in the existing report. These columns do not measure physical database size or establish whether a chunk can be deleted.
 
 Usage progress emits a `reading` phase while it discovers revisions, with `idsProcessed` and `revisionsProcessed` retained for existing consumers. `processed` counts settled available-revision reads, including failures; `total` grows as available revisions are discovered and is not final until enumeration finishes. The analyser does not pre-scan to calculate a total. The separate `accounting` phase has a fixed work-item total and yields between batches so the host can respond to cancellation. Cancellation during reading retains collected evidence; cancellation during accounting omits incomplete rows and orphan statistics. A failing progress callback does not change the result.

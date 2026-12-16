@@ -56,6 +56,8 @@ export type EntryBase = {
      * Deleted flag.
      */
     deleted?: boolean;
+    /** A logical deletion can lack the former file bytes. Empty retained files leave this field absent. */
+    hasRetainedContent?: false;
 };
 
 export type EdenChunk = {
