@@ -1,5 +1,8 @@
+import type { DocumentID, FilePath, PlainEntry } from "./models/db.type";
 import { describe, expect, it } from "vitest";
 import {
+    createDeletedEntry,
+    deletionContentMarker,
     hasReportedConflicts,
     isDeletedEntry,
     isLogicalDeletion,
@@ -59,4 +62,32 @@ describe("isNotFoundError", () => {
         expect(() => isNotFoundError(404)).toThrow();
         expect(() => isNotFoundError(true)).toThrow();
     });
+});
+
+it("dates a new logical deletion without mutating the source or discarding retained chunks", () => {
+    const source: PlainEntry = {
+        _id: "a.md" as DocumentID,
+        path: "a.md" as FilePath,
+        type: "plain",
+        ctime: 1,
+        mtime: 1,
+        size: 1,
+        _deleted: true,
+        children: ["h:content"],
+        eden: {},
+    };
+    const started = Date.now();
+    const successor = createDeletedEntry(source);
+    expect(successor._deleted).toBeUndefined();
+    expect(successor).toMatchObject({ deleted: true, mtime: expect.any(Number), children: source.children });
+    expect(successor.mtime).toBeGreaterThanOrEqual(started);
+    expect(successor.mtime).toBeLessThanOrEqual(Date.now());
+    expect(source).toMatchObject({ _deleted: true, mtime: 1, children: ["h:content"] });
+    expect(source.deleted).toBeUndefined();
+});
+
+it("marks a deletion only when the old file had no retained body", () => {
+    expect(deletionContentMarker({ _deleted: true, hasRetainedContent: false })).toEqual({ hasRetainedContent: false });
+    expect(deletionContentMarker({ deleted: true })).toEqual({});
+    expect(deletionContentMarker({ hasRetainedContent: false })).toEqual({});
 });

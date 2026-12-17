@@ -25,7 +25,13 @@ import type { LayeredChunkManager as ChunkManager } from "@lib/managers/LayeredC
 import type { ChunkWriteOptions } from "@lib/managers/LayeredChunkManager/types";
 import { serialized } from "octagonal-wheels/concurrency/lock";
 import { createTextBlob, getFileRegExp, isTextBlob } from "@lib/common/utils";
-import { hasReportedConflicts, isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
+import {
+    createDeletedEntry,
+    deletionContentMarker,
+    hasReportedConflicts,
+    isDeletedEntry,
+    tryGetFilePath,
+} from "@lib/common/utils.doc";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
@@ -382,7 +388,7 @@ async function putDBEntryInternal(
             size: data.size,
             ...(revisionTarget.mode === "live-base" && note.deleted && {
                 deleted: true,
-                ...(note.hasRetainedContent === false && { hasRetainedContent: false as const }),
+                ...deletionContentMarker(note),
             }),
             type: note.datatype,
             eden: {},
@@ -573,7 +579,7 @@ async function readDBEntryMeta(
             // Continuous changes cannot establish a current revision safely.
             if (!obj) return false;
         }
-        const deleted: boolean | undefined = obj._deleted || (obj as unknown as { deleted?: boolean }).deleted;
+        const deleted: boolean | undefined = obj._deleted || ("deleted" in obj ? obj.deleted : undefined);
         if (!includeDeleted && deleted) return false;
         if (obj.type && obj.type == "leaf") {
             //do nothing for leaf;
@@ -591,7 +597,7 @@ async function readDBEntryMeta(
                 ctime: note.ctime,
                 mtime: note.mtime,
                 size: note.size,
-                ...(deleted && note.hasRetainedContent === false && { hasRetainedContent: false as const }),
+                ...deletionContentMarker(obj),
                 // _deleted: obj._deleted,
                 _rev: obj._rev,
                 _conflicts: obj._conflicts,
@@ -679,7 +685,7 @@ async function respondEntryFromMeta(
     waitForReady: boolean,
     localOnly = false
 ) {
-    const deleted = meta.deleted ?? meta._deleted ?? undefined;
+    const deleted = meta._deleted || meta.deleted;
     if (dump) {
         let conflicts: EntryDocResponse;
         try {
@@ -756,7 +762,7 @@ async function respondEntryFromMeta(
             ctime: meta.ctime,
             mtime: meta.mtime,
             size: meta.size,
-            ...(deleted && meta.hasRetainedContent === false && { hasRetainedContent: false as const }),
+            ...deletionContentMarker(meta),
             _rev: meta._rev,
             children: meta.children,
             datatype: meta.type,
@@ -883,16 +889,9 @@ async function deleteEntry(
                     return false;
                 }
                 if (obj.type == "newnote" || obj.type == "plain") {
-                    if (revDeletion) {
-                        obj._deleted = true;
-                    } else {
-                        obj.deleted = true;
-                        obj.mtime = Date.now();
-                        if (settings.deleteMetadataOfDeletedFiles) {
-                            obj._deleted = true;
-                        }
-                    }
-                    const r = await localDatabase.put(obj, { force });
+                    const deletion = revDeletion ? { ...obj, _deleted: true } : createDeletedEntry(obj);
+                    if (settings.deleteMetadataOfDeletedFiles) deletion._deleted = true;
+                    const r = await localDatabase.put<EntryDoc>(deletion, { force });
 
                     log(
                         `Entry removed: [${revDeletion ? "REV" : "DEL"}] ${path} (${obj._id.substring(0, 8)}-${r.rev})`
@@ -934,10 +933,7 @@ export async function storeDeletionByPathAtRevision(
                 if (obj.type !== "plain" && obj.type !== "newnote") {
                     return false;
                 }
-                delete obj._deleted;
-                obj.deleted = true;
-                obj.mtime = Date.now();
-                const result = await localDatabase.put(obj, { force: true });
+                const result = await localDatabase.put(createDeletedEntry(obj), { force: true });
                 log(`Entry soft-deleted from revision: ${path} (${obj._id.substring(0, 8)}-${result.rev})`);
                 return result;
             })) ?? false

@@ -60,6 +60,11 @@ export function expandFilePathPrefix(path: FilePathWithPrefix | FilePath): [stri
     const [prefix, body] = splitPathNamespace(path);
     return [prefix, body as FilePathWithPrefix];
 }
+/** Recognise a file URI independently of scheme case. Ordinary colons in Vault names are allowed. */
+export function isFileURI(path: string): boolean {
+    return /^file:/i.test(path);
+}
+
 export function expandDocumentIDPrefix(id: DocumentID): [string, FilePathWithPrefix] {
     for (const prefix of [CHeader, PREFIX_OBFUSCATED]) {
         if (id.startsWith(prefix)) {

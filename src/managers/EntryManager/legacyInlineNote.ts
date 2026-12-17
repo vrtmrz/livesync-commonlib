@@ -1,37 +1,30 @@
-import { tryConvertBase64ToArrayBuffer } from "../../string_and_binary/convert.ts";
-import type { DocumentID, FilePathWithPrefix } from "../../common/types.ts";
+import { tryConvertBase64ToArrayBuffer } from "@lib/string_and_binary/convert.ts";
+import type { DatabaseEntry, EntryBase, FilePathWithPrefix } from "@lib/common/types.ts";
 
-export type LegacyInlineNote = {
-    _id: DocumentID;
-    _rev: string;
-    path?: FilePathWithPrefix;
-    type?: "notes";
-    ctime: number;
-    mtime: number;
-    deleted?: boolean;
-    _deleted?: boolean;
-    data?: unknown;
-};
+/** PouchDB supplies document identity. Untyped historical records may have only some file fields. */
+export type InlineNoteCandidate = Pick<DatabaseEntry, "_id" | "_deleted"> &
+    Partial<Pick<EntryBase, "ctime" | "mtime" | "deleted">> & {
+        _rev: string;
+        type?: string;
+        path?: FilePathWithPrefix;
+        children?: unknown;
+        data?: unknown;
+    };
 
-/** Identify a historical file record, including files whose path was stored only in the ID. */
-export function isLegacyInlineNote(doc: unknown): doc is LegacyInlineNote {
-    if (!doc || typeof doc !== "object" || ("type" in doc && doc.type !== "notes" && doc.type !== undefined))
-        return false;
-    if ("path" in doc && typeof doc.path !== "string") return false;
-    if ("deleted" in doc && typeof doc.deleted !== "boolean") return false;
-    if ("_deleted" in doc && typeof doc._deleted !== "boolean") return false;
+/** The initial file format stored one Base64 body inline and could derive the path from the ID. */
+export type LegacyInlineNote = InlineNoteCandidate & Pick<EntryBase, "ctime" | "mtime"> & { type?: "notes" };
+
+/** Distinguish inline file records from current Chunk-based files and untyped system documents. */
+export function isLegacyInlineNote(doc: InlineNoteCandidate): doc is LegacyInlineNote {
     return (
-        "_id" in doc &&
-        typeof doc._id === "string" &&
+        (doc.type === undefined || doc.type === "notes") &&
         !doc._id.startsWith("_") &&
-        "_rev" in doc &&
-        typeof doc._rev === "string" &&
         !("children" in doc) &&
-        "ctime" in doc &&
         typeof doc.ctime === "number" &&
-        "mtime" in doc &&
         typeof doc.mtime === "number" &&
-        ("data" in doc || ("deleted" in doc && doc.deleted === true) || ("_deleted" in doc && doc._deleted === true))
+        (doc.path === undefined || typeof doc.path === "string") &&
+        (doc.deleted === undefined || typeof doc.deleted === "boolean") &&
+        ("data" in doc || doc.deleted === true || doc._deleted === true)
     );
 }
 
