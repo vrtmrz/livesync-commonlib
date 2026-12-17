@@ -1,22 +1,35 @@
 import type {
+    BasicCredentials,
+    CouchDBConnection,
     CouchDBCredentials,
     JWTCredentials,
     JWTHeader,
     JWTParams,
     JWTPayload,
+    NoneCredentials,
     PreparedJWT,
-    RemoteDBSettings,
 } from "@lib/common/types";
 import { arrayBufferToBase64Single, writeString } from "@lib/string_and_binary/convert";
 import { Computed } from "octagonal-wheels/dataobject/Computed";
 import { compatGlobal } from "@lib/common/coreEnvFunctions.ts";
 
+/** Omit automatic authentication only when both fields are exactly empty. */
+export function generateBasicCredentials(username: string, password: string): BasicCredentials | NoneCredentials {
+    if (username === "" && password === "") return { type: "none" };
+    return { username, password, type: "basic" };
+}
+
+/** UTF-8 Basic header for explicit credentials, including partial input. */
+export async function generateBasicAuthHeader(credentials: BasicCredentials): Promise<string> {
+    const bytes = writeString(`${credentials.username}:${credentials.password}`);
+    return `Basic ${await arrayBufferToBase64Single(bytes)}`;
+}
+
 /**
- * Generates a credential object based on the provided settings.
- * @param settings - RemoteDBSettings
- * @returns {CouchDBCredentials} credentials object
+ * Generates a credential object. JWT takes priority when enabled.
+ * @param settings - CouchDBConnection
  */
-export function generateCredentialObject(settings: RemoteDBSettings) {
+export function generateCredentialObject(settings: CouchDBConnection): CouchDBCredentials {
     if (settings.useJWT) {
         return {
             jwtAlgorithm: settings.jwtAlgorithm,
@@ -26,36 +39,20 @@ export function generateCredentialObject(settings: RemoteDBSettings) {
             jwtExpDuration: settings.jwtExpDuration,
             type: "jwt",
         } satisfies JWTCredentials;
-    } else {
-        return {
-            username: settings.couchDB_USER,
-            password: settings.couchDB_PASSWORD,
-            type: "basic",
-        } satisfies CouchDBCredentials;
     }
-    throw new Error("Invalid credentials");
+    return generateBasicCredentials(settings.couchDB_USER, settings.couchDB_PASSWORD);
 }
-/**
- * Generates a basic authentication header for CouchDB credentials using the provided username and password.
- * And it caches the result for performance if the credentials are not changed.
- */
+/** Cache the complete Basic header until the credentials change. */
 export class BasicHeaderGenerator {
     _header = new Computed({
-        evaluation: (source: CouchDBCredentials) => {
-            if ("username" in source) {
-                const userNameAndPassword =
-                    source.username && source.password ? `${source.username}:${source.password}` : "";
-                return `Basic ${btoa(userNameAndPassword)}`;
-            }
-            return "";
+        evaluation: async (source: CouchDBCredentials) => {
+            if (source.type !== "basic") return "";
+            // Preserve the legacy empty payload for incomplete Basic credentials.
+            if (!source.username || !source.password) return "Basic ";
+            return await generateBasicAuthHeader(source);
         },
     });
 
-    /**
-     * Generates a basic authentication header for CouchDB credentials using the provided username and password.
-     * @param auth - CouchDBCredentials
-     * @returns {Promise<string>} The basic authentication header (without "Basic" prefix).
-     */
     async getBasicHeader(auth: CouchDBCredentials): Promise<string> {
         return (await this._header.update(auth)).value;
     }
@@ -215,12 +212,44 @@ export class JWTTokenGenerator {
 export class AuthorizationHeaderGenerator {
     _basicHeader = new BasicHeaderGenerator();
     _jwtHeader = new JWTTokenGenerator();
-    async getAuthorizationHeader(auth: CouchDBCredentials): Promise<string> {
-        if ("username" in auth) {
+    async getAuthorizationHeader(auth: CouchDBCredentials): Promise<string | undefined> {
+        if (auth.type === "basic") {
             return await this._basicHeader.getBasicHeader(auth);
-        } else if ("jwtAlgorithm" in auth) {
+        } else if (auth.type === "jwt") {
             return await this._jwtHeader.getBearerToken(auth);
         }
-        return "";
+        return undefined;
     }
+}
+
+export interface CouchDBAuth {
+    readonly type: CouchDBCredentials["type"];
+    readonly pouchDBAuth: BasicCredentials | undefined;
+    getAuthorizationHeader(): Promise<string | undefined>;
+    applyToHeaders(headers: Headers): Promise<void>;
+}
+
+/**
+ * Binds credentials to an authorization-header generator.
+ * PouchDB handles Basic credentials directly. Other HTTP clients use applyToHeaders.
+ * @param credentials - Selected CouchDB credentials.
+ * @param generator - Shared generator reusing the Computed JWT cache.
+ */
+export function createCouchDBAuth(
+    credentials: CouchDBCredentials,
+    generator: AuthorizationHeaderGenerator = new AuthorizationHeaderGenerator()
+): CouchDBAuth {
+    const bound = { ...credentials };
+    return {
+        type: bound.type,
+        pouchDBAuth: bound.type === "basic" ? bound : undefined,
+        async getAuthorizationHeader(): Promise<string | undefined> {
+            return await generator.getAuthorizationHeader(bound);
+        },
+        async applyToHeaders(headers: Headers): Promise<void> {
+            const header = await generator.getAuthorizationHeader(bound);
+            if (header === undefined) return;
+            headers.set("Authorization", header);
+        },
+    };
 }

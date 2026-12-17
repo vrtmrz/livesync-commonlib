@@ -18,6 +18,27 @@ const json = (value: unknown, status = 200) =>
     new Response(JSON.stringify(value), { status, headers: { "content-type": "application/json" } });
 
 describe("CouchDB diagnostic reader", () => {
+    it.each([null, "Bearer fixture"])("preserves the proxy header %s during diagnostics", async (authorization) => {
+        const source = createCouchDBDiagnosticSource({
+            settings: {
+                ...settings,
+                couchDB_USER: "",
+                couchDB_PASSWORD: "",
+                useJWT: false,
+                couchDB_CustomHeaders: authorization ? `Authorization: ${authorization}` : "",
+            },
+            fetch: async (_request, options) => {
+                expect(new Headers(options.headers).get("Authorization")).toBe(authorization);
+                return json({ update_seq: "1-seq", doc_count: 0 });
+            },
+        });
+        try {
+            await source.info();
+        } finally {
+            await source.close();
+        }
+    });
+
     it("reads actual IDs and exact revisions using only GET requests and closes its request scope", async () => {
         const id = "f:private/path 日本語";
         const fetch = vi.fn(async (request: string, options: RequestInit) => {

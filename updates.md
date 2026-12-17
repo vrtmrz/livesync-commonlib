@@ -4,6 +4,7 @@
 
 ### Improved
 
+- Hosts can leave both CouchDB credentials empty with JWT disabled to let a proxy handle authentication. Commonlib preserves explicit custom `Authorization` headers. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
 - A full scan stops, without reconciling any file, when it would record more
   offline local deletions than its limit: ten, or a tenth of the files which
   the database tracks when that is more. Storage which is only partly

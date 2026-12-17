@@ -274,13 +274,13 @@ async function readResponseTextBounded(
 /** Check remote feature requirements before Fast Fetch opens or resets the local database. */
 export async function checkRemoteFeaturesForInitialSync(
     remoteDbUrl: string,
-    authHeader: string,
+    authHeader: string | undefined,
     customHeaders?: Record<string, string>,
     settings: { pathNormalizationVersion?: number } = {}
 ): Promise<void> {
     const headers = new Headers(customHeaders);
     headers.set("Accept", "application/json");
-    headers.set("Authorization", authHeader);
+    if (authHeader !== undefined) headers.set("Authorization", authHeader);
     const url = new URL(`${remoteDbUrl}/_all_docs`);
     url.searchParams.set("keys", JSON.stringify([VERSIONING_DOCID]));
     url.searchParams.set("include_docs", "true");
@@ -577,7 +577,7 @@ function parseChangesFeedLine(line: string): ParsedChangesFeedLine {
 export async function fetchChangesForInitialSync(
     downloadToDB: PouchDB.Database,
     remoteDbUrl: string,
-    authHeader: string,
+    authHeader: string | undefined,
     decryptFunction: (doc: EntryDoc) => Promise<EntryDoc>,
     since: number | string = "0",
     onProgress?: (progress: FetchChangesForInitialSyncProgress) => void,
@@ -600,8 +600,8 @@ export async function fetchChangesForInitialSync(
     fetchHeaders.set("Accept", "application/json");
     // Credentials belong to the selected CouchDB configuration. Normalising the
     // names through Headers prevents a differently-cased custom key from
-    // overriding them.
-    fetchHeaders.set("Authorization", authHeader);
+    // overriding them. Keep custom headers intact when the proxy handles authentication.
+    if (authHeader !== undefined) fetchHeaders.set("Authorization", authHeader);
     const bulkGetHeaders = new Headers(fetchHeaders);
     bulkGetHeaders.set("Content-Type", "application/json");
 

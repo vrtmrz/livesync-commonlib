@@ -1,5 +1,5 @@
-import { _fetch, compatGlobal } from "@lib/common/coreEnvFunctions.ts";
-import { writeString } from "@lib/string_and_binary/convert.ts";
+import { _fetch } from "@lib/common/coreEnvFunctions.ts";
+import { generateBasicAuthHeader, generateBasicCredentials } from "@lib/replication/httplib.ts";
 
 export const isValidRemoteCouchDBURI = (uri: string): boolean => {
     if (uri.startsWith("https://")) return true;
@@ -24,13 +24,13 @@ export const _requestToCouchDBFetch = async (
     body?: unknown,
     method?: string
 ) => {
-    const utf8str = String.fromCharCode.apply(null, [...writeString(`${username}:${password}`)]);
-    const encoded = compatGlobal.btoa(utf8str);
-    const authHeader = "Basic " + encoded;
     const transformedHeaders: Record<string, string> = {
-        authorization: authHeader,
         "content-type": "application/json",
     };
+    const credentials = generateBasicCredentials(username, password);
+    if (credentials.type === "basic") {
+        transformedHeaders.authorization = await generateBasicAuthHeader(credentials);
+    }
     const uri = `${baseUri}/${path}`;
     const requestParam = {
         url: uri,
