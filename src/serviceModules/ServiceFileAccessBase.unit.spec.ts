@@ -371,3 +371,43 @@ describe("ServiceFileAccessBase file-name lookup", () => {
         expect(getFileNames).toHaveBeenCalledTimes(3);
     });
 });
+
+describe("ServiceFileAccessBase removeHidden verification", () => {
+    function createServiceForRemoveHidden(tryAdapterStat: () => Promise<unknown>) {
+        const vaultAccess = {
+            adapterRemove: vi.fn(async () => {}),
+            tryAdapterStat: vi.fn(tryAdapterStat),
+        };
+        const service = new ServiceFileAccessBase<any>({
+            API: { addLog: vi.fn() } as any,
+            appLifecycle: { onFirstInitialise: { addHandler: vi.fn() }, onBeforeUnload: { addHandler: vi.fn() } } as any,
+            fileProcessing: { commitPendingFileEvents: { addHandler: vi.fn() } } as any,
+            vault: {} as any,
+            setting: {} as any,
+            storageEventManager: {} as any,
+            storageAccessManager: {} as any,
+            vaultAccess: vaultAccess as any,
+        });
+        return { service, vaultAccess };
+    }
+
+    it("returns true when verification sees no residual hidden file", async () => {
+        const { service, vaultAccess } = createServiceForRemoveHidden(async () => null);
+        await expect(service.removeHidden(".config/example.json")).resolves.toBe(true);
+        expect(vaultAccess.adapterRemove).toHaveBeenCalledWith(".config/example.json");
+        expect(vaultAccess.tryAdapterStat).toHaveBeenCalledWith(".config/example.json");
+    });
+
+    it("returns false when a residual hidden stat remains", async () => {
+        const residual = { ctime: 0, mtime: 0, size: 1, type: "file" };
+        const { service } = createServiceForRemoveHidden(async () => residual);
+        await expect(service.removeHidden(".config/example.json")).resolves.toBe(false);
+    });
+
+    it("returns false when hidden verification fails", async () => {
+        const { service } = createServiceForRemoveHidden(async () => {
+            throw new Error("stat failed");
+        });
+        await expect(service.removeHidden(".config/example.json")).resolves.toBe(false);
+    });
+});
