@@ -3,7 +3,8 @@
 // As the name suggests, it is responsible for multiple services related things.
 // In the other word, it is orchestrating services.
 
-import { LOG_LEVEL_URGENT } from "octagonal-wheels/common/logger";
+import { LOG_LEVEL_URGENT, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
+import type { FilePathWithPrefix } from "@lib/common/types";
 import { createInstanceLogFunction } from "@lib/services/lib/logUtils";
 import type { APIService } from "./APIService";
 import type { DatabaseService } from "./DatabaseService";
@@ -15,7 +16,12 @@ import type {
     ISettingService,
 } from "./IService";
 import { ServiceBase, type ServiceContext } from "./ServiceBase";
-import type { VaultScanResult, StartupScanPolicy } from "./VaultScanResult.ts";
+import {
+    VaultScanResults,
+    type OfflineDeletionLimitReport,
+    type StartupScanPolicy,
+    type VaultScanResult,
+} from "./VaultScanResult.ts";
 import { EVENT_PLATFORM_UNLOADED, EVENT_PLUGIN_UNLOADED } from "@lib/events/coreEvents";
 import { cancelAllPeriodicTask, cancelAllTasks } from "octagonal-wheels/concurrency/task";
 import { stopAllRunningProcessors } from "octagonal-wheels/concurrency/processor";
@@ -78,19 +84,76 @@ export class ControlService<T extends ServiceContext = ServiceContext>
         return { strictContentCheck: true, ignoreSuspending: false, continueOnFileFailure: true };
     }
 
-    /** Prepare the local database for ordinary start-up. */
+    /**
+     * Decide whether to record the offline deletions which stopped the start-up scan.
+     * @param report - The paths which the stopped scan would have recorded as deleted, and its limit.
+     * @returns True only when a person has reviewed these paths and confirmed that the deletions are intended.
+     * @remarks The default keeps the start-up stopped. A host which can ask a person overrides this. A host which
+     * cannot ask can use it to say how its operator allows the deletions for one run.
+     */
+    protected reviewOfflineDeletionsAtStartup(_report: OfflineDeletionLimitReport): Promise<boolean> {
+        return Promise.resolve(false);
+    }
+
+    /**
+     * Prepare the local database for ordinary start-up.
+     * @returns The outcome of the last start-up scan.
+     * @remarks When the scan stops at its offline deletion limit, the host reviews the reported paths. After a
+     * confirmation the scan runs again with the paths of that review, and records the deletions only when every
+     * missing file is among them. A review can take any length of time, so another file can be missing by then:
+     * the scan then stops again, and the host reviews again.
+     */
     async prepareDatabaseForStartup(): Promise<VaultScanResult> {
         const policy = this.getStartupScanPolicy();
-        return await this.services.databaseEventService.initialiseDatabase(
-            false,
-            false,
-            policy.ignoreSuspending,
-            policy.continueOnFileFailure,
-            {
-                strictContentCheck: policy.strictContentCheck,
-                ...(policy.onReflectionFailed ? { onReflectionFailed: policy.onReflectionFailed } : {}),
+        const stopped: { report?: OfflineDeletionLimitReport } = {};
+        const confirmed = new Set<FilePathWithPrefix>();
+        const scan = async () => {
+            stopped.report = undefined;
+            return await this.services.databaseEventService.initialiseDatabase(
+                false,
+                false,
+                policy.ignoreSuspending,
+                policy.continueOnFileFailure,
+                {
+                    strictContentCheck: policy.strictContentCheck,
+                    ...(policy.onReflectionFailed ? { onReflectionFailed: policy.onReflectionFailed } : {}),
+                    ...(policy.ignoreOfflineDeletionLimit === true ? { ignoreOfflineDeletionLimit: true } : {}),
+                    ...(confirmed.size > 0 ? { confirmedOfflineDeletions: new Set(confirmed) } : {}),
+                    onOfflineDeletionLimitExceeded: (report) => {
+                        stopped.report = report;
+                    },
+                }
+            );
+        };
+        let result = await scan();
+        while (result === VaultScanResults.FAILED && stopped.report !== undefined) {
+            const report = stopped.report;
+            // A scan stops only when a path is not confirmed. Without one, there is nothing to review.
+            if (report.paths.every((path) => confirmed.has(path))) {
+                return result;
             }
-        );
+            if (!(await this.hasConfirmedOfflineDeletions(report))) {
+                return result;
+            }
+            // Only the paths of the last review are confirmed.
+            confirmed.clear();
+            for (const path of report.paths) {
+                confirmed.add(path);
+            }
+            result = await scan();
+        }
+        return result;
+    }
+
+    /** Ask the host for its review, and take a review which fails as no confirmation. */
+    private async hasConfirmedOfflineDeletions(report: OfflineDeletionLimitReport): Promise<boolean> {
+        try {
+            return (await this.reviewOfflineDeletionsAtStartup(report)) === true;
+        } catch (error) {
+            this._log("The review of offline deletions failed, so the start-up stays stopped.", LOG_LEVEL_VERBOSE);
+            this._log(error, LOG_LEVEL_VERBOSE);
+            return false;
+        }
     }
 
     /**

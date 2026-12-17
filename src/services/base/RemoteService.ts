@@ -11,7 +11,7 @@ import {
 import { replicationFilter } from "@lib/pouchdb/compress";
 import { disableEncryption, enableEncryption } from "@lib/pouchdb/encryption";
 import { isCloudantURI, isValidRemoteCouchDBURI } from "@lib/pouchdb/utils_couchdb";
-import { AuthorizationHeaderGenerator } from "@lib/replication/httplib";
+import { AuthorizationHeaderGenerator, createCouchDBAuth } from "@lib/replication/httplib";
 import { observedOfflineReplicationFailure } from "@lib/replication/ReplicatorProvider.ts";
 import { captureRemoteTransportFailure, ReplicationNetworkError } from "@lib/replication/remoteTransportFailure.ts";
 import type { APIService } from "@lib/services/base/APIService";
@@ -331,14 +331,13 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
                 : undefined,
             connectionOptions.useCouchDBCacheControlHeadersOnly === true
         );
-        // let authHeader = await this._authHeader.getAuthorizationHeader(auth);
+        const couchAuth = createCouchDBAuth(auth, this._authHeader);
         const conf: PouchDB.HttpAdapter.HttpAdapterConfiguration = {
             adapter: "http",
-            auth: "username" in auth ? auth : undefined,
+            auth: couchAuth.pouchDBAuth,
             skip_setup: !performSetup,
             fetch: async (requestSrc: string | Request, opts?: RequestInit) => {
                 const url = new URL(typeof requestSrc === "string" ? requestSrc : requestSrc.url);
-                const authHeader = await this._authHeader.getAuthorizationHeader(auth);
                 let size = "";
                 const localURL = url.toString().substring(uri.length);
                 const method = opts?.method ?? "GET";
@@ -365,8 +364,9 @@ export abstract class RemoteService<T extends ServiceContext = ServiceContext>
                             }
                         }
                     }
-                    if (!("username" in auth)) {
-                        headers.append("authorization", authHeader);
+                    if (couchAuth.type === "jwt") {
+                        const authHeader = await couchAuth.getAuthorizationHeader();
+                        if (authHeader !== undefined) headers.append("authorization", authHeader);
                     }
                     const cachedRequest = await prepareCachedRequest(requestSrc, opts);
                     const signal = connectionScope.combine(opts?.signal);

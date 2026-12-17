@@ -4,7 +4,7 @@ import { getConfiguredFunctionsForEncryption, isEncryptedMeta } from "../pouchdb
 import { isUnencryptedContentRejectedError } from "../replication/UnencryptedContentRejectedError.ts";
 import { isPathProbablyObfuscated } from "octagonal-wheels/encryption/encryption";
 import { decompressDoc } from "../pouchdb/compress.ts";
-import { AuthorizationHeaderGenerator, generateCredentialObject } from "../replication/httplib.ts";
+import { createCouchDBAuth, generateCredentialObject } from "../replication/httplib.ts";
 import { base64ToArrayBuffer } from "../string_and_binary/convert.ts";
 import { DiagnosticReadError, type DiagnosticDatabaseSource, type DiagnosticDocumentReadResult } from "./types.ts";
 
@@ -40,8 +40,7 @@ export function createCouchDBDiagnosticSource({
     const abort = () => controller.abort();
     if (signal?.aborted) abort();
     else signal?.addEventListener("abort", abort, { once: true });
-    const auth = new AuthorizationHeaderGenerator();
-    const credentials = generateCredentialObject(settings);
+    const couchAuth = createCouchDBAuth(generateCredentialObject(settings));
     const headers = new Headers(parseHeaderValues(settings.couchDB_CustomHeaders));
     const checkCancelled = () => {
         if (controller.signal.aborted) throw new DOMException("Diagnostic cancelled", "AbortError");
@@ -53,7 +52,7 @@ export function createCouchDBDiagnosticSource({
     };
     const readJSON = async (path: string, parameters: Record<string, string> = {}): Promise<unknown> => {
         checkCancelled();
-        headers.set("authorization", await auth.getAuthorizationHeader(credentials));
+        await couchAuth.applyToHeaders(headers);
         checkCancelled();
         const response = await fetch(requestURL(path, parameters), {
             method: "GET",

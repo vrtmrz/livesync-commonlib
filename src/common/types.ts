@@ -156,6 +156,7 @@ import { isMetaEntry } from "./models/db.definition.ts";
 import type {
     CouchDBCredentials,
     BasicCredentials,
+    NoneCredentials,
     JWTCredentials,
     JWTHeader,
     JWTPayload,
@@ -473,6 +474,7 @@ export type {
 export type { Prettify };
 export type { CouchDBCredentials };
 export type { BasicCredentials };
+export type { NoneCredentials };
 
 export type { JWTCredentials };
 

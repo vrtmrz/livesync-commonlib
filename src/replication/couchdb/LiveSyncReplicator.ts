@@ -26,7 +26,6 @@ import {
     DEVICE_ID_PREFERRED,
     type DocumentID,
     type TweakValues,
-    type CouchDBCredentials,
     type SyncParameters,
     type DatabaseEntry,
     DOCID_SYNC_PARAMETERS,
@@ -51,6 +50,7 @@ import { checkRemoteVersion, countCompromisedChunks, declareRemoteFeatures } fro
 import { requiredRemoteFeatures, usesEncryptedInternalMetadata } from "@lib/pouchdb/remoteFeatureCompatibility.ts";
 import { assessRemoteDocumentIds } from "@lib/pouchdb/remoteIdCompatibility.ts";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb.ts";
+import { generateCredentialObject } from "@lib/replication/httplib.ts";
 import { preprocessOutgoing } from "@lib/pouchdb/encryption.ts";
 import { prepareInitialFetchFastForward } from "./fastForward.ts";
 import type { InitialFetchFastForwardResource } from "../RemoteResource.ts";
@@ -2069,22 +2069,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             return { error: new Error("Empty passphrases cannot be used without explicit permission") };
         }
         const customHeaders = parseHeaderValues(settings.couchDB_CustomHeaders);
-        const auth = (
-            settings.useJWT
-                ? {
-                      jwtAlgorithm: settings.jwtAlgorithm,
-                      jwtKey: settings.jwtKey,
-                      jwtExpDuration: settings.jwtExpDuration,
-                      jwtKid: settings.jwtKid,
-                      jwtSub: settings.jwtSub,
-                      type: "jwt",
-                  }
-                : {
-                      username: settings.couchDB_USER,
-                      password: settings.couchDB_PASSWORD,
-                      type: "basic",
-                  }
-        ) satisfies CouchDBCredentials;
+        const auth = generateCredentialObject(settings);
         const args: Parameters<IRemoteService["connect"]> = [
             settings.couchDB_URI.replace(/\/+$/, "") +
                 (settings.couchDB_DBNAME == "" ? "" : "/" + settings.couchDB_DBNAME),
