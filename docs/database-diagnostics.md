@@ -2,14 +2,14 @@
 date: 2026-10-19
 commonlib_version: '0.1.43'
 livesync_version: '1.0.38'
-status: unreleased
+status: published
 ---
 
 # Database diagnostics
 
 The focused `/diagnostics` entry supplies read-only database usage analysis and integrity inspection. Hosts choose original names or temporary pseudonyms before each run, provide progress and cancellation controls, and present the resulting reports. Analysis uses the original identifiers; name projection happens afterwards.
 
-For recovery of initial-format files, pass an exact raw revision to `isLegacyInlineNote`. Once identified, `readLegacyInlineContent` returns the decoded bytes as a Blob, or `undefined` for a deletion without a retained body. Invalid Base64 raises an error. Both helpers are read-only. [Sunset of the initial inline file format](adr/2026_12_inline_note_sunset.md).
+Commonlib 0.11.0 adds two read-only helpers for recovering files in the original inline format. Pass an exact raw revision to `isLegacyInlineNote`. If it recognises the record, call `readLegacyInlineContent` to obtain the decoded bytes as a Blob. It returns `undefined` for a deletion without a retained body and throws on invalid Base64. See [Sunset of the initial inline file format](adr/2026_12_inline_note_sunset.md).
 
 Usage retains the existing available-revision selection and incremental chunk accounting. The first processed reference counts a chunk as unique; later references count it as shared. Sizes count JavaScript string units, as in the existing report. These columns do not measure physical database size or establish whether a chunk can be deleted.
 

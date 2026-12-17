@@ -2,7 +2,7 @@
 date: 2026-12-16
 commonlib-version: "0.10.1"
 self-hosted-livesync-version: "1.0.56"
-status: accepted, unreleased
+status: accepted in Commonlib 0.11.0
 ---
 
 # Sunset of the initial inline file format

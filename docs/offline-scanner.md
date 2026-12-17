@@ -162,7 +162,7 @@ continues. Read and write failures remain retryable.
 
 ### Offline deletion limit
 
-This section was reviewed against Commonlib 0.10.1 and Self-hosted LiveSync 1.0.56, and is not yet published.
+Commonlib 0.11.0 introduces this limit. Hosts decide how to present the affected paths and request confirmation.
 
 Storage which is only partly visible, for example while a backup is still being restored or before a mount is ready, makes every missing file look like an offline local deletion, and a recorded deletion replicates to every device. A full scan therefore counts these deletions once it has collected its pairs, before deletion recovery is planned and before any pair is processed. Stored storage-event operations and expired deletion history, which precede the collection, have been handled by then. Counting and pair processing use `isOfflineLocalDeletion` to select the same candidates. The file handler still checks each candidate before recording a deletion.
 

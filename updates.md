@@ -1,38 +1,37 @@
 # Updates
 
-## Unreleased
+## 0.11.0
+
+17th December, 2026
 
 ### Fixed
 
-- Commonlib now accepts deletion events during a file read. Previously, moving the file during that read could leave the old path in the database and restore an outdated copy on restart. [Self-hosted LiveSync #1424](https://github.com/vrtmrz/obsidian-livesync/issues/1424)
-- A local deletion or move now applies to the revision last reflected in storage. A concurrent edit that has only reached the database remains available for conflict resolution. If the recorded revision cannot be verified, Commonlib preserves the database entry.
+- Moving a file while Commonlib is reading it no longer causes an outdated copy to reappear at the old path on restart. A local deletion applies only to the revision last reflected in the Vault, preserving concurrent edits in the database. [Self-hosted LiveSync #1424](https://github.com/vrtmrz/obsidian-livesync/issues/1424)
+- `removeHidden()` now reports success when storage confirms that the hidden file is gone. [Self-hosted LiveSync #1434](https://github.com/vrtmrz/obsidian-livesync/issues/1434)
+- File recovery now uses the recorded storage format. This preserves literal Base64 text in plain files and decodes binary content even when the filename ends in `.md`. Hosts can distinguish a deleted file with no retained content from a recoverable empty file.
 
 ### Improved
 
-- Hosts can use `isReplicationResultQueueKey()` from `@vrtmrz/livesync-commonlib/replication` to preserve the replication queue during a database reset without copying its internal key names. The check covers both the legacy snapshot and individual queue rows.
-- Hosts can leave both CouchDB credentials empty with JWT disabled to let a proxy handle authentication. Commonlib preserves explicit custom `Authorization` headers. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
-- A full scan stops, without reconciling any file, when it would record more
-  offline local deletions than its limit: ten, or a tenth of the files which
-  the database tracks when that is more. Storage which is only partly
-  available no longer turns every missing file into a deletion which
-  replicates to every device. The scan reports the paths through its notice,
-  its log, and `VaultScanOptions.onOfflineDeletionLimitExceeded`.
-  [#253](https://github.com/vrtmrz/livesync-commonlib/pull/253)
-- Hosts decide how a person proceeds past that stop.
-  `StartupScanPolicy.ignoreOfflineDeletionLimit` bypasses the limit for one
-  start-up. `ControlService.reviewOfflineDeletionsAtStartup` lets a host
-  confirm the reported paths; through
-  `VaultScanOptions.confirmedOfflineDeletions`, the next scan records the
-  deletions only when every missing file is among them. A host which does
-  neither stays stopped above the limit. See the
-  [offline deletion limit](docs/offline-scanner.md#offline-deletion-limit).
+- A full scan now stops before recording new offline deletions if their count exceeds ten or 10% of tracked files, whichever is greater, rounded up. Hosts can [show the affected paths and request confirmation](https://github.com/vrtmrz/livesync-commonlib/blob/0.11.0/docs/offline-scanner.md#offline-deletion-limit). The next scan counts again.
+- A proxy can handle CouchDB authentication when both credential fields are empty and JWT is disabled. Commonlib preserves explicit `Authorization` headers in this mode. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
+- Hosts can use `isReplicationResultQueueKey()` from `@vrtmrz/livesync-commonlib/replication` to preserve the legacy snapshot and individual queue rows until database replacement succeeds.
+
+### Sunset
+
+- To recover a file in the [original inline format](https://github.com/vrtmrz/livesync-commonlib/blob/0.11.0/docs/adr/2026_12_inline_note_sunset.md), pass the selected revision to `isLegacyInlineNote()` and `readLegacyInlineContent()` from `@vrtmrz/livesync-commonlib/diagnostics`. Ordinary file processing now skips these records. Both helpers leave the original revision unchanged.
 
 ### Compatibility
 
-- Commonlib now uses `@vrtmrz/value-store` 0.2.0. If your host checks errors from `setting.config` with `instanceof ValueStoreError`, use the same copy of the package as Commonlib. Separate copies define different error classes.
-- Custom storage managers must implement `IStorageAccessManager.isFileReading` to distinguish reads from writes. Custom file handlers must implement `IFileHandler.deleteFileFromDBIfStorageMissing` and distinguish a skipped deletion from a failed one.
-- `StorageAccessManager.processingFiles` now maps each path to `"read"` or `"write"`. Use `isFileProcessing` to check whether either operation is in progress.
-- Custom `DatabaseFileAccess` implementations must provide `readRevisionPath`, `readRevisionInfo`, `hasDeletionFromRevision`, and `deleteIfCurrent`. Use `deleteIfCurrent` for a normal deletion only while the recorded revision is current and has no conflicts.
+- Custom storage managers, file handlers, and database adapters must implement the new [deletion checks](https://github.com/vrtmrz/livesync-commonlib/blob/0.11.0/docs/releasing.md#0110-integration-changes). CouchDB integrations must handle `type: "none"` and an `undefined` result from `getAuthorizationHeader()`.
+- Hosts that check errors from `setting.config` with `instanceof ValueStoreError` should share the same copy of `@vrtmrz/value-store` 0.2.0 as Commonlib.
+
+### Miscellaneous
+
+- Updated development dependencies.
+
+### Acknowledgements
+
+- Thank you, @MinsehKim, for adding the offline deletion limit ([Commonlib PR #253](https://github.com/vrtmrz/livesync-commonlib/pull/253)).
 
 ## 0.10.1
 
