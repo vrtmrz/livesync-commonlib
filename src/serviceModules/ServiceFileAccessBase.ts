@@ -207,10 +207,7 @@ export class ServiceFileAccessBase<TAdapter extends IFileSystemAdapter<any, any,
     async removeHidden(path: string): Promise<boolean> {
         try {
             await this.vaultAccess.adapterRemove(path);
-            if (this.vaultAccess.tryAdapterStat(path) !== null) {
-                return false;
-            }
-            return true;
+            return (await this.vaultAccess.tryAdapterStat(path)) === null;
         } catch (e) {
             this._log(`Could not remove hidden file: ${path}`, LOG_LEVEL_VERBOSE);
             this._log(e, LOG_LEVEL_VERBOSE);
