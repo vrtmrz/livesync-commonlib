@@ -3,6 +3,7 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
     compareReplicationResultQueueRows,
     createReplicationResultQueueStore,
+    isReplicationResultQueueKey,
     loadReplicationResultQueueRows,
     rowsFromLegacyReplicationResultSnapshot,
     toReplicationResultQueueWrites,
@@ -100,6 +101,21 @@ const attempt = { documentId: "same-doc", revision: "2-abc", kind: "manual" } sa
 function queueRow(id: string, order = 0): QueueRow {
     return { kind: "queued", id, order, payload: duplicateDoc };
 }
+
+describe("isReplicationResultQueueKey", () => {
+    it.each([legacyKey, `${rowPrefix}first`, "replication-result-queue:v2:future", "replication-result-queue:"])(
+        "recognises the queue's key %s regardless of row format",
+        (key) => expect(isReplicationResultQueueKey(key)).toBe(true)
+    );
+
+    it.each([
+        `${legacyKey}-copy`,
+        "replication-result-queue",
+        "replication-result-queue-other:v1:first",
+        `other:${rowPrefix}first`,
+        "node-kv-json-import-receipt",
+    ])("leaves %s to the host", (key) => expect(isReplicationResultQueueKey(key)).toBe(false));
+});
 
 describe("replication result queue rows", () => {
     it("maps each legacy array index to an occurrence ID and order", () => {

@@ -9,6 +9,7 @@
 
 ### Improved
 
+- Hosts can use `isReplicationResultQueueKey()` from `@vrtmrz/livesync-commonlib/replication` to preserve the replication queue during a database reset without copying its internal key names. The check covers both the legacy snapshot and individual queue rows.
 - Hosts can leave both CouchDB credentials empty with JWT disabled to let a proxy handle authentication. Commonlib preserves explicit custom `Authorization` headers. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
 - A full scan stops, without reconciling any file, when it would record more
   offline local deletions than its limit: ten, or a tenth of the files which
@@ -28,6 +29,7 @@
 
 ### Compatibility
 
+- Commonlib now uses `@vrtmrz/value-store` 0.2.0. If your host checks errors from `setting.config` with `instanceof ValueStoreError`, use the same copy of the package as Commonlib. Separate copies define different error classes.
 - Custom storage managers must implement `IStorageAccessManager.isFileReading` to distinguish reads from writes. Custom file handlers must implement `IFileHandler.deleteFileFromDBIfStorageMissing` and distinguish a skipped deletion from a failed one.
 - `StorageAccessManager.processingFiles` now maps each path to `"read"` or `"write"`. Use `isFileProcessing` to check whether either operation is in progress.
 - Custom `DatabaseFileAccess` implementations must provide `readRevisionPath`, `readRevisionInfo`, `hasDeletionFromRevision`, and `deleteIfCurrent`. Use `deleteIfCurrent` for a normal deletion only while the recorded revision is current and has no conflicts.

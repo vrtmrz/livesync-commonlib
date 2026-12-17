@@ -3,6 +3,17 @@ const QUEUE_PREFIX = "replication-result-queue:";
 const ROW_PREFIX = `${QUEUE_PREFIX}v1:`;
 const ROW_KINDS = ["processing", "queued", "pendingReflection", "recoveryAttempt"] as const;
 
+/**
+ * Identify keys a host must preserve until database replacement succeeds.
+ *
+ * @param key - A logical key in the current database and Vault scope.
+ * @returns True for the legacy snapshot or any key in the queue namespace,
+ * including row formats this version cannot read.
+ */
+export function isReplicationResultQueueKey(key: string): boolean {
+    return key === LEGACY_KEY || key.startsWith(QUEUE_PREFIX);
+}
+
 type RowKind = (typeof ROW_KINDS)[number];
 type Row<Kind extends RowKind, Payload> = {
     readonly kind: Kind;

@@ -307,6 +307,7 @@ import {
     CENTRAL_REMOTE_ADMINISTRATION_FAILURE_REASONS,
     REMOTE_RESOURCE_KINDS,
     isReplicationCompleted,
+    isReplicationResultQueueKey,
     type ReplicatorInstance,
     type ReplicatorConfigurationIdentity,
     type CentralRemoteAdministrationRequest,
@@ -457,6 +458,7 @@ const centralRemoteAdministrationFailure: CentralRemoteAdministrationResult = {
 const securitySeedResourceKind: string = REMOTE_RESOURCE_KINDS.SECURITY_SEED;
 const noInteractionKind: string = NO_INTERACTION.kind;
 const completedCheck: boolean = isReplicationCompleted(completedOutcome);
+const queueKeyCheck: boolean = isReplicationResultQueueKey("replicationResultProcessorSnapshot");
 const readP2PDiagnostics = (views: P2PServiceViews): P2PDiagnostics => views.diagnostics;
 const readP2PReplicationProgress = (diagnostics: P2PDiagnostics): readonly P2PReplicationProgress[] =>
     diagnostics.getReplicationProgress?.() ?? [];
@@ -519,6 +521,7 @@ void centralRemoteAdministrationFailure;
 void securitySeedResourceKind;
 void noInteractionKind;
 void completedCheck;
+void queueKeyCheck;
 void readP2PDiagnostics;
 void readP2PConnectionProbe;
 void p2pRelayBindingConflict;
@@ -676,6 +679,7 @@ assert.equal(replicationApi.CENTRAL_REMOTE_ADMINISTRATION_ACTIONS.LOCK, "lock");
 assert.equal(replicationApi.CENTRAL_REMOTE_ADMINISTRATION_FAILURE_REASONS.POSTCONDITION_MISMATCH, "postcondition-mismatch");
 assert.equal(typeof replicationApi.isReplicationCompleted, "function");
 assert.equal(typeof replicationApi.createReplicationResultQueueStore, "function");
+assert.equal(replicationApi.isReplicationResultQueueKey("replicationResultProcessorSnapshot"), true);
 assert.equal(runtimeCompat.compatGlobal, globalThis);
 assert.equal(typeof nodeRuntime.fs.readFileSync, "function");
 assert.equal(typeof nodeRuntime.fsPromises.readFile, "function");

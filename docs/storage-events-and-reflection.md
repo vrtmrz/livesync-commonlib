@@ -550,9 +550,12 @@ settings. See the
 5. In the pinned LiveSync CLI, `databaseEvents.onResetDatabase` runs before
    database replacement. The `NodeServiceHub` and `NodeKeyValueDBService`
    handlers can remove the runtime directory and the KV file at that point.
-   When wiring SQLite, keep the queue rows and legacy key through those early
-   handlers, including when the selected database's runtime directory contains
-   the SQLite file. Defer retiring that queue until the success event
+   Use `isReplicationResultQueueKey(key)` from `@vrtmrz/livesync-commonlib/replication`
+   to preserve the legacy snapshot and every key in the queue namespace through
+   those early handlers, even if the host cannot read a newer row format.
+   Pass the logical key within the current database and Vault scope. Preserve
+   the CLI's import receipt separately. Keep the SQLite file itself when it
+   sits inside the runtime directory. Defer retiring the queue until the success event
    `database.onDatabaseReset`. For a `fetch` or `rebuild` startup reset, resolve
    the current scoped store there and await `discard()` before admitting new
    work. Preserve the CLI's existing physical reset scope by retiring old queues
