@@ -24,6 +24,7 @@ import {
     type FullScanOptions,
 } from "./offlineScanner";
 import { captureFileStatus, loadFileStatus } from "./offlineScanner/fileStatus";
+import type { FilePair } from "./offlineScanner/types";
 import { prepareDatabaseForUse } from "./prepareDatabaseForUse";
 import { countTrackedFilePairs, getOfflineDeletionLimit, isOfflineLocalDeletion } from "./offlineScanner/scan.filePair";
 
@@ -130,8 +131,13 @@ function createScan(missing: number, layout: ScanLayout = {}) {
         getFiles: vi.fn(async () => [...storageFiles]),
         restoreState: vi.fn(async () => {}),
     };
+    // Both scanner APIs share the same deletion attempts and simulated write failures.
+    const deleteFileFromDB = vi.fn(async (_path: string) => true);
     const fileHandler = {
-        deleteFileFromDB: vi.fn(async (_path: string) => true),
+        deleteFileFromDB,
+        async deleteFileFromDBIfStorageMissing(path: string) {
+            return (await deleteFileFromDB(path)) ? "deleted" : "failed";
+        },
         reflectDatabaseEntry: vi.fn(async (entry: MetaEntry, _file?: unknown, _force?: boolean) => {
             storageFiles.push(makeStub(entry.path, entry.mtime));
             return { status: "completed" as const };
@@ -306,7 +312,7 @@ describe("the offline deletion limit", () => {
 });
 
 describe("the decision that a missing file was deleted while the application was not running", () => {
-    const missing = { file: undefined, doc: makeDoc("note.md") };
+    const missing: FilePair = { file: undefined, doc: makeDoc("note.md") };
 
     it("holds when the last-seen record is not older than the database entry", () => {
         expect(isOfflineLocalDeletion(missing, NEWER_WINS, LAST_SEEN)).toBe(true);
