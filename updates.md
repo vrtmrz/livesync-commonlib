@@ -5,6 +5,21 @@
 ### Improved
 
 - Hosts can leave both CouchDB credentials empty with JWT disabled to let a proxy handle authentication. Commonlib preserves explicit custom `Authorization` headers. [Self-hosted LiveSync #1416](https://github.com/vrtmrz/obsidian-livesync/issues/1416)
+- A full scan stops, without reconciling any file, when it would record more
+  offline local deletions than its limit: ten, or a tenth of the files which
+  the database tracks when that is more. Storage which is only partly
+  available no longer turns every missing file into a deletion which
+  replicates to every device. The scan reports the paths through its notice,
+  its log, and `VaultScanOptions.onOfflineDeletionLimitExceeded`.
+  [#253](https://github.com/vrtmrz/livesync-commonlib/pull/253)
+- Hosts decide how a person proceeds past that stop.
+  `StartupScanPolicy.ignoreOfflineDeletionLimit` allows every deletion for one
+  start-up. `ControlService.reviewOfflineDeletionsAtStartup` lets a host
+  confirm the reported paths; through
+  `VaultScanOptions.confirmedOfflineDeletions`, the next scan records the
+  deletions only when every missing file is among them. A host which does
+  neither stays stopped above the limit. See the
+  [offline deletion limit](docs/offline-scanner.md#offline-deletion-limit).
 
 ## 0.10.1
 
