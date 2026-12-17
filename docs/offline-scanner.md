@@ -88,7 +88,7 @@ This ordering does not mean that storage unconditionally overwrites the replay r
 
 The storage-event snapshot retains every accepted operation while it is buffered, waiting for a batch boundary, or in a handler. It remains there until the operation has a durable local result, is proved already represented or safely covered by a successful successor, or ends in a skip explicitly allowed by policy. A `false` handler result or exception leaves the saved operation pending. A failed initial snapshot prevents the handler from starting; a later snapshot failure is reported and cannot be treated as completion. Ordered snapshot writes prevent an older asynchronous save from replacing a newer pending view. The snapshot records operation intent, not file content, and cannot recover bytes or events which the host never persisted or delivered; the full scan continues to observe current storage state.
 
-A restored event is an operation intent which must be revalidated against the current exact storage path before it can cause a database side effect. Its saved file stub, timestamps, and optional editor cache describe the earlier observation; they are not authoritative file content after a restart. Whenever an inclusion is still applicable, the handler reads a fresh stub and current content when the operation runs. Whenever an ordinary deletion's expected absence is contradicted by a current storage item, that deletion is suppressed and the full scan evaluates that current item instead.
+A restored event is an operation intent which must be revalidated against the current exact storage path before it can cause a database side effect. Its saved file stub, timestamps, and optional editor cache describe the earlier observation; they are not authoritative file content after a restart. Whenever an inclusion is still applicable, the handler reads a fresh stub and current content when the operation runs. A current item at the saved path prevents an ordinary deletion. The built-in handler reconciles a selected file recreated at that exact path, even if no further notification arrives.
 
 For this check, an exact path means that the canonical path returned by storage has the saved spelling after ordinary separator normalisation. A file returned only through a case-insensitive lookup does not prove the saved inclusion path. A same-ID rename remains the explicit case-change path described below.
 
@@ -99,7 +99,7 @@ The standard-file revalidation contract is:
 | `CREATE` or `CHANGED`                   | The path is still a selected regular file                           | Store the current stub and content; do not use saved content as a historical version |
 | `CREATE` or `CHANGED`                   | The path is absent, no longer selected, or no longer a regular file | Do not replay the inclusion                                                          |
 | `DELETE` without `renameTarget`          | The selected path remains absent                                    | Apply the saved path's deletion intent                                               |
-| `DELETE` without `renameTarget`          | Any current storage item occupies the path                          | Suppress the stale deletion                                                          |
+| `DELETE` without `renameTarget`          | Any current storage item occupies the path                          | Suppress the deletion and reconcile a selected file at the exact path               |
 | `DELETE` retaining `renameTarget`       | Current source selection and rename-exclusion checks permit deletion | Apply the old document's deletion, including a deliberately excluded same-ID destination |
 | `RENAME` between distinct document IDs  | The new selected path exists                                        | Admit the inclusion half using the new path's current stub and content               |
 | `RENAME` between distinct document IDs  | The old selected path is absent                                     | Admit the deletion half for the old path                                             |
@@ -153,11 +153,18 @@ These names explain the table only. The source constants remain the API.
 
 The Cartesian `resolveFilePairAction` unit test is the executable counterpart of this matrix. Change the implementation, table, and test together.
 
+The last-seen timestamp selects a candidate for deletion. The file handler
+then checks that the file is still absent and identifies the revision last
+saved or reflected on this device. The scanner clears the last-seen record
+only when `deleteFileFromDBIfStorageMissing` returns `deleted`. If the recorded
+revision cannot be verified, the handler returns `skipped` and the scan
+continues. Read and write failures remain retryable.
+
 ### Offline deletion limit
 
 This section was reviewed against Commonlib 0.10.1 and Self-hosted LiveSync 1.0.56, and is not yet published.
 
-Storage which is only partly visible, for example while a backup is still being restored or before a mount is ready, makes every missing file look like an offline local deletion, and a recorded deletion replicates to every device. A full scan therefore counts these deletions once it has collected its pairs, before deletion recovery is planned and before any pair is processed. Stored storage-event operations and expired deletion history, which precede the collection, have been handled by then. Counting and pair processing share `isOfflineLocalDeletion`, so the deletions which a scan would record are the ones which it counts.
+Storage which is only partly visible, for example while a backup is still being restored or before a mount is ready, makes every missing file look like an offline local deletion, and a recorded deletion replicates to every device. A full scan therefore counts these deletions once it has collected its pairs, before deletion recovery is planned and before any pair is processed. Stored storage-event operations and expired deletion history, which precede the collection, have been handled by then. Counting and pair processing use `isOfflineLocalDeletion` to select the same candidates. The file handler still checks each candidate before recording a deletion.
 
 The limit is `max(10, ceil(tracked files * 0.1))`. A tracked file is a pair whose Metadata entry is live, with or without a storage file. Only a tracked file can be recorded as deleted, so a storage file without an entry is not counted: otherwise a folder of other files which stands in place of the Vault would raise the limit until every tracked file could be recorded as deleted. A retained logical deletion is history rather than Vault content, so it does not raise the limit as deletions accumulate. The limit never falls below ten, so a Vault of ten tracked files or fewer is not protected by it.
 
@@ -173,15 +180,15 @@ A stopped scan remembers nothing else. The next scan counts again: it stops agai
 
 Two options of the scan call let a person proceed. Neither is a setting, and neither is kept for a later scan. The files of a folder which was moved or renamed while the application was not running are offline local deletions too, so a person can need them after ordinary work.
 
-- `VaultScanOptions.confirmedOfflineDeletions` holds the paths which a person has confirmed. Above the limit, the scan records the offline local deletions only when every one of them is among these paths; when another file is missing as well, it stops and reports all of them. The scan which checks the paths is the one which records them, so nothing changes between the check and the record. Within the limit, the scan proceeds as it always does, whichever paths are confirmed.
-- `VaultScanOptions.ignoreOfflineDeletionLimit` lets one scan record every offline local deletion, whichever files they are. It is for an operator who allows that for one run, for example with a command-line flag, and it does not check that the scan finds the files which the operator reviewed.
+- `VaultScanOptions.confirmedOfflineDeletions` holds the paths which a person has confirmed. Above the limit, the scan records the offline local deletions only when every one of them is among these paths; when another file is missing as well, it stops and reports all of them. The same scan checks the paths and processes the candidates. If a file has returned by the time the handler checks it, the handler skips that deletion. Within the limit, the scan proceeds as it always does, whichever paths are confirmed.
+- `VaultScanOptions.ignoreOfflineDeletionLimit` bypasses the limit for one scan. An operator can choose this option with a command-line flag. The scan does not compare the missing paths with those the operator reviewed. The file handler still checks that each file is absent and verifies its recorded revision.
 
 At start-up, a host reaches the scan through `ControlService.prepareDatabaseForStartup`, which gives the host two places for that decision.
 
 - `StartupScanPolicy.ignoreOfflineDeletionLimit` is for a host which was told before it started, for example by a command-line flag of that run. The first start-up scan then ignores the limit.
 - `ControlService.reviewOfflineDeletionsAtStartup` is for a host which decides after the scan has stopped. `prepareDatabaseForStartup` calls it with the report, and takes only `true` as a confirmation; the default returns `false`, and a review which throws is logged and taken as `false`. A host which can ask a person overrides it. A host which cannot ask can use it to say how its operator allows the deletions for one run.
 
-After a confirmation, `prepareDatabaseForStartup` scans again and gives that scan the paths of the review as `confirmedOfflineDeletions`. A review can take any length of time, so another file can be missing by then. The scan then stops again, and the host reviews every reported path again; only the paths of the last review are confirmed. Neither decision is kept for a later start-up.
+After a confirmation, `prepareDatabaseForStartup` scans again and gives that scan the paths of the review as `confirmedOfflineDeletions`. A review can take any length of time, so another file can be missing by then. If the number of missing files still exceeds the limit and a newly missing path is found, the scan stops for another review. Only the paths of the last review are confirmed. Neither decision is kept for a later start-up.
 
 The limit applies to every `NEWER_WINS` scan through `synchroniseFilePairs`, which both `synchroniseAllFilesBetweenDBandStorage` and the registered scan use. Other modes record no offline local deletion and are not limited, and neither is a standalone `processFilePair` call.
 
@@ -239,7 +246,7 @@ Focused two-pass coverage starts with a `DB_APPLY` reflection whose file handler
 - the failed path is retried through `dbToStorage`;
 - no success event or success log is emitted;
 - the database mtime does not enter the last-seen map; and
-- `deleteFileFromDB` is not called.
+- `deleteFileFromDBIfStorageMissing` is not called.
 
 Full-scan coverage also verifies that the strict default returns `false`, an ordinary-start-up scan which explicitly continues returns `completed-with-file-failures` while logging the affected path at verbose level, and a later clean scan returns `true`.
 

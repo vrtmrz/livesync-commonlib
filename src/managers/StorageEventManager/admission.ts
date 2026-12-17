@@ -5,15 +5,19 @@ import {
     LOG_LEVEL_NOTICE,
     LOG_LEVEL_VERBOSE,
     type FileEventItem,
+    type FileEventType,
     type FilePath,
     type ObsidianLiveSyncSettings,
     type UXFileInfoStub,
 } from "@lib/common/types";
 import { shouldBeIgnored } from "@lib/string_and_binary/path";
 import { delay, isRemediationModeActive } from "@lib/common/utils";
+import { getStoragePathComparisonKey } from "@lib/platform/pathComparison.ts";
+import { promiseWithResolvers } from "octagonal-wheels/promises";
 import type { FileEvent } from "@lib/interfaces/StorageEventManager";
 import type { IStorageAccessManager } from "@lib/interfaces/StorageAccess";
 import type { LogFunction } from "@lib/services/lib/logUtils";
+import { READ_ADMITTED } from "./watching";
 import type { EventAdmission, StorageEventState } from "./state";
 import type { FileEventAttempt, PendingFileEvent } from "./operations";
 
@@ -161,18 +165,32 @@ async function selectOrdinaryEvent(
     return { type: param.type, args: { file: param.file, oldPath: undefined } };
 }
 
+/** A delete or rename changes which file a save on the same path refers to. */
+export function requiresOrderedAdmission(type: FileEventType): boolean {
+    return type === "DELETE" || type === "RENAME";
+}
+
 /**
- * Check whether an eligible file event was recently touched by storage access.
- * @param event - The selected intent to inspect.
+ * Use the original notification. A rename can become a CREATE during selection,
+ * and an external change during a read can match the stat of an earlier write.
+ */
+function shouldCheckRecentTouch(event: FileEvent): boolean {
+    return (event.type === "CREATE" || event.type === "CHANGED") && !(READ_ADMITTED in event);
+}
+
+/**
+ * Check whether an ordinary file notification matches a recent write by this host.
+ * @param event - The original watcher notification, including any read marker.
  * @param effects - Host file guard and recent-access check.
- * @returns A promise for the host check after a 10 ms delay; non-file and non-create/change/rename intents return `false`.
+ * @returns The host check after a 10 ms delay, or `false` immediately for ineligible notifications.
  * @throws Any error raised or rejected by the host recent-access check.
  */
-async function wasRecentlyTouched(event: SelectedFileEvent, effects: StorageEventAdmissionEffects): Promise<boolean> {
-    if (!effects.isFile(event.args.file)) return false;
-    if (event.type !== "CREATE" && event.type !== "CHANGED" && event.type !== "RENAME") return false;
+async function wasRecentlyTouched(event: FileEvent, effects: StorageEventAdmissionEffects): Promise<boolean> {
+    if (!shouldCheckRecentTouch(event) || !effects.isFile(event.file)) {
+        return false;
+    }
     await delay(10);
-    const file = event.args.file;
+    const file = event.file;
     return effects.recentlyTouched({ path: file.path as FilePath, stat: file.stat ?? { ctime: 0, mtime: 0, size: 0 } });
 }
 
@@ -182,7 +200,8 @@ async function wasRecentlyTouched(event: SelectedFileEvent, effects: StorageEven
  * @param settings - The settings snapshot shared by the current admission batch.
  * @param ctx - Optional opaque host context to retain with the event.
  * @param effects - Host guards, filtering, recent-access checks, and diagnostics.
- * @returns A queued file event, or `null` when the input is a folder, unselected, oversized, or recently touched.
+ * @returns A queued file event, or `null` when the input is a folder, unselected, oversized,
+ * or touched by a matching ordinary write.
  * @throws Errors from asynchronous target or recent-access checks.
  */
 async function prepareEvent(
@@ -200,7 +219,7 @@ async function prepareEvent(
         param.type === "RENAME"
             ? await selectRename(param, settings, effects)
             : await selectOrdinaryEvent(param, settings, effects);
-    if (!selected || (await wasRecentlyTouched(selected, effects))) return null;
+    if (!selected || (await wasRecentlyTouched(param, effects))) return null;
     return {
         ...selected,
         args: { ...selected.args, cache: param.cachedData || undefined, ctx },
@@ -240,6 +259,7 @@ export function registerAdmission(
  * @param ctx - Optional host context attached to admitted events.
  * @param admission - The admission record which owns accepted operations.
  * @param effects - Host settings, filters, enqueueing, release, logging, and failure reporting.
+ * @param settings - Settings captured when the batch arrived.
  * @returns A promise fulfilled after filtering and enqueueing; it does not await file handlers.
  * @remarks Unconfigured, suspended, and remediation modes return before notifying the file processor.
  * @throws Errors from host filtering, event preparation, or enqueue effects.
@@ -249,9 +269,9 @@ async function appendStorageEvents(
     params: readonly FileEvent[],
     ctx: unknown,
     admission: EventAdmission,
-    effects: StorageEventAdmissionEffects
+    effects: StorageEventAdmissionEffects,
+    settings: ObsidianLiveSyncSettings
 ): Promise<void> {
-    const settings = effects.settings();
     if (!settings.isConfigured || settings.suspendFileWatching || isRemediationModeActive(settings)) return;
     effects.onStorageFileEvent();
     for (const param of params) {
@@ -261,14 +281,15 @@ async function appendStorageEvents(
 }
 
 /**
- * Start and track a batch of host events through filtering and queue admission.
- * @param state - Mutable state which owns admission and operation boundaries.
- * @param params - Host watcher events to select.
+ * Track a batch through filtering and queue admission. Reserve both paths of a
+ * rename before selection can remove either one or exclude the event entirely.
+ * @param state - Mutable state which owns admissions and operations.
+ * @param params - Original host watcher events.
  * @param ctx - Optional host context forwarded to admitted items.
  * @param effects - Host services used during selection and enqueueing.
  * @param ready - Load ordered buffers before filtering, if initial loading is still needed.
- * @returns A promise for admission completion, not handler completion; rejected admission is reported and remains rejected.
- * @remarks When the manager no longer accepts events, this returns an already-fulfilled promise without admitting them.
+ * @returns A promise for registration. File handlers can still be running when it settles.
+ * @throws Registration errors are reported and remain visible to the caller.
  */
 export function admitStorageEvents(
     state: StorageEventState,
@@ -277,35 +298,71 @@ export function admitStorageEvents(
     effects: StorageEventAdmissionEffects,
     ready?: () => Promise<unknown> | undefined
 ): Promise<void> {
-    return trackStorageEventAdmission(state, effects, (admission) => {
+    const paths: string[] = [];
+    let ordered = false;
+    for (const param of params) {
+        paths.push(param.file.path);
+        ordered ||= requiresOrderedAdmission(param.type);
+        if (param.type === "RENAME" && param.oldPath) {
+            paths.push(param.oldPath);
+        }
+    }
+    const order = { paths, requiresOrderedAdmission: ordered };
+    return trackStorageEventAdmission(state, effects, order, async (admission, settings) => {
         const loading = ready?.();
-        const append = () => appendStorageEvents(state, params, ctx, admission, effects);
-        return loading ? loading.then(append) : append();
+        if (loading) await loading;
+        await appendStorageEvents(state, params, ctx, admission, effects, settings);
     });
 }
 
-/** Register an admission synchronously, including when it must wait for the saved buffers to load. */
+/**
+ * Publish the pending completion before host callbacks can re-enter the manager.
+ * The queue barrier only orders events already registered. While filtering, a
+ * save must wait for an earlier move or deletion on its path and vice versa.
+ * @param state - Manager state holding all admissions still being registered.
+ * @param effects - Current settings and registration error reporting.
+ * @param order - Original paths and whether this batch requires ordered admission.
+ * @param start - Register the batch once earlier overlapping work permits it.
+ * @returns The registration promise, already fulfilled if the manager has stopped accepting events.
+ * @throws Each failure remains observable by its own caller and any flush that captured it.
+ */
 export function trackStorageEventAdmission(
     state: StorageEventState,
     effects: StorageEventAdmissionEffects,
-    start: (admission: EventAdmission) => Promise<void>
+    order: { paths: readonly string[]; requiresOrderedAdmission: boolean },
+    start: (admission: EventAdmission, settings: ObsidianLiveSyncSettings) => Promise<void>
 ): Promise<void> {
     if (!state.acceptingEvents) return Promise.resolve();
-    const admission: EventAdmission = {
-        acceptedAt: Date.now(),
-        completion: Promise.resolve(),
-        operations: new Map(),
-        failureBoundary: state.nextFailureSequence,
-        flushRequested: false,
-    };
-    state.admissions.add(admission);
-    admission.completion = start(admission);
-    void admission.completion.then(
-        () => state.admissions.delete(admission),
-        (error) => {
-            state.admissions.delete(admission);
-            effects.reportFailure(error);
+    const completion = promiseWithResolvers<void>();
+    async function register() {
+        const settings = effects.settings();
+        const admission: EventAdmission = {
+            acceptedAt: Date.now(),
+            completion: completion.promise,
+            operations: new Map(),
+            failureBoundary: state.nextFailureSequence,
+            flushRequested: false,
+            affectedKeys: order.paths.map((path) => getStoragePathComparisonKey(path as FilePath, settings)),
+            requiresOrderedAdmission: order.requiresOrderedAdmission,
+        };
+        const previous: Promise<void>[] = [];
+        for (const other of state.admissions) {
+            const ordered = admission.requiresOrderedAdmission || other.requiresOrderedAdmission;
+            if (ordered && other.affectedKeys.some((key) => admission.affectedKeys.includes(key))) {
+                previous.push(other.completion);
+            }
         }
-    );
-    return admission.completion;
+        state.admissions.add(admission);
+        try {
+            if (previous.length) {
+                await Promise.allSettled(previous);
+            }
+            await start(admission, settings);
+        } finally {
+            state.admissions.delete(admission);
+        }
+    }
+    completion.resolve(register());
+    void completion.promise.catch((error) => effects.reportFailure(error));
+    return completion.promise;
 }

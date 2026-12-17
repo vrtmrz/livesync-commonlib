@@ -26,7 +26,7 @@ import type { LayeredChunkManager as ChunkManager } from "@lib/managers/LayeredC
 import type { ChunkWriteOptions } from "@lib/managers/LayeredChunkManager/types";
 import { serialized } from "octagonal-wheels/concurrency/lock";
 import { createTextBlob, getFileRegExp, isTextBlob } from "@lib/common/utils";
-import { tryGetFilePath } from "@lib/common/utils.doc";
+import { hasReportedConflicts, isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
@@ -855,6 +855,33 @@ export async function deleteDBEntryByPath(
     path: FilePathWithPrefix | FilePath,
     opt?: PouchDB.Core.GetOptions
 ): Promise<boolean> {
+    return await deleteEntry(host, managers, path, { options: opt });
+}
+
+/** A replicated update can reach the database after the file handler has checked the recorded revision. */
+export async function deleteDBEntryByPathIfCurrent(
+    host: NecessaryServicesInterfaces<"path" | "setting", never>,
+    managers: NecessaryManagers<"localDatabase">,
+    path: FilePathWithPrefix | FilePath,
+    recordedRevision: string
+): Promise<boolean> {
+    return await deleteEntry(host, managers, path, { recordedRevision });
+}
+
+/**
+ * Decide whether to discard a specific branch. The legacy API treats an absent
+ * `rev` or an empty string as ordinary deletion, but counts an explicit `undefined` as supplied.
+ */
+function isRevisionDeletion(options?: PouchDB.Core.GetOptions): boolean {
+    return !!options && "rev" in options && options.rev !== "";
+}
+
+async function deleteEntry(
+    host: NecessaryServicesInterfaces<"path" | "setting", never>,
+    managers: NecessaryManagers<"localDatabase">,
+    path: FilePathWithPrefix | FilePath,
+    target: { options?: PouchDB.Core.GetOptions } | { recordedRevision: string }
+): Promise<boolean> {
     const { localDatabase, readScope } = managers;
     const log = managers.log ?? Logger;
     if (!isTargetFile(host, path)) {
@@ -865,13 +892,20 @@ export async function deleteDBEntryByPath(
         return (
             (await serialized("file:" + path, async () => {
                 const settings = host.services.setting.currentSettings();
-                let obj: EntryDocResponse | null = null;
-                if (opt) {
-                    obj = await readFromDatabase(readScope, () => localDatabase.get(id, opt));
-                } else {
-                    obj = await readFromDatabase(readScope, () => localDatabase.get(id));
+                const guarded = "recordedRevision" in target;
+                const options = guarded ? { conflicts: true } : target.options;
+                const obj = await readFromDatabase(readScope, () =>
+                    options ? localDatabase.get(id, options) : localDatabase.get(id)
+                );
+                if (
+                    guarded &&
+                    (obj._rev !== target.recordedRevision || hasReportedConflicts(obj) || isDeletedEntry(obj))
+                ) {
+                    return false;
                 }
-                const revDeletion = opt && ("rev" in opt ? opt.rev : "") != "";
+                const revDeletion = isRevisionDeletion(options);
+                // A concurrent update after the read must fail the guarded write so the handler can re-evaluate it.
+                const force = !guarded && !revDeletion;
 
                 if (obj.type && obj.type == "leaf") {
                     //do nothing for leaf;
@@ -880,7 +914,7 @@ export async function deleteDBEntryByPath(
                 //Check it out and fix docs to regular case
                 if (!obj.type || (obj.type && obj.type == "notes")) {
                     obj._deleted = true;
-                    const r = await localDatabase.put(obj, { force: !revDeletion });
+                    const r = await localDatabase.put(obj, { force });
                     log(`Entry removed: ${path} (${obj._id.substring(0, 8)}-${r.rev}) `);
                     return true;
 
@@ -896,7 +930,7 @@ export async function deleteDBEntryByPath(
                             obj._deleted = true;
                         }
                     }
-                    const r = await localDatabase.put(obj, { force: !revDeletion });
+                    const r = await localDatabase.put(obj, { force });
 
                     log(
                         `Entry removed: [${revDeletion ? "REV" : "DEL"}] ${path} (${obj._id.substring(0, 8)}-${r.rev})`

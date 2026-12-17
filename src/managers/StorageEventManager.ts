@@ -24,6 +24,7 @@ import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/l
 import type { IStorageEventManagerAdapter } from "./adapters";
 import {
     assertSuccessfulFileEvents,
+    getFileEventPaths,
     type FileEventAttempt,
     type OperationResult,
     type PendingFileEvent,
@@ -31,6 +32,7 @@ import {
 import {
     admitStorageEvents,
     registerAdmission,
+    requiresOrderedAdmission,
     trackStorageEventAdmission,
     type StorageEventAdmissionEffects,
 } from "./StorageEventManager/admission";
@@ -254,6 +256,7 @@ export abstract class StorageEventManagerBase<
     private readonly watching: StorageEventWatchEffects<unknown, unknown> = {
         adapter: () => this.adapter,
         isProcessing: (path) => this.storageAccess.isFileProcessing(path),
+        isFileReading: (path) => this.storageAccess.isFileReading(path),
         append: (events, ctx) => this.appendQueue(events, ctx),
     };
 
@@ -611,12 +614,20 @@ export abstract class StorageEventManagerBase<
         }
 
         let attempt: FileEventAttempt | undefined;
-        await trackStorageEventAdmission(this.eventState, this.admission, async (admission) => {
-            await this.loadOrderedEvents();
-            attempt =
-                this.operations.get(event)?.attempt ??
-                registerAdmission(this.eventState, admission, event, this.admission);
-        });
+        await trackStorageEventAdmission(
+            this.eventState,
+            this.admission,
+            {
+                paths: getFileEventPaths(event),
+                requiresOrderedAdmission: requiresOrderedAdmission(event.type),
+            },
+            async (admission) => {
+                await this.loadOrderedEvents();
+                attempt =
+                    this.operations.get(event)?.attempt ??
+                    registerAdmission(this.eventState, admission, event, this.admission);
+            }
+        );
         if (attempt) assertSuccessfulFileEvents([await attempt.completion.promise]);
     }
     /**
@@ -791,7 +802,7 @@ export abstract class StorageEventManagerBase<
      * @typeParam TCtx - The host watcher context type.
      * @param file - The untrusted host notification payload.
      * @param ctx - Optional host context forwarded to admission.
-     * @returns Nothing; unrecognised payloads and paths reported as already processing are skipped, and admission is not awaited.
+     * @returns Immediately. Invalid payloads are ignored. A busy path is accepted only during a confirmed read.
      * @remarks This remains a protected override point; the base implementation shares validation and conversion through `forwardVaultEvent`.
      */
     protected watchVaultCreate<TFile = unknown, TCtx = unknown>(file: TFile, ctx?: TCtx) {
@@ -804,7 +815,7 @@ export abstract class StorageEventManagerBase<
      * @typeParam TCtx - The host watcher context type.
      * @param file - The untrusted host notification payload.
      * @param ctx - Optional host context forwarded to admission.
-     * @returns Nothing; unrecognised payloads and paths reported as already processing are skipped, and admission is not awaited.
+     * @returns Immediately. Invalid payloads are ignored. A busy path is accepted only during a confirmed read.
      * @remarks This remains a protected override point; the base implementation shares validation and conversion through `forwardVaultEvent`.
      */
     protected watchVaultChange<TFile = unknown, TCtx = unknown>(file: TFile, ctx?: TCtx) {
@@ -817,7 +828,7 @@ export abstract class StorageEventManagerBase<
      * @typeParam TCtx - The host watcher context type.
      * @param file - The untrusted host notification payload.
      * @param ctx - Optional host context forwarded to admission.
-     * @returns Nothing; unrecognised payloads and paths reported as already processing are skipped, and admission is not awaited.
+     * @returns Immediately. Invalid payloads are ignored. A busy path is accepted only during a confirmed read.
      * @remarks This remains a protected override point; the base implementation shares validation and conversion through `forwardVaultEvent`.
      */
     protected watchVaultDelete<TFile = unknown, TCtx = unknown>(file: TFile, ctx?: TCtx) {

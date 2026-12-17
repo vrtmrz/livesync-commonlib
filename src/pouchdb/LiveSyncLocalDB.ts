@@ -734,6 +734,12 @@ export class LiveSyncLocalDB {
     async deleteDBEntry(path: FilePathWithPrefix | FilePath, opt?: PouchDB.Core.GetOptions): Promise<boolean> {
         return await this.managers.entryManager.deleteDBEntry(path, opt);
     }
+
+    /** Apply the ordinary deletion policy only while the recorded revision is the sole live revision. */
+    async deleteDBEntryIfCurrent(path: FilePathWithPrefix | FilePath, recordedRevision: string): Promise<boolean> {
+        return await this.managers.entryManager.deleteDBEntryIfCurrent(path, recordedRevision);
+    }
+
     async storeDeletionAtRevision(path: FilePathWithPrefix | FilePath, baseRevision: string) {
         return await this.managers.entryManager.storeDeletionAtRevision(path, baseRevision);
     }

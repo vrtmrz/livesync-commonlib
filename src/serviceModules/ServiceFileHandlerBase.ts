@@ -7,6 +7,7 @@ import { canSkipUnchangedFile, tryRecordUntrackedFileRevision } from "./ServiceF
 import { storeFileToDB, storeFileToDBWithBaseRevision } from "./ServiceFileHandlerBase/saving";
 import {
     deleteFileFromDB,
+    deleteFileFromDBIfStorageMissing,
     deleteRevisionFromDB,
     resolveConflictedByDeletingRevision,
 } from "./ServiceFileHandlerBase/deletion";
@@ -263,6 +264,11 @@ export abstract class ServiceFileHandlerBase
      */
     async deleteFileFromDB(info: UXFileInfoStub | UXInternalFileInfoStub | FilePath): Promise<boolean> {
         return await deleteFileFromDB(this.context, info);
+    }
+
+    /** Recheck file absence and report whether the scanner can forget its last observation. */
+    async deleteFileFromDBIfStorageMissing(path: FilePath) {
+        return await deleteFileFromDBIfStorageMissing(this.context, path);
     }
 
     /**

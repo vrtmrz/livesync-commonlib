@@ -318,14 +318,13 @@ export async function processFilePairWithContext(
                     throw new Error(`Missing database entry for ${path}`);
                 }
                 log(`DELETE DATABASE: ${path}`, LOG_LEVEL_INFO);
-                // deleteFileFromDB returns false when nothing was deleted, but the return
-                // value was ignored and the fileStatusMap last-seen entry was wiped
-                // regardless. The next scan then classified the doc as database-only with
-                // no last-seen record -> update-storage -> the deleted file was resurrected
-                // from the database. Only clear the last-seen record when the database
-                // delete actually succeeded.
-                const dbDeleted = await host.serviceModules.fileHandler.deleteFileFromDB(stripAllPrefixes(path));
-                if (dbDeleted) {
+                // Keep the last-seen record after a skip or failure. Without it the next scan
+                // can mistake the surviving database entry for a new remote file and restore it.
+                const deletion = await host.serviceModules.fileHandler.deleteFileFromDBIfStorageMissing(
+                    stripAllPrefixes(path)
+                );
+                if (deletion === "skipped") return FilePairProcessResults.SKIPPED;
+                if (deletion === "deleted") {
                     clearDeletedFileMTime(context, fileMapKey);
                     return FilePairProcessResults.COMPLETED;
                 } else {

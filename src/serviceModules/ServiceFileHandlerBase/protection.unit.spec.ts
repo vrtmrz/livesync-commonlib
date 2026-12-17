@@ -76,7 +76,8 @@ describe("incoming storage protection", () => {
 
         expect(db.findLiveContentRevisions).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ path }),
-            expect.any(Blob)
+            expect.any(Blob),
+            { path, normalizationVersion: 0 }
         );
         expect(db.storeIndependentRevision).not.toHaveBeenCalled();
         expect(provenance.set).not.toHaveBeenCalled();

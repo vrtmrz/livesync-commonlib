@@ -6,12 +6,12 @@ import type { FileWithFileStat, FileWithStatAsProp } from "@lib/common/models/fi
 const fileLockPrefix = "file-lock:";
 
 export class StorageAccessManager implements IStorageAccessManager {
-    processingFiles: Set<FilePathWithPrefix> = new Set();
+    processingFiles: Map<FilePathWithPrefix, "read" | "write"> = new Map();
     processWriteFile<T>(file: UXFileInfoStub | FilePathWithPrefix, proc: () => Promise<T>): Promise<T> {
         const path = typeof file === "string" ? file : file.path;
         return serialized(`${fileLockPrefix}${path}`, async () => {
             try {
-                this.processingFiles.add(path);
+                this.processingFiles.set(path, "write");
                 return await proc();
             } finally {
                 this.processingFiles.delete(path);
@@ -22,7 +22,7 @@ export class StorageAccessManager implements IStorageAccessManager {
         const path = typeof file === "string" ? file : file.path;
         return serialized(`${fileLockPrefix}${path}`, async () => {
             try {
-                this.processingFiles.add(path);
+                this.processingFiles.set(path, "read");
                 return await proc();
             } finally {
                 this.processingFiles.delete(path);
@@ -32,6 +32,10 @@ export class StorageAccessManager implements IStorageAccessManager {
     isFileProcessing(file: UXFileInfoStub | FilePathWithPrefix): boolean {
         const path = typeof file === "string" ? file : file.path;
         return this.processingFiles.has(path);
+    }
+    isFileReading(file: UXFileInfoStub | FilePathWithPrefix): boolean {
+        const path = typeof file === "string" ? file : file.path;
+        return this.processingFiles.get(path) === "read";
     }
     private touchedFiles: string[] = [];
 

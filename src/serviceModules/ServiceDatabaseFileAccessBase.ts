@@ -9,7 +9,7 @@ import type {
     LoadedEntry,
     FilePath,
 } from "@lib/common/types";
-import type { DatabaseFileAccess, LiveContentFilename } from "@lib/interfaces/DatabaseFileAccess";
+import type { DatabaseFileAccess, LiveContentFilename, RevisionInfo } from "@lib/interfaces/DatabaseFileAccess";
 import type { StorageAccess } from "@lib/interfaces/StorageAccess";
 import type { APIService } from "@lib/services/base/APIService";
 import type { DatabaseService } from "@lib/services/base/DatabaseService";
@@ -24,7 +24,7 @@ import { EVENT_FILE_SAVED } from "@lib/events/coreEvents";
 import { getDatabasePathFromUXFileInfo, getStoragePathFromUXFileInfo, isInternalMetadata } from "@lib/common/typeUtils";
 import { createBlob, createTextBlob, determineTypeFromBlob, isDocContentSame, readContent } from "@lib/common/utils";
 import { ICHeader } from "@lib/common/models/fileaccess.const";
-import { isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
+import { isDeletedEntry, isLogicalDeletion, tryGetFilePath } from "@lib/common/utils.doc";
 import { haveMatchingRevisionPaths } from "@lib/conflicts/filenameCaseConflict";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
 
@@ -53,6 +53,29 @@ type PreparedStoreEntry = {
     fullPath: FilePathWithPrefix;
     message: string;
 };
+
+type RevisionHistory = NonNullable<PouchDB.Core.GetMeta["_revisions"]>;
+type RevisionLeaf = Pick<PouchDB.Core.GetMeta, "_rev" | "_revisions"> & Pick<LoadedEntry, "deleted" | "_deleted">;
+
+/** A partial read cannot establish whether a previous deletion still exists. */
+function hasReadableLeaves(current: RevisionInfo, rows: unknown): rows is { ok: RevisionLeaf }[] {
+    if (!Array.isArray(rows)) return false;
+    // open_revs can return a missing revision in place of an `ok` document.
+    const results: { ok?: RevisionLeaf }[] = rows;
+    if (results.some(({ ok }) => !ok?._rev)) return false;
+    // Replication may have advanced the winner since readRevisionInfo.
+    return results.some(({ ok }) => ok?._rev === current._rev);
+}
+
+/** PouchDB records the leaf generation in start and lists revision suffixes newest first. */
+function historyStartsAtLeaf(leaf: RevisionLeaf): boolean {
+    const history = leaf._revisions;
+    return !!history?.ids?.length && leaf._rev === `${history.start}-${history.ids[0]}`;
+}
+
+function immediateParent(history?: RevisionHistory): string | false {
+    return history && history.ids.length > 1 ? `${history.start - 1}-${history.ids[1]}` : false;
+}
 
 export class ServiceDatabaseFileAccessBase
     extends ServiceModuleBase<ServiceDatabaseFileAccessDependencies>
@@ -85,6 +108,37 @@ export class ServiceDatabaseFileAccessBase
         return true;
     }
 
+    /** Read the winner and conflicts together so they describe the same revision tree. */
+    async readRevisionInfo(path: FilePathWithPrefix): Promise<RevisionInfo | false> {
+        return await this.database.localDatabase.getDBEntryMeta(path, { conflicts: true }, true);
+    }
+
+    /** A current leaf can prove its parent even if compaction removed the parent's body. */
+    async hasDeletionFromRevision(current: RevisionInfo, recordedRevision: string): Promise<boolean> {
+        const options: PouchDB.Core.GetOpenRevisions = { open_revs: "all", revs: true };
+        const leaves: unknown = await this.database.localDatabase.getRaw(current._id, options);
+        if (!hasReadableLeaves(current, leaves)) {
+            throw new ContentReadError({
+                documentId: current._id,
+                resources: ["local-database"],
+                cause: new Error("Incomplete revision tree"),
+            });
+        }
+        for (const { ok: leaf } of leaves) {
+            // Discarding a conflict also creates a tombstone, so it cannot prove a storage deletion.
+            if (!isLogicalDeletion(leaf)) continue;
+            if (!historyStartsAtLeaf(leaf)) {
+                throw new ContentReadError({
+                    documentId: current._id,
+                    resources: ["local-database"],
+                    cause: new Error("Invalid deletion history"),
+                });
+            }
+            if (immediateParent(leaf._revisions) === recordedRevision) return true;
+        }
+        return false;
+    }
+
     async delete(file: UXFileInfoStub | FilePathWithPrefix, rev?: string): Promise<boolean> {
         if (!(await this.checkIsTargetFile(file))) {
             return true;
@@ -95,6 +149,24 @@ export class ServiceDatabaseFileAccessBase
             return await this.deleteFromDBbyPath(fullPath, rev);
         } catch (ex) {
             this._log(`Failed to delete ${fullPath}`);
+            this._log(ex, LOG_LEVEL_VERBOSE);
+            return false;
+        }
+    }
+
+    /** Refuse a stale revision so a retry can inspect the updated tree before choosing a parent. */
+    async deleteIfCurrent(path: FilePathWithPrefix, recordedRevision: string): Promise<boolean> {
+        if (!(await this.checkIsTargetFile(path))) {
+            return false;
+        }
+        try {
+            const deleted = await this.database.localDatabase.deleteDBEntryIfCurrent(path, recordedRevision);
+            if (deleted) {
+                this.events.emitEvent(EVENT_FILE_SAVED);
+            }
+            return deleted;
+        } catch (ex) {
+            this._log(`Failed to delete ${path}`);
             this._log(ex, LOG_LEVEL_VERBOSE);
             return false;
         }
@@ -361,11 +433,7 @@ export class ServiceDatabaseFileAccessBase
             if (doc === false) {
                 return false;
             }
-            const revisions = (doc as { _revisions?: { start: number; ids: string[] } })._revisions;
-            if (!revisions || revisions.ids.length < 2) {
-                return false;
-            }
-            return `${revisions.start - 1}-${revisions.ids[1]}`;
+            return immediateParent((doc as { _revisions?: RevisionHistory })._revisions);
         } catch (ex) {
             this._log(`Could not read revision history for ${filename} (${rev})`, LOG_LEVEL_VERBOSE);
             this._log(ex, LOG_LEVEL_VERBOSE);
@@ -582,7 +650,7 @@ export class ServiceDatabaseFileAccessBase
             return [];
         }
         const filename = getDatabasePathFromUXFileInfo(file);
-        const doc = await this.database.localDatabase.getDBEntryMeta(filename, { conflicts: true }, true);
+        const doc = await this.readRevisionInfo(filename);
         return doc ? doc._conflicts || [] : [];
     }
 

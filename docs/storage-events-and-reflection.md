@@ -176,6 +176,21 @@ file is the deliberately excluded destination of a rename. The ordinary
 current-storage check therefore suppresses that deletion, even when the
 current file's path would itself be excluded from synchronisation.
 
+`StorageAccessManager.isFileReading` distinguishes reads from writes under
+the existing file lock. The watcher accepts creates, changes and deletions
+during reads. It still suppresses notifications during writes. A matching
+timestamp and size cannot rule out an external edit during a read.
+
+Before asynchronous filtering, the manager checks earlier admissions on
+the affected paths, including both sides of a rename. If either admission
+includes a deletion or rename, the later one waits for the earlier one to
+finish registering. Unrelated paths can proceed independently.
+
+A recent write at the destination cannot establish that a rename has
+already been applied. For a rename within one document, the handler
+checks the spelling stored on the revision under the document lock.
+If the name already matches, it checks the current content for edits.
+
 `ServiceFileHandlerBase` serialises this work by the canonical document ID
 derived from each path. Before a watcher `DELETE` reaches the database deletion core,
 the handler rechecks current storage under that lock. Rename-derived deletions
@@ -229,14 +244,25 @@ saved stub and any optional cache are not used as a historical file version.
 The current-storage deletion checks and rename-exclusion rules below continue to
 apply.
 
-A restored deletion whose database entry is already absent or deleted completes
-without another revision. A restored rename whose source deletion is already
+A restored deletion whose file remains absent and whose database entry is
+already absent or deleted completes without another revision. If a selected
+file has been recreated at that exact path, the handler reconciles its current
+bytes through an ordinary save. It leaves folders and aliases alone.
+A restored rename whose source deletion is already
 represented reconciles the current target through the ordinary non-forced
 handler. The same applies to a case-only rename when Metadata already records
 the target spelling. Replaying either completed operation preserves later local
-edits. If the source is still live and a target already exists, the existing
-collision refusal remains in force: the snapshot does not prove that this
-rename created that target, so the unresolved operation remains pending.
+edits. When the source has an unseen edit alongside the deletion, the handler
+checks that the deletion is a direct child of the revision recorded on this
+device. Without that evidence, a live source and an existing target leave the
+rename pending. The target alone cannot prove that this move created it.
+
+The manager keeps that source revision record until the rename can no longer
+replay. For a snapshot this means saving the snapshot without the rename.
+For an ordered buffer it means removing the whole buffer, even if another
+entry finishes last. After acknowledgement the handler takes the source
+document lock again and clears the record only if the path is still absent
+and the record is unchanged. A failed check leaves the record in place.
 
 `commitPendingFileEvents()` requests immediate processing of the finite set of
 operations accepted before the call, including work which is buffered,
@@ -313,9 +339,9 @@ rename, deletion, and final-path save operations retain their own effects.
 Already represented deletions and completed renames retain their replay rules.
 Recreated files and later edits remain protected. A target's existence alone
 does not prove ownership of a partially completed rename. If the displayed
-source branch cannot be established, the existing conservative deletion and
-rename fallback preserves the branches and requests conflict checking; the
-requested deletion may remain unmet.
+source branch cannot be established, the handler preserves the source and
+requests a conflict check if a conflict exists. The requested deletion may
+remain unmet.
 
 The database and provenance writes remain separate. Their known interruption
 window may produce additional revisions or a preserved conflict under the
@@ -383,7 +409,7 @@ does not introduce an automatic retry loop for a failed operation.
 | `RENAME` converted to `DELETE`           | The destination is still selected when case-collision rejection is omitted                                              | Suppress the database deletion.                                        |
 | `RENAME` converted to `DELETE`           | The destination is deliberately excluded, and the source is absent                                                      | Apply the old document's deletion.                                     |
 | Case-only `RENAME` converted to `DELETE` | Source lookup resolves to the exact deliberately excluded destination, not the original path                            | Apply the old document's deletion despite the shared ID.               |
-| Restored `DELETE` without `renameTarget` | A current item occupies the saved path                                                                                  | Keep the existing restored-event suppression.                          |
+| Restored `DELETE` without `renameTarget` | A current item occupies the saved path                                                                                  | Protect it and reconcile a selected file at the exact path.            |
 | Replicated logical deletion              | Storage contains a file                                                                                                 | Keep the existing database-to-storage conflict and preservation rules. |
 
 ## Rename exclusion and preservation

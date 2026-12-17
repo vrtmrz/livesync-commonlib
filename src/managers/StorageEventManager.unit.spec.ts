@@ -13,6 +13,7 @@ import type {
     IStorageEventConverterAdapter,
     IStorageEventWatchHandlers,
 } from "./adapters";
+import { StorageAccessManager } from "./StorageProcessingManager";
 import { isReconcileEvent } from "@lib/common/models/fileaccess.definition";
 import { Semaphore } from "octagonal-wheels/concurrency/semaphore";
 import { promiseWithResolvers } from "octagonal-wheels/promises";
@@ -216,6 +217,7 @@ function createMockDependencies(): StorageEventManagerBaseDependencies {
 
     const storageAccessManager = {
         isFileProcessing: vi.fn(() => false),
+        isFileReading: vi.fn(() => false),
         recentlyTouched: vi.fn(() => false),
     } as unknown as IStorageAccessManager;
 
@@ -380,6 +382,23 @@ describe("StorageEventManagerBase", () => {
             // (actual queuing behavior is tested in other tests)
         });
     });
+
+    it.each(["Create", "Change", "Delete"] as const)(
+        "admits a Vault %s during a read and suppresses it during a write",
+        async (kind) => {
+            const access = new StorageAccessManager();
+            const watcher = new TestStorageEventManager(adapter, { ...dependencies, storageAccessManager: access });
+            const file = createMockFile("note.md", "note.md");
+            const path = file.path as FilePath;
+            access.touch({ path, stat: file.stat });
+            const notify = async () => watcher[`testWatchVault${kind}`](file);
+            await access.processWriteFile(path, notify);
+            expect(dependencies.fileProcessing.onStorageFileEvent).not.toHaveBeenCalled();
+            await access.processReadFile(path, notify);
+            await watcher.waitForIdle();
+            expect(dependencies.fileProcessing.processFileEvent).toHaveBeenCalledOnce();
+        }
+    );
 
     describe("Event Handlers - Create", () => {
         it("should handle file create event", async () => {
@@ -1311,7 +1330,8 @@ describe("StorageEventManagerBase", () => {
             );
         });
 
-        it("should turn a rename into the target set into a create", async () => {
+        it("should turn a rename into the target set into a create even when the destination stat was touched", async () => {
+            vi.mocked(dependencies.storageAccessManager.recentlyTouched).mockReturnValue(true);
             vi.mocked(dependencies.vaultService.isTargetFile).mockImplementation(
                 async (path) => path === "included.md"
             );

@@ -149,6 +149,10 @@ export function createFileHandlerFixture(options: FileHandlerFixtureOptions = {}
     const provenanceRecords = new Map<FilePathWithPrefix, FileReflectionProvenanceRecord>();
 
     const db = {
+        readRevisionPath: vi.fn<DatabaseFileAccess["readRevisionPath"]>(async () => undefined),
+        readRevisionInfo: vi.fn<DatabaseFileAccess["readRevisionInfo"]>(async () => false),
+        hasDeletionFromRevision: vi.fn<DatabaseFileAccess["hasDeletionFromRevision"]>(async () => false),
+        deleteIfCurrent: vi.fn<DatabaseFileAccess["deleteIfCurrent"]>(async () => true),
         delete: vi.fn<DatabaseFileAccess["delete"]>(async () => true),
         store: vi.fn<DatabaseFileAccess["store"]>(async () => true),
         storeWithBaseRevision: vi.fn<DatabaseFileAccess["storeWithBaseRevision"]>(async () => "2-stored"),

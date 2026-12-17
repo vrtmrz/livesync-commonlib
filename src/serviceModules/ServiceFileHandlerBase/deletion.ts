@@ -1,19 +1,205 @@
-import { isReflectionCompleted } from "@lib/interfaces/FileHandler";
+import { isReflectionCompleted, type StorageDeletionResult } from "@lib/interfaces/FileHandler";
+import type { FileReflectionProvenanceRecord } from "@lib/interfaces/FileReflectionProvenance";
 import { ContentReadError } from "@lib/common/LSError.ts";
+import { AFTER_FILE_EVENT_ACKNOWLEDGED, type FileEventRequest } from "@lib/common/models/fileaccess.definition";
 import { withFileEventPaths, queueConflictCheckFor } from "./locking";
-import { infoToStub } from "./storage";
-import { deleteProvenance, getProvenance, findUniqueContentRevision } from "./provenance";
+import { infoToStub, isFileAtExactPath } from "./storage";
+import {
+    deleteProvenance,
+    getProvenance,
+    readProvenanceSnapshot,
+    sameProvenance,
+} from "./provenance";
+import { canRecordStorageDeletion, isCurrentFileSelected, isCurrentPathSelected } from "./selection";
+import { storeFileToDBFromRevision } from "./saving";
 import { applyDatabaseEntryToStorage, IncompleteFileReflectionError } from "./reflection";
 
-import { LOG_LEVEL_INFO, LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
+import { LOG_LEVEL_INFO, LOG_LEVEL_VERBOSE } from "octagonal-wheels/common/logger";
 
-import type { FilePath, FilePathWithPrefix, UXFileInfoStub, UXInternalFileInfoStub } from "@lib/common/types";
+import type {
+    FileEventItem,
+    FilePath,
+    FilePathWithPrefix,
+    UXFileInfoStub,
+    UXInternalFileInfoStub,
+} from "@lib/common/types";
 
-import { getStoragePathFromUXFileInfo, getDatabasePathFromUXFileInfo } from "@lib/common/typeUtils";
-
-import { tryGetFilePath } from "@lib/common/utils.doc";
+import { getDatabasePathFromUXFileInfo, getStoragePathFromUXFileInfo } from "@lib/common/typeUtils";
+import { hasReportedConflicts, isDeletedEntry } from "@lib/common/utils.doc";
 
 import type { FileHandlerContext } from "./context";
+
+type StorageDeletionPlan = {
+    action: "absent" | "deleted" | "delete-current" | "branch" | "recorded" | "unproven";
+    conflicted: boolean;
+};
+
+/** Internal distinction between an unproven deletion and one preserved for conflict review. */
+type RecordedStorageDeletionResult = StorageDeletionResult | "preserved-conflict";
+
+/**
+ * Save a recreated source when its deletion may be the last notification we receive.
+ *
+ * @param ctx - The services and state used under the source document lock.
+ * @param path - The original storage path to check again.
+ * @param event - The pending operation, including the destination of a move out of selection.
+ * @returns True if no save is needed or the current file was saved. False keeps the event pending for retry.
+ */
+export async function reconcileRecreatedFile(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    event?: FileEventItem
+): Promise<boolean> {
+    // A rename out of selection becomes a source-only DELETE. If that deletion
+    // is refused, neither check may turn the move into a save of the source.
+    if (event?.args.renameTarget !== undefined) {
+        return true;
+    }
+    const current = await ctx.host.storage().getStub(path);
+    // A case-insensitive lookup can return a different spelling. Only save an
+    // exact replacement that still meets the current path and size limits.
+    if (!isFileAtExactPath(current, path) || !(await isCurrentFileSelected(ctx, current))) return true;
+    return await storeFileToDBFromRevision(ctx, current, false, false, undefined, true);
+}
+
+/** A DELETE lookup can resolve a different document on case-insensitive storage.
+ * A RENAME event describes its destination, so recheck the source path separately.
+ */
+async function recheckDeletionSource(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    event?: FileEventItem
+): Promise<boolean> {
+    if (event?.type === "DELETE") return await canRecordStorageDeletion(ctx, event);
+    return (await ctx.host.storage().getStub(path)) === null;
+}
+
+/**
+ * Choose a parent for this device's deletion. A newer winner may be an edit that
+ * never reached storage. Check for a completed deletion before reading the parent
+ * because compaction can remove the parent between an interrupted write and replay.
+ *
+ * @param ctx - The services and state used under the source document lock.
+ * @param path - The source path in storage.
+ * @param recordedRevision - The revision last reflected in storage, if known.
+ * @returns The action supported by the revision tree and whether the read reported conflicts.
+ */
+export async function planStorageDeletion(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    recordedRevision?: string
+): Promise<StorageDeletionPlan> {
+    const db = ctx.host.db();
+    const current = await db.readRevisionInfo(path);
+    if (!current) {
+        return { action: "absent", conflicted: false };
+    }
+    const conflicted = hasReportedConflicts(current);
+    const deleted = !conflicted && isDeletedEntry(current);
+    if (!recordedRevision) {
+        return { action: deleted ? "deleted" : "unproven", conflicted };
+    }
+    if (!conflicted && !deleted && current._rev === recordedRevision) {
+        return { action: "delete-current", conflicted };
+    }
+    if (await db.hasDeletionFromRevision(current, recordedRevision)) {
+        return { action: "recorded", conflicted };
+    }
+    if (deleted) {
+        return { action: "deleted", conflicted };
+    }
+    const parent = await db.readEntryMeta(path, recordedRevision);
+    return { action: parent && !isDeletedEntry(parent) ? "branch" : "unproven", conflicted };
+}
+
+/** Apply one storage deletion under the caller's document locks, including both sides of a move. */
+async function recordStorageDeletion(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    origin: "event" | "scan" | "direct",
+    event?: FileEventItem
+): Promise<RecordedStorageDeletionResult> {
+    if (!(await isCurrentPathSelected(ctx, path))) return "skipped";
+    const recorded = await readProvenanceSnapshot(ctx, path, true);
+    const plan = await planStorageDeletion(ctx, path, recorded?.revision);
+    if (origin !== "direct" && !(await recheckDeletionSource(ctx, path, event))) {
+        if (origin === "event" && !(await reconcileRecreatedFile(ctx, path, event))) return "failed";
+        return "skipped";
+    }
+    if (plan.action === "absent") return origin === "event" ? "deleted" : "failed";
+    if (plan.action === "deleted") return origin === "direct" ? "failed" : "deleted";
+    if (!sameProvenance(recorded, await readProvenanceSnapshot(ctx, path, true))) return "failed";
+    if (plan.action === "unproven" || !recorded) {
+        ctx.host.log(`Preserved ${path} because the recorded revision could not be verified`, LOG_LEVEL_INFO);
+        if (plan.conflicted) await queueConflictCheckFor(ctx, path);
+        return plan.conflicted ? "preserved-conflict" : "skipped";
+    }
+    return await commitStorageDeletion(ctx, path, recorded, plan, event);
+}
+
+/** Write only against the recorded parent. A replay may already have its deletion. */
+async function commitStorageDeletion(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    recorded: FileReflectionProvenanceRecord,
+    plan: StorageDeletionPlan,
+    event?: FileEventRequest
+): Promise<StorageDeletionResult> {
+    const db = ctx.host.db();
+    switch (plan.action) {
+        case "delete-current":
+            if (!(await db.deleteIfCurrent(path, recorded.revision))) return "failed";
+            break;
+        case "branch":
+            if (!(await db.storeDeletionWithBaseRevision(path, recorded.revision))) return "failed";
+            break;
+        case "recorded":
+            break;
+        default:
+            return "failed";
+    }
+    // While the move can replay, the recorded parent distinguishes our deletion
+    // beside an unseen edit from a collision with an unrelated destination.
+    const afterAcknowledgement = event?.[AFTER_FILE_EVENT_ACKNOWLEDGED];
+    if (afterAcknowledgement && (plan.action === "branch" || plan.action === "recorded")) {
+        afterAcknowledgement(() => clearDeletionProvenance(ctx, path, recorded, "after-acknowledgement"));
+    } else {
+        await clearDeletionProvenance(ctx, path, recorded, "under-lock");
+    }
+    if (plan.conflicted || plan.action === "branch") await queueConflictCheckFor(ctx, path);
+    return "deleted";
+}
+
+/** A later save or a recreated file owns its record, even if the original move has just completed. */
+async function clearDeletionProvenance(
+    ctx: FileHandlerContext,
+    path: FilePathWithPrefix,
+    recorded: FileReflectionProvenanceRecord,
+    timing: "under-lock" | "after-acknowledgement"
+): Promise<void> {
+    const clearIfUnchanged = async () => {
+        if (!sameProvenance(recorded, await readProvenanceSnapshot(ctx, path, true))) return;
+        if (timing === "after-acknowledgement" && (await ctx.host.storage().getStub(path)) !== null) return;
+        await deleteProvenance(ctx, path);
+    };
+    try {
+        if (timing === "under-lock") await clearIfUnchanged();
+        else await withFileEventPaths(ctx, [path], clearIfUnchanged);
+    } catch (error) {
+        ctx.host.log(error, LOG_LEVEL_VERBOSE);
+    }
+}
+
+/** Keep a policy skip distinct from a failed scan and from a completed deletion. */
+export async function deleteFileFromDBIfStorageMissing(
+    ctx: FileHandlerContext,
+    path: FilePath
+): Promise<StorageDeletionResult> {
+    return await withFileEventPaths(ctx, [path], async () => {
+        const result = await recordStorageDeletion(ctx, path, "scan");
+        return result === "preserved-conflict" ? "skipped" : result;
+    });
+}
 
 /**
  * Record a storage deletion under the corresponding document lock.
@@ -27,84 +213,27 @@ export async function deleteFileFromDB(
     ctx: FileHandlerContext,
     info: UXFileInfoStub | UXInternalFileInfoStub | FilePath
 ): Promise<boolean> {
-    return await withFileEventPaths(ctx, [getStoragePathFromUXFileInfo(info)], () => deleteFileFromDBCore(ctx, info));
+    if (typeof info !== "string" && info.isInternal) return false;
+    const path = getStoragePathFromUXFileInfo(info);
+    return await withFileEventPaths(ctx, [path], async () => {
+        const result = await recordStorageDeletion(ctx, path, "direct");
+        return result === "deleted" || result === "preserved-conflict";
+    });
 }
 
-/**
- * Accept an already represented deletion before applying any remaining database effect.
- *
- * @param ctx - The captured services, per-instance state, and dynamic host seams.
- * @param info - The supplied file observation or path.
- * @returns True if deletion is already represented or the remaining effect is accepted; false on refusal.
- * @remarks Core operations require source and destination document locks as applicable. Unknown conflict ancestry is preserved for review rather than guessed.
- */
+/** An event may finish after a policy skip. Failed inspection or persistence must remain retryable. */
 export async function deleteFileFromDBIfPresent(
     ctx: FileHandlerContext,
-    info: UXFileInfoStub | UXInternalFileInfoStub | FilePath
+    info: UXFileInfoStub | UXInternalFileInfoStub | FilePath | FilePathWithPrefix,
+    event?: FileEventItem
 ): Promise<boolean> {
-    // Database lookups accept ordinary observations or namespaced paths, not statless internal stubs.
-    const target = typeof info !== "string" && info.isInternal ? getDatabasePathFromUXFileInfo(info) : info;
-    const entry = await ctx.host.db().fetchEntryMeta(target, undefined, true);
-    if (!entry || entry.deleted || entry._deleted) return true;
-    return await deleteFileFromDBCore(ctx, info);
-}
-
-/**
- * Delete only the proven displayed branch, preserving unknown conflicted branches.
- *
- * @param ctx - The captured services, per-instance state, and dynamic host seams.
- * @param info - The supplied file observation or path.
- * @returns True after deletion or conservative conflict preservation; false for absent/deleted records or a refused write.
- * @remarks Core operations require source and destination document locks as applicable. Unknown conflict ancestry is preserved for review rather than guessed.
- */
-async function deleteFileFromDBCore(
-    ctx: FileHandlerContext,
-    info: UXFileInfoStub | UXInternalFileInfoStub | FilePath
-): Promise<boolean> {
-    const file = await infoToStub(ctx, info);
-    const path = (typeof info === "string" ? info : tryGetFilePath(info)) as FilePathWithPrefix | undefined;
-    if (file == null) return await deleteMissingStorageFile(ctx, info, path);
-    if (file.isInternal) {
-        ctx.host.log(
-            `Internal file ${file.path} is not allowed to be processed on processFileEvent`,
-            LOG_LEVEL_VERBOSE
-        );
-        return false;
+    // Only the internal-file handler can delete a live document in its own namespace.
+    const source = event?.type === "DELETE" ? event.args.file : info;
+    if (typeof source !== "string" && source.isInternal) {
+        const entry = await ctx.host.db().readEntryMeta(getDatabasePathFromUXFileInfo(source), undefined, true);
+        return !entry || isDeletedEntry(entry);
     }
-    const entry = await ctx.host.db().fetchEntry(file, undefined, true, true);
-    if (!entry || entry.deleted || entry._deleted) {
-        ctx.host.log(`File ${file.path} is not exist or already deleted on the database`, LOG_LEVEL_VERBOSE);
-        return false;
-    }
-    const conflictedRevs = await ctx.host.db().getConflictedRevs(file);
-    if (conflictedRevs.length === 0) {
-        const deleted = await ctx.host.db().delete(file);
-        if (deleted) await deleteProvenance(ctx, file.path);
-        return deleted;
-    }
-    let baseRevision = (await getProvenance(ctx, file.path))?.revision;
-    if (!baseRevision) {
-        try {
-            const readFile = await ctx.host.readFileFromStub(file);
-            baseRevision = await findUniqueContentRevision(ctx, readFile);
-        } catch {
-            // A deletion event can arrive after storage has removed the
-            // file, so content reconstruction is only opportunistic.
-        }
-    }
-    if (!baseRevision) {
-        ctx.host.log(
-            `The deleted storage file ${file.path} has conflicts, but its displayed revision is unknown; preserving every database branch`,
-            LOG_LEVEL_NOTICE
-        );
-        await queueConflictCheckFor(ctx, file.path);
-        return true;
-    }
-    const storedRevision = await ctx.host.db().storeDeletionWithBaseRevision(file.path, baseRevision);
-    if (storedRevision === false) return false;
-    await deleteProvenance(ctx, file.path);
-    await queueConflictCheckFor(ctx, file.path);
-    return true;
+    return (await recordStorageDeletion(ctx, getStoragePathFromUXFileInfo(info), "event", event)) !== "failed";
 }
 
 /**
@@ -216,59 +345,4 @@ async function resolveConflictedByDeletingRevisionCore(
         return false;
     }
     await deleteProvenance(ctx, path);
-}
-
-/**
- * Record a path-based deletion when the storage file has already disappeared.
- * @param ctx - Captured services, state, and dynamic host seams.
- * @param info - The original deletion observation or path used for diagnostics.
- * @param path - The resolved source path, when the observation provides one.
- * @returns Whether deletion completed or unknown conflicted branches were preserved.
- * @remarks The caller holds the source document lock. Confirmed database absence
- * retains the original refusal result; unknown conflict ancestry is never guessed.
- */
-async function deleteMissingStorageFile(
-    ctx: FileHandlerContext,
-    info: UXFileInfoStub | UXInternalFileInfoStub | FilePath,
-    path: FilePathWithPrefix | undefined
-): Promise<boolean> {
-    // infoToStub -> getFileStub stats the storage, but in the offline-scanner
-    // `delete-db` path the file is by definition already gone from storage, so the
-    // stub is always null and the delete silently no-ops (returns false). No
-    // tombstone ever reaches the database and the next scan resurrects the file.
-    // Fall back to a path-based database delete, the same approach the CLI `rm`
-    // command uses (databaseFileAccess.delete accepts a bare path).
-    if (path === undefined) {
-        ctx.host.log(`File ${tryGetFilePath(info)} is not exist on the storage`, LOG_LEVEL_VERBOSE);
-        return false;
-    }
-    const entryByPath = await ctx.host.db().fetchEntry(path as FilePathWithPrefix, undefined, true, true);
-    if (!entryByPath || entryByPath.deleted || entryByPath._deleted) {
-        ctx.host.log(
-            `File ${path} is not exist on the storage nor the database (or already deleted)`,
-            LOG_LEVEL_VERBOSE
-        );
-        return false;
-    }
-    const conflictedRevs = await ctx.host.db().getConflictedRevs(path);
-    if (conflictedRevs.length > 0) {
-        const provenance = await getProvenance(ctx, path);
-        if (!provenance) {
-            ctx.host.log(
-                `The deleted storage file ${path} has conflicts, but its displayed revision is unknown; preserving every database branch`,
-                LOG_LEVEL_NOTICE
-            );
-            await queueConflictCheckFor(ctx, path);
-            return true;
-        }
-        const storedRevision = await ctx.host.db().storeDeletionWithBaseRevision(path, provenance.revision);
-        if (storedRevision === false) return false;
-        await deleteProvenance(ctx, path);
-        await queueConflictCheckFor(ctx, path);
-        return true;
-    }
-    ctx.host.log(`File ${path} is missing on storage; deleting from the database by path`, LOG_LEVEL_INFO);
-    const deleted = await ctx.host.db().delete(path);
-    if (deleted) await deleteProvenance(ctx, path);
-    return deleted;
 }

@@ -4,9 +4,22 @@
 
 import type { DatabaseEntry, LoadedEntry, MetaEntry } from "./models/db.type";
 
+/**
+ * Check for conflicts reported by this read. Callers that need to rule out
+ * conflicts must request them with `conflicts: true`.
+ */
+export function hasReportedConflicts(entry: Pick<DatabaseEntry, "_conflicts">): boolean {
+    return (entry._conflicts?.length ?? 0) > 0;
+}
+
 /** Check the CouchDB tombstone marker on a raw revision. */
 export function isTombstoneRevision(revision: Pick<DatabaseEntry, "_deleted">): boolean {
     return !!revision._deleted;
+}
+
+/** Check a raw revision before Metadata combines the LiveSync and CouchDB deletion markers. */
+export function isLogicalDeletion(revision: Pick<LoadedEntry, "_deleted" | "deleted">): boolean {
+    return !!revision.deleted && !isTombstoneRevision(revision);
 }
 
 /** Check whether CouchDB marked the revision as a tombstone or LiveSync marked the file as deleted. */

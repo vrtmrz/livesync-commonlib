@@ -28,9 +28,10 @@ describe("database rename handling", () => {
             lookupPath(target as string | { path: string }) === sourcePath ? source : destination
         );
 
-        await expect(renameFileInDBCore(ctx, makeFileStub(targetPath), sourcePath)).resolves.toBe(false);
+        await expect(renameFileInDBCore(ctx, makeFileStub(targetPath), sourcePath, false)).resolves.toBe(false);
 
         expect(db.storeWithBaseRevision).not.toHaveBeenCalled();
+        expect(db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(db.delete).not.toHaveBeenCalled();
         expect(storage.deleteVaultItem).not.toHaveBeenCalled();
     });
@@ -45,22 +46,25 @@ describe("database rename handling", () => {
         );
         db.storeWithBaseRevision.mockResolvedValue(false);
 
-        await expect(renameFileInDBCore(ctx, makeFileStub(targetPath), sourcePath)).resolves.toBe(false);
+        await expect(renameFileInDBCore(ctx, makeFileStub(targetPath), sourcePath, false)).resolves.toBe(false);
 
         expect(db.storeWithBaseRevision).toHaveBeenCalledExactlyOnceWith(
             expect.objectContaining({ path: targetPath }),
             undefined,
             true
         );
+        expect(db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(db.delete).not.toHaveBeenCalled();
         expect(storage.deleteVaultItem).not.toHaveBeenCalled();
     });
 
     it("stores the destination before deleting a known source", async () => {
-        const { ctx, db, storage, files, provenance } = createFileHandlerFixture();
+        const { ctx, db, storage, files, provenance, provenanceRecords } = createFileHandlerFixture();
         const file = makeFile(targetPath, "renamed content");
         files.set(targetPath, file);
         const source = makeMetaEntry(sourcePath, "2-source");
+        provenanceRecords.set(sourcePath, { revision: "2-source" });
+        db.readRevisionInfo.mockResolvedValue(source);
         const effects: string[] = [];
         db.fetchEntryMeta.mockImplementation(async (target) =>
             lookupPath(target as string | { path: string }) === sourcePath ? source : false
@@ -69,7 +73,7 @@ describe("database rename handling", () => {
             effects.push("save destination");
             return "3-destination";
         });
-        db.delete.mockImplementation(async () => {
+        db.deleteIfCurrent.mockImplementation(async () => {
             effects.push("delete source");
             return true;
         });
@@ -82,7 +86,7 @@ describe("database rename handling", () => {
             undefined,
             true
         );
-        expect(db.delete).toHaveBeenCalledExactlyOnceWith(sourcePath);
+        expect(db.deleteIfCurrent).toHaveBeenCalledExactlyOnceWith(sourcePath, "2-source");
         expect(provenance.delete).toHaveBeenCalledWith(sourcePath);
         expect(storage.writeFileAuto).not.toHaveBeenCalled();
     });
@@ -94,15 +98,14 @@ describe("database rename handling", () => {
         db.fetchEntryMeta.mockImplementation(async (target) =>
             lookupPath(target as string | { path: string }) === sourcePath ? source : false
         );
-        db.getConflictedRevs.mockImplementation(async (target) =>
-            lookupPath(target as string | { path: string }) === sourcePath ? ["3-source-conflict"] : []
-        );
+        db.readRevisionInfo.mockResolvedValue({ ...source, _conflicts: ["2-other"] });
 
         await expect(renameFileInDB(ctx, makeFileStub(targetPath), sourcePath)).resolves.toBe(true);
 
         expect(db.storeWithBaseRevision).toHaveBeenCalled();
-        expect(db.findContentRevisions).toHaveBeenCalledExactlyOnceWith(sourcePath, expect.any(Blob));
+        expect(db.findContentRevisions).not.toHaveBeenCalled();
         expect(db.storeDeletionWithBaseRevision).not.toHaveBeenCalled();
+        expect(db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(db.delete).not.toHaveBeenCalled();
         expect(conflict.queueCheckFor).toHaveBeenCalledExactlyOnceWith(sourcePath);
     });
@@ -115,6 +118,7 @@ describe("database rename handling", () => {
         files.set(newSpelling, makeFile(newSpelling, "same document"));
         path.path2id.mockImplementation(async (candidate) => candidate.toLowerCase() as typeof current._id);
         db.fetchEntryMeta.mockResolvedValue(current);
+        db.readRevisionPath.mockResolvedValue(oldSpelling);
 
         await expect(renameFileInDB(ctx, makeFileStub(newSpelling), oldSpelling)).resolves.toBe(true);
 
@@ -123,6 +127,7 @@ describe("database rename handling", () => {
             current._rev,
             true
         );
+        expect(db.deleteIfCurrent).not.toHaveBeenCalled();
         expect(db.delete).not.toHaveBeenCalled();
     });
 });

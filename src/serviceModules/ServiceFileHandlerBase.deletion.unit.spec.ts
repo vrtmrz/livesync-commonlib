@@ -100,6 +100,7 @@ function createPeer(deleteMetadataOfDeletedFiles: boolean) {
         putDBEntry: entries.putDBEntry.bind(entries),
         putDBEntryAsIndependentRoot: entries.putDBEntryAsIndependentRoot.bind(entries),
         deleteDBEntry: entries.deleteDBEntry.bind(entries),
+        deleteDBEntryIfCurrent: entries.deleteDBEntryIfCurrent.bind(entries),
         getRaw: db.get.bind(db),
     };
     const storageAccess = {

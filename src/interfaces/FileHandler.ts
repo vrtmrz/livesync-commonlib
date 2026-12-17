@@ -6,6 +6,9 @@ export interface StoreFileOptions {
     revalidateStorage?: boolean;
 }
 
+/** A scan may only forget its last observation after a confirmed deletion. */
+export type StorageDeletionResult = "deleted" | "skipped" | "failed";
+
 /** Diagnostic context shared by each observed deletion-recovery outcome. */
 interface DeletionRecoveryDiagnostics {
     reason: string;
@@ -207,6 +210,14 @@ export interface IFileHandler {
     ): Promise<boolean>;
 
     deleteFileFromDB(info: UXFileInfoStub | UXInternalFileInfoStub | FilePath): Promise<boolean>;
+    /**
+     * Recheck storage under the document lock before recording a missing file's deletion.
+     * @returns `deleted` when confirmed, `skipped` when the file or its history needs protection,
+     * or `failed` when the operation could not complete. The caller may clear its last
+     * observation only after `deleted`.
+     * @throws If a required read fails.
+     */
+    deleteFileFromDBIfStorageMissing(path: FilePath): Promise<StorageDeletionResult>;
 
     renameFileInDB(info: UXFileInfoStub | UXFileInfo, oldPath: FilePath | FilePathWithPrefix): Promise<boolean>;
 

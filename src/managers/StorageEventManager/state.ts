@@ -25,10 +25,19 @@ export type EventAdmission = {
     failureBoundary: number;
     /** Whether a flush has captured this admission, including operations it registers later. */
     flushRequested: boolean;
+    /** Comparison keys for these paths while the manager registers the events. */
+    affectedKeys: string[];
+    /** Whether this admission must be ordered against overlapping in-flight admissions. */
+    requiresOrderedAdmission: boolean;
 };
 
 /** Completion ownership shared by entries from one durable buffer. */
-export type SavedEventBuffer = { key: string; remaining: number };
+export type SavedEventBuffer = {
+    key: string;
+    remaining: number;
+    /** All entries can replay until the last one removes the shared buffer. */
+    cleanup?: (() => Promise<void>)[];
+};
 
 /** Queue and persistence view of one event, optionally linked to its durable operation. */
 export type PendingSnapshotEntry = {
@@ -47,7 +56,12 @@ export type PendingSnapshotEntry = {
 };
 
 /** Completion acknowledgement tied to both the retained entry and its exact attempt. */
-export type SnapshotCompletion = { entry: PendingSnapshotEntry; attempt: FileEventAttempt };
+export type SnapshotCompletion = {
+    entry: PendingSnapshotEntry;
+    attempt: FileEventAttempt;
+    /** Best-effort work which depends on durable acknowledgement of this attempt. */
+    cleanup?: () => Promise<void>;
+};
 
 /** Optional wait policy for a queue dispatch request. */
 export type RunQueuedEventsOptions = { waitForProcessing?: boolean };
