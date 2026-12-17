@@ -36,19 +36,19 @@ vi.mock("@lib/mods.ts", async (importOriginal) => {
 });
 
 import type { FilePath } from "@lib/common/types";
-import { isAccepted, isSpecificSchemePath, path2id_base } from "./path";
+import { isAccepted, isDisallowedVaultPathScheme, path2id_base } from "./path";
 
-describe("isSpecificSchemePath", () => {
+describe("isDisallowedVaultPathScheme", () => {
     it.each([
-        ["FiLe:relative.md", "file", true],
-        ["obsidian://open", "ObSiDiAn", true],
-        ["git+ssh://example.org", "git+ssh", true],
-        ["folder/file:note.md", "file", false],
-        ["files:note.md", "file", false],
-        ["meeting:notes.md", "file", false],
-        [":note.md", "", false],
-    ] as const)("matches %s against %s", (path, scheme, expected) => {
-        expect(isSpecificSchemePath(path, scheme)).toBe(expected);
+        ["file:relative.md", true],
+        ["FILE:///outside/note.md", true],
+        ["obsidian://open", false],
+        ["folder/file:note.md", false],
+        ["files:note.md", false],
+        ["meeting:notes.md", false],
+        ["note.md", false],
+    ] as const)("classifies the leading scheme of %s", (path, expected) => {
+        expect(isDisallowedVaultPathScheme(path)).toBe(expected);
     });
 });
 

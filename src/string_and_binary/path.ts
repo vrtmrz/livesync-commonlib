@@ -60,13 +60,10 @@ export function expandFilePathPrefix(path: FilePathWithPrefix | FilePath): [stri
     const [prefix, body] = splitPathNamespace(path);
     return [prefix, body as FilePathWithPrefix];
 }
-/** Match a leading URI scheme, case-insensitively. Supply the scheme name without its colon. */
-export function isSpecificSchemePath(path: string, scheme: string): boolean {
-    return (
-        scheme.length > 0 &&
-        path[scheme.length] === ":" &&
-        path.slice(0, scheme.length).toLowerCase() === scheme.toLowerCase()
-    );
+/** Return whether the path starts with a URI scheme excluded from Vault file operations. */
+export function isDisallowedVaultPathScheme(path: string): boolean {
+    if (/^file:/i.test(path)) return true;
+    return false;
 }
 
 export function expandDocumentIDPrefix(id: DocumentID): [string, FilePathWithPrefix] {
