@@ -36,7 +36,21 @@ vi.mock("@lib/mods.ts", async (importOriginal) => {
 });
 
 import type { FilePath } from "@lib/common/types";
-import { isAccepted, path2id_base } from "./path";
+import { isAccepted, isSpecificSchemePath, path2id_base } from "./path";
+
+describe("isSpecificSchemePath", () => {
+    it.each([
+        ["FiLe:relative.md", "file", true],
+        ["obsidian://open", "ObSiDiAn", true],
+        ["git+ssh://example.org", "git+ssh", true],
+        ["folder/file:note.md", "file", false],
+        ["files:note.md", "file", false],
+        ["meeting:notes.md", "file", false],
+        [":note.md", "", false],
+    ] as const)("matches %s against %s", (path, scheme, expected) => {
+        expect(isSpecificSchemePath(path, scheme)).toBe(expected);
+    });
+});
 
 describe("path2id_base path case", () => {
     it("maps case variants to one document ID in case-insensitive mode", async () => {

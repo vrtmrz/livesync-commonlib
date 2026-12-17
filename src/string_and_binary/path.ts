@@ -60,9 +60,13 @@ export function expandFilePathPrefix(path: FilePathWithPrefix | FilePath): [stri
     const [prefix, body] = splitPathNamespace(path);
     return [prefix, body as FilePathWithPrefix];
 }
-/** Recognise a file URI independently of scheme case. Ordinary colons in Vault names are allowed. */
-export function isFileURI(path: string): boolean {
-    return /^file:/i.test(path);
+/** Match a leading URI scheme, case-insensitively. Supply the scheme name without its colon. */
+export function isSpecificSchemePath(path: string, scheme: string): boolean {
+    return (
+        scheme.length > 0 &&
+        path[scheme.length] === ":" &&
+        path.slice(0, scheme.length).toLowerCase() === scheme.toLowerCase()
+    );
 }
 
 export function expandDocumentIDPrefix(id: DocumentID): [string, FilePathWithPrefix] {
