@@ -151,6 +151,25 @@ The optional `reflectionRecovery` capability lets a host retain failed reflectio
 for retry. Hosts that record a new local database identity can override
 `ServiceRebuilder.onLocalDatabaseRecreated()` to do so before transfer begins.
 
+### 0.11.0 integration changes
+
+The standard storage manager and file services implement the new deletion
+checks. Hosts that implement these interfaces directly must update them.
+
+| Interface | Required changes |
+| --- | --- |
+| `IStorageAccessManager` | Implement `isFileReading()` to distinguish a read from a write. `StorageAccessManager.processingFiles` now maps each path to `"read"` or `"write"`. |
+| `IFileHandler` | Implement `deleteFileFromDBIfStorageMissing()`. Return `"deleted"`, `"skipped"`, or `"failed"` so a scan can retain its last observation when deletion is unconfirmed. |
+| `DatabaseFileAccess` | Provide `readRevisionPath()`, `readRevisionInfo()`, `hasDeletionFromRevision()`, and `deleteIfCurrent()`. Use `deleteIfCurrent()` for ordinary deletion only while the recorded revision is current and has no conflicts. |
+
+Custom CouchDB integrations must handle `CouchDBCredentials` with `type: "none"`.
+When `getAuthorizationHeader()` returns `undefined`, leave any existing
+`Authorization` header in place. JWT still takes precedence when enabled.
+
+Hosts that use `instanceof ValueStoreError` for errors from `setting.config`
+should share the same copy of `@vrtmrz/value-store` 0.2.0 as Commonlib.
+Separate copies define different error classes.
+
 ## Preparing a release
 
 Choose the version explicitly. For the 0.2 line, start at 0.2.0. A stable candidate can use its final version on the `next` dist-tag, then be checked by exact source revision and tarball SHA-256 before the same version is promoted to `latest`. No `-next.N` or `-rc.N` version is required; use a separate prerelease version only when it is useful for a distinct candidate. Package-proof versions are local artefacts and cannot be staged.
