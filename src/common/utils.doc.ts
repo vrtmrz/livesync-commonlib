@@ -2,7 +2,7 @@
 // There may be a few redundant or duplicated functions during the migration,
 // but for the most part, the code in this file should be correct as things stand.
 
-import type { DatabaseEntry, LoadedEntry, MetaEntry } from "./models/db.type";
+import type { DatabaseEntry, LoadedEntry, MetaEntry, NewEntry, PlainEntry } from "./models/db.type";
 
 /**
  * Check for conflicts reported by this read. Callers that need to rule out
@@ -25,6 +25,22 @@ export function isLogicalDeletion(revision: Pick<LoadedEntry, "_deleted" | "dele
 /** Check whether CouchDB marked the revision as a tombstone or LiveSync marked the file as deleted. */
 export function isDeletedEntry(entry: Pick<LoadedEntry, "_deleted" | "deleted">): boolean {
     return isTombstoneRevision(entry) || entry.deleted || false;
+}
+
+/**
+ * Build a new logical deletion at the time of the user's delete operation.
+ * Keep the source's file identity and Chunk references. The caller chooses the
+ * parent revision and whether its storage policy also requires a PouchDB tombstone.
+ */
+export function createDeletedEntry(entry: NewEntry | PlainEntry) {
+    const copy = { ...entry, deleted: true as const, mtime: Date.now() };
+    delete copy._deleted;
+    return copy;
+}
+
+/** Preserve the explicit distinction between a bodyless deletion and a retained zero-byte file. */
+export function deletionContentMarker(entry: Pick<LoadedEntry, "deleted" | "_deleted" | "hasRetainedContent">) {
+    return isDeletedEntry(entry) && entry.hasRetainedContent === false ? { hasRetainedContent: false as const } : {};
 }
 
 export function isErrorOf(ex: unknown, statusCode: number): boolean {

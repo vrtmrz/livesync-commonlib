@@ -46,3 +46,5 @@ export type {
     DatabaseIntegrityProgress,
     DatabaseIntegrityLog,
 } from "./types.ts";
+export { isLegacyInlineNote, readLegacyInlineContent } from "@lib/managers/EntryManager/legacyInlineNote.ts";
+export type { InlineNoteCandidate, LegacyInlineNote } from "@lib/managers/EntryManager/legacyInlineNote.ts";

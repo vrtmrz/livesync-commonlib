@@ -17,10 +17,10 @@ import {
     getDBEntryFromMeta,
     getDBEntryByPath,
     deleteDBEntryByPath,
+    deleteDBEntryByPathIfCurrent,
     storeDeletionByPathAtRevision,
     canUseOnDemandChunking,
     computeChunkRetrievalMethod,
-    isLegacyNote,
 } from "./EntryManagerImpls";
 import type {
     DocumentID,
@@ -1531,6 +1531,40 @@ describe("EntryManagerImpls", () => {
     });
 
     describe("getDBEntryByPath", () => {
+        it("skips inline files during ordinary reads, updates and deletions", async () => {
+            const path = "old.md" as FilePathWithPrefix;
+            const raw = { _id: "old.md" as DocumentID, path, ctime: 1, mtime: 1, size: 5, data: "SGVsbG8=" };
+            const { rev } = await db.put(raw as EntryDoc);
+            const host = createHost(mockSettingService, mockPathService);
+            const managers = { localDatabase: db, chunkManager, hashManager, splitter };
+            expect(await getDBEntryMetaByPath(host, managers, path, { rev }, true)).toBe(false);
+            expect(await getDBEntryByPath(host, managers, path)).toBe(false);
+            expect(await getDBEntryFromMeta(host, managers, { ...raw, _rev: rev } as LoadedEntry)).toBe(false);
+            expect(await deleteDBEntryByPath(host, managers, path)).toBe(false);
+            expect(await deleteDBEntryByPathIfCurrent(host, managers, path, rev)).toBe(false);
+            expect(await deleteDBEntryByPath(host, managers, path, { rev })).toBe(false);
+            const split = vi.spyOn(splitter, "splitContent");
+            const replacement = createSavingEntry("old.md", "replacement");
+            expect(await putDBEntry(host, managers, replacement)).toBe(false);
+            expect(await putDBEntry(host, managers, replacement, false, rev)).toBe(false);
+            expect(await putDBEntryAsIndependentRoot(host, managers, replacement)).toBe(false);
+            expect(split).not.toHaveBeenCalled();
+            expect(await db.get(raw._id)).toMatchObject({ _rev: rev, data: raw.data });
+        });
+
+        it("round-trips a converted deletion with no retained file", async () => {
+            const entry = createSavingEntry("bodyless.md", "");
+            const source = await db.put({ _id: entry._id, ctime: 1, mtime: 2, deleted: true } as EntryDoc);
+            const host = createHost(mockSettingService, mockPathService);
+            const managers = { localDatabase: db, chunkManager, hashManager, splitter };
+            const deletion = { ...entry, data: new Blob([]), deleted: true, hasRetainedContent: false as const };
+            const stored = await putDBEntryWithLiveBaseRevision(host, managers, deletion, source.rev);
+            expect(stored).toMatchObject({ ok: true });
+            const fields = { deleted: true, size: 0, hasRetainedContent: false };
+            expect(await getDBEntryMetaByPath(host, managers, entry.path, undefined, true)).toMatchObject(fields);
+            expect(await getDBEntryByPath(host, managers, entry.path, undefined, false, false, true)).toMatchObject(fields);
+        });
+
         it("should retrieve full entry by path", async () => {
             const entry = createSavingEntry("path-load", "Data loaded by path");
             const host = createHost(mockSettingService, mockPathService);
@@ -1809,54 +1843,6 @@ describe("EntryManagerImpls", () => {
         );
     });
 
-    describe("isNoteEntry", () => {
-        it("should return true for legacy note entries", () => {
-            const meta: LoadedEntry = {
-                _id: "test" as DocumentID,
-                path: "test.md" as FilePathWithPrefix,
-                type: "notes",
-                datatype: "newnote",
-                data: "",
-                ctime: Date.now(),
-                mtime: Date.now(),
-                size: 0,
-                children: [],
-                eden: {},
-            } as LoadedEntry;
-
-            expect(isLegacyNote(meta)).toBe(true);
-        });
-
-        it("should return true for entries without type", () => {
-            const meta = {
-                _id: "test" as DocumentID,
-                path: "test.md" as FilePathWithPrefix,
-                data: "",
-                ctime: Date.now(),
-                mtime: Date.now(),
-                size: 0,
-            } as any;
-
-            expect(isLegacyNote(meta)).toBe(true);
-        });
-
-        it("should return false for plain entries", () => {
-            const meta: LoadedEntry = {
-                _id: "test" as DocumentID,
-                path: "test.md" as FilePathWithPrefix,
-                type: "plain",
-                datatype: "plain",
-                data: "",
-                ctime: Date.now(),
-                mtime: Date.now(),
-                size: 0,
-                children: [],
-                eden: {},
-            } as LoadedEntry;
-
-            expect(isLegacyNote(meta)).toBe(false);
-        });
-    });
     const encryption = [true, false];
     const sizes = [0, 10, 1024, 1024 * 1024, 3 * 1024 * 1024, 10 * 1024 * 1024];
     const extensions = ["md", "bin"];

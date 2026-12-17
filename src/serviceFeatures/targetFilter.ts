@@ -1,7 +1,7 @@
 import { LOG_LEVEL_DEBUG, LOG_LEVEL_VERBOSE, type UXFileInfoStub } from "@lib/common/types";
 import { createInstanceLogFunction, type LogFunction } from "@lib/services/lib/logUtils";
 import { getStoragePathFromUXFileInfo } from "@lib/common/typeUtils";
-import { isAcceptedAll } from "@lib/string_and_binary/path";
+import { isAcceptedAll, isDisallowedVaultPathScheme } from "@lib/string_and_binary/path";
 
 import type { NecessaryServices } from "@lib/interfaces/ServiceModule";
 import type { IVaultService } from "@lib/services/base/IService";
@@ -160,7 +160,7 @@ export function useTargetFilters(
     const logger = createInstanceLogFunction("SFTargetFilter", host.services.API);
     host.services.vault.isTargetFile.addHandler(async (file) => {
         const path = typeof file === "string" ? file : file.path;
-        return !/^file:/i.test(path);
+        return !isDisallowedVaultPathScheme(path);
     }, 0);
     const services = host.services;
     const serviceModules = host.serviceModules;

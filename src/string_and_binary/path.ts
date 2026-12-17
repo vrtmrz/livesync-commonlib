@@ -60,6 +60,12 @@ export function expandFilePathPrefix(path: FilePathWithPrefix | FilePath): [stri
     const [prefix, body] = splitPathNamespace(path);
     return [prefix, body as FilePathWithPrefix];
 }
+/** Return whether the path starts with a URI scheme excluded from Vault file operations. */
+export function isDisallowedVaultPathScheme(path: string): boolean {
+    if (/^file:/i.test(path)) return true;
+    return false;
+}
+
 export function expandDocumentIDPrefix(id: DocumentID): [string, FilePathWithPrefix] {
     for (const prefix of [CHeader, PREFIX_OBFUSCATED]) {
         if (id.startsWith(prefix)) {

@@ -116,10 +116,7 @@ export function createBlob(data: string | string[] | Uint8Array<ArrayBuffer> | A
 }
 
 export function isTextDocument(doc: LoadedEntry) {
-    if (doc.type == "plain") return true;
-    if (doc.datatype == "plain") return true;
-    if (isPlainText(doc.path)) return true;
-    return false;
+    return doc.type === "plain" || doc.datatype === "plain";
 }
 
 export function readAsBlob(doc: LoadedEntry) {

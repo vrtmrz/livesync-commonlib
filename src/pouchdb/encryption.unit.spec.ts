@@ -1,4 +1,4 @@
-import { readAsBlob } from "@lib/common/utils";
+import { createTextBlob } from "@lib/common/utils";
 import { describe, expect, it, vi } from "vitest";
 import {
     E2EEAlgorithms,
@@ -27,8 +27,8 @@ describe("HKDF encrypted metadata", () => {
             path: "coercible-note.md" as FilePathWithPrefix,
             data,
         } as unknown as EntryDoc;
-        // Legacy Metadata preserves its data field; the text reader constructs a Blob from it.
-        const readable = await readAsBlob(document as never).text();
+        // Earlier clients accepted these JSON values through the text Blob constructor.
+        const readable = await createTextBlob(data as string | string[]).text();
         expect(readable.length).toBeGreaterThan(0);
         for (const algorithm of [E2EEAlgorithms.V2, E2EEAlgorithms.ForceV1]) {
             const configure = (accept: boolean) =>

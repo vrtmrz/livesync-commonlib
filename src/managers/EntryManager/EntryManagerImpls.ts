@@ -18,7 +18,6 @@ import {
     type ObsidianLiveSyncSettings,
     type MetaEntry,
     RemoteTypes,
-    type NoteEntry,
 } from "@lib/common/types";
 import type { ContentSplitter } from "@lib/ContentSplitter/ContentSplitters";
 import type { HashManager } from "@lib/managers/HashManager/HashManager";
@@ -26,12 +25,19 @@ import type { LayeredChunkManager as ChunkManager } from "@lib/managers/LayeredC
 import type { ChunkWriteOptions } from "@lib/managers/LayeredChunkManager/types";
 import { serialized } from "octagonal-wheels/concurrency/lock";
 import { createTextBlob, getFileRegExp, isTextBlob } from "@lib/common/utils";
-import { hasReportedConflicts, isDeletedEntry, tryGetFilePath } from "@lib/common/utils.doc";
+import {
+    createDeletedEntry,
+    deletionContentMarker,
+    hasReportedConflicts,
+    isDeletedEntry,
+    tryGetFilePath,
+} from "@lib/common/utils.doc";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
 import type { NecessaryServicesInterfaces } from "@lib/interfaces/ServiceModule";
 import { isErrorOfMissingDoc } from "@lib/pouchdb/utils_couchdb";
 import { stripAllPrefixes } from "@lib/string_and_binary/path";
 import { ICHeader, ICXHeader, PSCHeader } from "@lib/common/models/fileaccess.const";
+import { isLegacyInlineNote } from "./legacyInlineNote.ts";
 import type { GeneratedChunk } from "@lib/pouchdb/LiveSyncLocalDB";
 import { ContentReadError } from "@lib/common/LSError.ts";
 import type { LogFunction } from "@lib/services/lib/logUtils.ts";
@@ -339,6 +345,18 @@ async function putDBEntryInternal(
         return false;
     }
 
+    // Storage-only scans may propose an insertion when the ordinary reader skipped an inline record.
+    // Only an exact live-base request (the manual converter) can advance that record.
+    if (revisionTarget.mode !== "live-base") {
+        const options = revisionTarget.mode === "force-base" ? { rev: revisionTarget.baseRevision } : {};
+        try {
+            const previous = await readFromDatabase(readScope, () => localDatabase.get(note._id, options));
+            if (isLegacyInlineNote(previous)) return false;
+        } catch (error) {
+            if (!isErrorOfMissingDoc(error)) throw error;
+        }
+    }
+
     // Set datatype again for modified datatype.
     const data = note.data instanceof Blob ? note.data : createTextBlob(note.data);
     note.data = data;
@@ -368,6 +386,10 @@ async function putDBEntryInternal(
             ctime: note.ctime,
             mtime: note.mtime,
             size: data.size,
+            ...(revisionTarget.mode === "live-base" && note.deleted && {
+                deleted: true,
+                ...deletionContentMarker(note),
+            }),
             type: note.datatype,
             eden: {},
         };
@@ -383,6 +405,7 @@ async function putDBEntryInternal(
                     // document starts a new tree through PouchDB's normal write path.
                     try {
                         const old = await readFromDatabase(readScope, () => localDatabase.get(newDoc._id));
+                        if (isLegacyInlineNote(old)) return false;
                         newDoc._rev = old._rev;
                     } catch (ex) {
                         if (isErrorOfMissingDoc(ex)) {
@@ -556,7 +579,7 @@ async function readDBEntryMeta(
             // Continuous changes cannot establish a current revision safely.
             if (!obj) return false;
         }
-        const deleted: boolean | undefined = obj._deleted || (obj as unknown as { deleted?: boolean }).deleted;
+        const deleted: boolean | undefined = obj._deleted || ("deleted" in obj ? obj.deleted : undefined);
         if (!includeDeleted && deleted) return false;
         if (obj.type && obj.type == "leaf") {
             //do nothing for leaf;
@@ -564,14 +587,9 @@ async function readDBEntryMeta(
         }
 
         // retrieve metadata only
-        if (!obj.type || (obj.type && obj.type == "notes") || obj.type == "newnote" || obj.type == "plain") {
+        if (obj.type === "newnote" || obj.type === "plain") {
             const note = obj as EntryBase;
-            let children: string[] = [];
-            let type: "plain" | "newnote" = "plain";
-            if (obj.type == "newnote" || obj.type == "plain") {
-                children = obj.children;
-                type = obj.type;
-            }
+            const { children, type } = obj;
             const doc: LoadedEntry & PouchDB.Core.IdMeta & PouchDB.Core.GetMeta = {
                 data: "",
                 _id: (note as EntryDoc)._id,
@@ -579,6 +597,7 @@ async function readDBEntryMeta(
                 ctime: note.ctime,
                 mtime: note.mtime,
                 size: note.size,
+                ...deletionContentMarker(obj),
                 // _deleted: obj._deleted,
                 _rev: obj._rev,
                 _conflicts: obj._conflicts,
@@ -599,40 +618,6 @@ async function readDBEntryMeta(
         throw new ContentReadError({ documentId: id, revision: opt?.rev, resources: ["local-database"], cause: ex });
     }
     return false;
-}
-
-export function isLegacyNote(meta: LoadedEntry | MetaEntry) {
-    return !meta.type || (meta.type && meta.type == "notes");
-}
-function complementEntryMeta(note: NoteEntry) {
-    const deleted = note.deleted ?? note._deleted ?? undefined;
-    const doc: LoadedEntry & PouchDB.Core.IdMeta = {
-        data: note.data,
-        path: note.path,
-        _id: note._id,
-        ctime: note.ctime,
-        mtime: note.mtime,
-        size: note.size,
-        // _deleted: obj._deleted,
-        _rev: note._rev,
-        _conflicts: note._conflicts,
-        children: [],
-        datatype: "newnote",
-        deleted: deleted,
-        type: "newnote",
-        eden: "eden" in note ? note.eden : {},
-    };
-    return doc;
-}
-
-// only for legacy support. Will be removed in the future. No longer this type will be stored in the database, but we need to support it for a while until all documents are migrated.
-function respondOldFashionedEntry(note: NoteEntry, dump: boolean, log: LogFunction) {
-    const doc = complementEntryMeta(note);
-    if (dump) {
-        log(`--Old fashioned document--`);
-        log(doc);
-    }
-    return doc;
 }
 
 export function canUseOnDemandChunking(settings: ObsidianLiveSyncSettings) {
@@ -700,7 +685,7 @@ async function respondEntryFromMeta(
     waitForReady: boolean,
     localOnly = false
 ) {
-    const deleted = meta.deleted ?? meta._deleted ?? undefined;
+    const deleted = meta._deleted || meta.deleted;
     if (dump) {
         let conflicts: EntryDocResponse;
         try {
@@ -777,6 +762,7 @@ async function respondEntryFromMeta(
             ctime: meta.ctime,
             mtime: meta.mtime,
             size: meta.size,
+            ...deletionContentMarker(meta),
             _rev: meta._rev,
             children: meta.children,
             datatype: meta.type,
@@ -821,11 +807,6 @@ export async function getDBEntryFromMeta(
     }
     const settings = host.services.setting.currentSettings();
 
-    if (isLegacyNote(meta)) {
-        // simple note
-        const note = meta as NoteEntry;
-        return respondOldFashionedEntry(note, dump, log);
-    }
     if (meta.type == "newnote" || meta.type == "plain") {
         // newnote or plain
         return await respondEntryFromMeta(managers, settings, filename, meta, dump, waitForReady, localOnly);
@@ -842,12 +823,8 @@ export async function getDBEntryByPath(
     includeDeleted = false,
     localOnly = false
 ) {
-    const meta = await getDBEntryMetaByPath(host, managers, path, opt, includeDeleted);
-    if (meta) {
-        return await getDBEntryFromMeta(host, managers, meta, dump, waitForReady, localOnly);
-    } else {
-        return false;
-    }
+    const result = await readDBEntryMeta(host, managers, path, opt, includeDeleted);
+    return result && getDBEntryFromMeta(host, managers, result.metadata, dump, waitForReady, localOnly);
 }
 export async function deleteDBEntryByPath(
     host: NecessaryServicesInterfaces<"path" | "setting", never>,
@@ -911,26 +888,10 @@ async function deleteEntry(
                     //do nothing for leaf;
                     return false;
                 }
-                //Check it out and fix docs to regular case
-                if (!obj.type || (obj.type && obj.type == "notes")) {
-                    obj._deleted = true;
-                    const r = await localDatabase.put(obj, { force });
-                    log(`Entry removed: ${path} (${obj._id.substring(0, 8)}-${r.rev}) `);
-                    return true;
-
-                    // simple note
-                }
                 if (obj.type == "newnote" || obj.type == "plain") {
-                    if (revDeletion) {
-                        obj._deleted = true;
-                    } else {
-                        obj.deleted = true;
-                        obj.mtime = Date.now();
-                        if (settings.deleteMetadataOfDeletedFiles) {
-                            obj._deleted = true;
-                        }
-                    }
-                    const r = await localDatabase.put(obj, { force });
+                    const deletion = revDeletion ? { ...obj, _deleted: true } : createDeletedEntry(obj);
+                    if (settings.deleteMetadataOfDeletedFiles) deletion._deleted = true;
+                    const r = await localDatabase.put<EntryDoc>(deletion, { force });
 
                     log(
                         `Entry removed: [${revDeletion ? "REV" : "DEL"}] ${path} (${obj._id.substring(0, 8)}-${r.rev})`
@@ -969,13 +930,10 @@ export async function storeDeletionByPathAtRevision(
                         rev: baseRevision,
                     })
                 )) as EntryDocResponse & EntryBase;
-                if (obj.type === "leaf") {
+                if (obj.type !== "plain" && obj.type !== "newnote") {
                     return false;
                 }
-                delete obj._deleted;
-                obj.deleted = true;
-                obj.mtime = Date.now();
-                const result = await localDatabase.put(obj, { force: true });
+                const result = await localDatabase.put(createDeletedEntry(obj), { force: true });
                 log(`Entry soft-deleted from revision: ${path} (${obj._id.substring(0, 8)}-${result.rev})`);
                 return result;
             })) ?? false

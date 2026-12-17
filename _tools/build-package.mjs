@@ -281,6 +281,7 @@ async function copyStaticFiles() {
         "platform-storage.md",
         "design_docs/storage_path_resolution.md",
         "adr/2026_11_shared_storage_path_resolution.md",
+        "adr/2026_12_inline_note_sunset.md",
         "proven-in-use.md",
         "remote-configurations.md",
         "remote-feature-compatibility.md",

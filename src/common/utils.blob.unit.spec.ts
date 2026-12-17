@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
 import type { DocumentID, FilePathWithPrefix, LoadedEntry } from "./types";
-import { createBinaryBlob, createBlob, createTextBlob, isDocContentSame, isTextBlob, readAsBlob } from "./utils";
+import {
+    createBinaryBlob,
+    createBlob,
+    createTextBlob,
+    isDocContentSame,
+    isTextBlob,
+    readAsBlob,
+    readContent,
+} from "./utils";
 
 function binaryEntry(overrides: Partial<LoadedEntry> = {}): LoadedEntry {
     return {
@@ -57,6 +65,18 @@ describe("legacy Blob construction contracts", () => {
 });
 
 describe("Commonlib document interpretation", () => {
+    it.each([
+        { type: "plain" as const, stored: "SGVsbG8=", text: "SGVsbG8=" },
+        { type: "newnote" as const, stored: "SGVsbG8=", text: "Hello" },
+        { type: "newnote" as const, stored: "U0dWc2JHOD0=", text: "SGVsbG8=" },
+    ])("reads $type Markdown containing $stored according to the stored type", async ({ type, stored, text }) => {
+        const doc = binaryEntry({ path: "note.md" as FilePathWithPrefix, type, datatype: type, data: [stored] });
+        const content = readContent(doc);
+        if (type === "plain") expect(content).toBe(text);
+        else expect(content).toEqual(new TextEncoder().encode(text).buffer);
+        expect(await readAsBlob(doc).text()).toBe(text);
+    });
+
     it.each([
         { type: "plain" as const, datatype: "newnote" as const },
         { type: "newnote" as const, datatype: "plain" as const },
