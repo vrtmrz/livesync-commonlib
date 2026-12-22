@@ -114,6 +114,8 @@ export class HashManager extends HashManagerCore {
             return HashEncryptedPrefix + (await this.computeIndependentChunkId(key, piece));
         }
         this.clearCaches();
+        // A settings refresh can publish the manager while its WASM backend is still loading.
+        await this.initialise();
         return settings.encrypt
             ? HashEncryptedPrefix + (await this.manager.computeHashWithEncryption(piece))
             : await this.manager.computeHashWithoutEncryption(piece);

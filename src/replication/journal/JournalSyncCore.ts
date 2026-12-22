@@ -59,12 +59,13 @@ import {
 
 import { assertDatabasePathIdentity } from "@lib/pouchdb/pathIdentityCompatibility.ts";
 
-import { decodeJournalRecords, serializeDoc, type ProcessingEntry } from "./journalRecords.ts";
+import { decodeJournalRecords, serializeDoc, type RawChunkCandidates, type ProcessingEntry } from "./journalRecords.ts";
 import { journalFilePages, journalListingCursor } from "./journalListing.ts";
 import { JournalReceiveFailure, isJournalReceiveFailure } from "./JournalReceiveFailure.ts";
 import {
     partitionJournalDocuments,
-    selectChunksToSave,
+    prepareChunksToSave,
+    type ComputeChunkID,
     assessChunkWrites,
     journalMetadataRevisions,
     selectMetadataToSave,
@@ -82,6 +83,7 @@ type StoppedJournalState = {
 type ReceivedJournalChunk = {
     key: string;
     docs: ProcessingEntry[];
+    rawCandidates?: RawChunkCandidates;
     alreadyProcessed?: boolean;
     failure?: JournalReceiveFailure;
 };
@@ -216,7 +218,8 @@ export class JournalSyncCore {
         settings: BucketSyncSetting,
         store: SimpleStore<CheckPointInfo>,
         env: LiveSyncJournalReplicatorEnv,
-        storage: IJournalStorage
+        storage: IJournalStorage,
+        private readonly computeChunkID?: ComputeChunkID
     ) {
         this._settings = settings;
         this.env = env;
@@ -863,10 +866,25 @@ export class JournalSyncCore {
         }
     }
 
-    private async processDocumentsForReceive(allDocs: ProcessingEntry[], key?: string): Promise<void> {
+    private async processDocumentsForReceive(
+        allDocs: ProcessingEntry[],
+        key?: string,
+        rawCandidates?: RawChunkCandidates
+    ): Promise<void> {
         const { chunks, docs } = partitionJournalDocuments(allDocs);
         const chunkRows = (await this.db.allDocs({ include_docs: true, keys: chunks.map((entry) => entry._id) })).rows;
-        const saveChunks = selectChunksToSave(chunks, chunkRows);
+        const { saveChunks, inconclusiveCount } = await prepareChunksToSave(
+            chunks,
+            chunkRows,
+            rawCandidates,
+            this.computeChunkID
+        );
+        if (inconclusiveCount > 0) {
+            Logger(
+                `Used legacy decoding for ${inconclusiveCount} Journal Chunks with inconclusive ID checks.`,
+                LOG_LEVEL_VERBOSE
+            );
+        }
 
         let chunkResults: (PouchDB.Core.Error | PouchDB.Core.Response)[];
         try {
@@ -1005,7 +1023,7 @@ export class JournalSyncCore {
                     enqueueFailure(decoded.stage);
                     return;
                 }
-                controller.enqueue({ key, docs: decoded.docs });
+                controller.enqueue({ key, docs: decoded.docs, rawCandidates: decoded.rawCandidates });
             },
         });
     }
@@ -1032,7 +1050,7 @@ export class JournalSyncCore {
                 let failure = chunk.failure;
                 if (!failure && docs.length > 0) {
                     try {
-                        await this.processDocumentsForReceive(docs, key);
+                        await this.processDocumentsForReceive(docs, key, chunk.rawCandidates);
                     } catch (error) {
                         if (isJournalReceiveFailure(error)) {
                             failure = error;

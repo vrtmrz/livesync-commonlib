@@ -4,6 +4,7 @@ import {
     type FilePath,
     type LoadedEntry,
     type EntryDoc,
+    type DocumentID,
     REMOTE_COUCHDB,
     type SavingEntry,
     type MetaEntry,
@@ -24,6 +25,7 @@ import {
     getDBEntryMetaByPath,
     getConflictEntryMetaByPath,
     isTargetFile,
+    computeChunkID,
     prepareChunk,
     putDBEntry,
     putDBEntryWithLiveBaseRevision,
@@ -90,6 +92,10 @@ export class EntryManager {
 
     isTargetFile(filenameSrc: string, internalFileEvent = false) {
         return isTargetFile(this.serviceHost, filenameSrc, internalFileEvent);
+    }
+
+    computeChunkID(piece: string): Promise<DocumentID> {
+        return computeChunkID(this.hashManager, piece);
     }
 
     async prepareChunk(piece: string): Promise<GeneratedChunk> {

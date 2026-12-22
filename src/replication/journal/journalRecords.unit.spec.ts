@@ -1,6 +1,7 @@
-import { describe, expect, it } from "vitest";
-import type { EntryDoc } from "@lib/common/types.ts";
+import { describe, expect, it, vi } from "vitest";
+import type { DocumentID, EntryDoc } from "@lib/common/types.ts";
 import { decodeJournalRecords, serializeDoc } from "./journalRecords.ts";
+import { prepareChunksToSave } from "./journalReceive.ts";
 
 const encoder = new TextEncoder();
 
@@ -96,9 +97,118 @@ describe("decodeJournalRecords", () => {
         ],
     ] as const)("decodes %s", (_name, input, expected) => {
         const result = decodeJournalRecords(input);
-        expect(result).toEqual(expected);
+        if (result.ok) expect({ ok: result.ok, docs: result.docs }).toEqual(expected);
+        else expect(result).toEqual(expected);
         if (expected.ok === false) {
             expect(result).not.toHaveProperty("docs");
         }
+    });
+});
+
+describe("V1 literal marker (#1439)", () => {
+    it("compatibility: preserves a literal marker in an existing compact record", () => {
+        const data = "\\frac{1}{2}$";
+        expect(decodeJournalRecords(encoder.encode(`~h:old\u001f${data}\n`))).toEqual({
+            ok: true,
+            docs: [{ _id: "h:old", _rev: "", type: "leaf", data }],
+        });
+    });
+
+    it.each(["\\f", "\\frac{1}{2}$", "\\frac{1}{2}\\neq 0", "\\f\\\\雪\\r\\n"])(
+        "sends %j as a JSON leaf readable by V1 clients",
+        (data) => {
+            const doc = { _id: "h:chunk", _rev: "", type: "leaf", data };
+            const bytes = serializeDoc({ ...doc, _rev: "1-local" } as EntryDoc);
+            expect(JSON.parse(new TextDecoder().decode(bytes))).toEqual(doc);
+            expect(decodeJournalRecords(bytes)).toMatchObject({ ok: true, docs: [doc] });
+        }
+    );
+});
+
+async function prepareFrame(frame: Uint8Array, compute?: (piece: string) => Promise<string>) {
+    const result = decodeJournalRecords(frame);
+    if (!result.ok) throw new Error(result.stage);
+    return prepareChunksToSave(
+        result.docs,
+        [],
+        result.rawCandidates,
+        compute && (async (piece) => `h:${await compute(piece)}` as DocumentID)
+    );
+}
+
+describe("compatibility: ambiguous V1 records", () => {
+    const stored = "\\frac{a}{b}\\neq 0";
+    const decoded = "rac{a}{b}\neq 0";
+    const frame = encoder.encode(`~h:match\u001f${stored}\n`);
+
+    it.each([
+        ["raw candidate only", "match", "other", stored, 0],
+        ["decoded only", "other", "match", decoded, 0],
+        ["neither candidate", "different", "other", decoded, 1],
+        ["both candidates", "match", "match", decoded, 1],
+    ])("selects the expected text when the ID matches %s", async (_label, rawID, decodedID, expected, count) => {
+        const result = await prepareFrame(frame, async (piece) => (piece === stored ? rawID : decodedID));
+        expect(result.saveChunks).toEqual([{ _id: "h:match", _rev: undefined, type: "leaf", data: expected }]);
+        expect(result.inconclusiveCount).toBe(count);
+    });
+
+    it("keeps the decoded text when ID calculation is unavailable", async () => {
+        const result = await prepareFrame(frame);
+        expect(result.saveChunks).toMatchObject([{ data: decoded }]);
+        expect(result.inconclusiveCount).toBe(1);
+    });
+
+    it("keeps candidates separate from JSON leaves with the same ID", async () => {
+        const json = { _id: "h:match", _rev: "", type: "leaf", data: "unchanged" };
+        const bytes = new Uint8Array([...frame, ...encoder.encode(JSON.stringify(json) + "\n")]);
+        const result = decodeJournalRecords(bytes);
+        if (!result.ok) throw new Error(result.stage);
+        expect(result.rawCandidates?.size).toBe(1);
+        expect(result.rawCandidates?.get(result.docs[0])).toBe(stored);
+        const compute = vi.fn(async (piece: string) => (piece === stored ? "h:match" : "h:other") as DocumentID);
+        const { saveChunks } = await prepareChunksToSave(result.docs, [], result.rawCandidates, compute);
+        expect(compute).toHaveBeenCalledTimes(2);
+        expect(saveChunks).toEqual([
+            { ...json, _rev: undefined, data: stored },
+            { ...json, _rev: undefined },
+        ]);
+        expect(result.docs[0]).toMatchObject({ data: decoded });
+    });
+
+    it("keeps the decoded text if one ID check fails after the raw candidate matched", async () => {
+        const result = await prepareFrame(frame, async (piece) => {
+            if (piece === stored) return "match";
+            throw new Error("ID unavailable");
+        });
+        expect(result.saveChunks).toEqual([{ _id: "h:match", _rev: undefined, type: "leaf", data: decoded }]);
+        expect(result.inconclusiveCount).toBe(1);
+    });
+
+    it.each(["plain", "before\\frac", "\\frac\n", "\\f\r\n", "\\f\r"])(
+        "keeps the compact representation of %j",
+        (data) => {
+            const doc = { _id: "h:chunk", _rev: "", type: "leaf", data };
+            const bytes = serializeDoc(doc as EntryDoc);
+            expect(bytes[0]).toBe("~".charCodeAt(0));
+            expect(decodeJournalRecords(bytes)).toMatchObject({ ok: true, docs: [doc] });
+        }
+    );
+});
+
+// V1 before 0.24.26 escaped only LF and stored CR raw, so re-encoding the
+// decoded text with the current escape does not reproduce the stored record.
+describe("compatibility: pre-0.24.26 V1 records with a raw CR (#1439)", () => {
+    const raw = "\\fA\r\\nB";
+    const decoded = "A\r\nB";
+    const frame = encoder.encode(`~h:match\u001f${raw}\n`);
+
+    it.each([
+        ["decoded only", "other", "match", decoded, 0],
+        ["neither candidate", "other", "different", decoded, 1],
+        ["raw candidate only", "match", "other", raw, 0],
+    ])("selects the expected text when the ID matches %s", async (_label, rawID, decodedID, expected, count) => {
+        const result = await prepareFrame(frame, async (piece) => (piece === raw ? rawID : decodedID));
+        expect(result.saveChunks).toEqual([{ _id: "h:match", _rev: undefined, type: "leaf", data: expected }]);
+        expect(result.inconclusiveCount).toBe(count);
     });
 });

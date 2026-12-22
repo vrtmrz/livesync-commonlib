@@ -5,7 +5,7 @@ import {
     hasJournalWriteErrors,
     journalMetadataRevisions,
     partitionJournalDocuments,
-    selectChunksToSave,
+    prepareChunksToSave,
     selectMetadataToSave,
 } from "./journalReceive.ts";
 
@@ -28,17 +28,20 @@ describe("Journal document preparation", () => {
         expect(entries).toEqual(before);
     });
 
-    it("selects absent Chunks with fresh revisions without modifying the transferred records", () => {
+    it("selects absent Chunks with fresh revisions without modifying the transferred records", async () => {
         const existing = doc("h:existing", "2-existing");
         const missing = doc("h:missing", "2-remote");
-        const result = selectChunksToSave([existing, missing], [{ id: "h:existing" }, { error: "not_found" }]);
+        const { saveChunks: result } = await prepareChunksToSave(
+            [existing, missing],
+            [{ id: "h:existing" }, { error: "not_found" }]
+        );
         expect(result).toEqual([{ ...missing, _rev: undefined }]);
         expect(result[0]).not.toBe(missing);
         expect(missing._rev).toBe("2-remote");
     });
 
-    it("rejects an unavailable Chunk inspection instead of treating it as absence", () => {
-        expect(() => selectChunksToSave([doc("h:a", "1-a")], [{ id: "h:a", error: "unavailable" }])).toThrow(
+    it("rejects an unavailable Chunk inspection instead of treating it as absence", async () => {
+        await expect(prepareChunksToSave([doc("h:a", "1-a")], [{ id: "h:a", error: "unavailable" }])).rejects.toThrow(
             "Could not inspect existing Chunks"
         );
     });

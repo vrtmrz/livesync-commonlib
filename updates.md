@@ -1,5 +1,12 @@
 # Updates
 
+## Unreleased
+
+### Fixed
+
+- Journal Sync sends a Chunk starting with literal `\f` and containing no line breaks as a V1 JSON record. When reading ambiguous compact records, the receiver checks both interpretations against the Chunk ID and retains the previous decoding if the check is inconclusive. Existing local Chunks remain unchanged. [Self-hosted LiveSync #1439](https://github.com/vrtmrz/obsidian-livesync/issues/1439)
+- After a hash algorithm change, file writes and Journal recovery now use the same refreshed Chunk ID calculation. Cached IDs from the previous algorithm are cleared.
+
 ## 0.11.0
 
 17th December, 2026

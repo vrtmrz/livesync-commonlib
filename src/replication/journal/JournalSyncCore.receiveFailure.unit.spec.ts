@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
+import { HashManager } from "@lib/managers/HashManager/HashManager.ts";
+import type { ComputeChunkID } from "./journalReceive.ts";
 import { JournalSyncCore } from "./JournalSyncCore.ts";
 import type { IJournalStorage } from "./objectstore/JournalStorageAdapter.ts";
 import type { LiveSyncJournalReplicatorEnv } from "./LiveSyncJournalReplicatorEnv.ts";
@@ -83,6 +85,7 @@ describe("JournalSyncCore receive failure recovery", () => {
     let dbCounter = 0;
     let localDB: PouchDB.Database<EntryDoc>;
     let core: JournalSyncCore;
+    let computeChunkID: ReturnType<typeof vi.fn<ComputeChunkID>>;
     let env: LiveSyncJournalReplicatorEnv;
     let storage: IJournalStorage;
     let virtualStorage: Map<string, Uint8Array>;
@@ -157,7 +160,8 @@ describe("JournalSyncCore receive failure recovery", () => {
             },
         } as unknown as LiveSyncJournalReplicatorEnv;
         const bucketSettings: BucketSyncSetting = pickBucketSyncSettings(DEFAULT_SETTINGS);
-        core = new JournalSyncCore(bucketSettings, store, env, storage);
+        computeChunkID = vi.fn<ComputeChunkID>();
+        core = new JournalSyncCore(bucketSettings, store, env, storage, computeChunkID);
         core.processReplication = async () => true;
     });
 
@@ -169,6 +173,38 @@ describe("JournalSyncCore receive failure recovery", () => {
     async function putJournal(key: string, records: EntryDoc[]): Promise<void> {
         virtualStorage.set(key, await compressJournal(records));
     }
+
+    it("compatibility: recovers both meanings of identical legacy Journal bytes in a fresh database", async () => {
+        const manager = new HashManager({ settingService: env.services.setting });
+        await manager.initialise();
+        computeChunkID.mockImplementation(async (piece) => `h:${await manager.computeHash(piece)}` as DocumentID);
+        const rawCandidate = "\\frac{1}{2}\\neq 0";
+        const multiline = "rac{1}{2}\neq 0";
+        const rawID = `h:${await manager.computeHash(rawCandidate)}`;
+        const multilineId = `h:${await manager.computeHash(multiline)}`;
+        const key = "100-docs.jsonl.gz";
+        const pack = [rawID, multilineId].map((id) => `~${id}\u001f${rawCandidate}\n`).join("");
+        virtualStorage.set(key, await wrappedDeflate(new TextEncoder().encode(pack), {}));
+
+        await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+        expect(computeChunkID).toHaveBeenCalledTimes(4);
+        await expect(localDB.get(rawID)).resolves.toMatchObject({ data: rawCandidate });
+        await expect(localDB.get(multilineId)).resolves.toMatchObject({ data: multiline });
+        expect(checkpoint.receivedFiles.has(key)).toBe(true);
+    });
+
+    it("skips ID checks for ambiguous Chunks already present locally", async () => {
+        const existing: EntryLeaf = { _id: "h:existing" as DocumentID, type: "leaf", data: "local" };
+        await localDB.put(existing);
+        const key = "100-docs.jsonl.gz";
+        const frame = "~h:existing\u001f\\fA\\nB\n";
+        virtualStorage.set(key, await wrappedDeflate(new TextEncoder().encode(frame), {}));
+
+        await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+        expect(computeChunkID).not.toHaveBeenCalled();
+        await expect(localDB.get(existing._id)).resolves.toMatchObject({ data: "local" });
+        expect(checkpoint.receivedFiles.has(key)).toBe(true);
+    });
 
     describe("local Journal history maintenance", () => {
         beforeEach(() => {

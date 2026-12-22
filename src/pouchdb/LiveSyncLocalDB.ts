@@ -673,6 +673,11 @@ export class LiveSyncLocalDB {
         return this.localDatabase.bulkDocs(docs, options || {});
     }
 
+    /** Compute a Chunk ID for content verification without trusting the local Chunk cache. */
+    computeChunkID(piece: string): Promise<DocumentID> {
+        return this.managers.entryManager.computeChunkID(piece);
+    }
+
     // For compatibility
     isTargetFile(filenameSrc: string, internalFileEvent = false) {
         return this.managers.entryManager.isTargetFile(filenameSrc, internalFileEvent);
