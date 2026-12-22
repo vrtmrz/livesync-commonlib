@@ -1,5 +1,5 @@
 import type PouchDB from "pouchdb-core";
-import { joinRoom, selfId, type Room } from "@trystero-p2p/nostr";
+import { joinRoom, type PeerInfo, type Room } from "@trystero-p2p/nostr";
 import { RpcRoom } from "@lib/rpc/RpcRoom";
 import { exposeDB } from "@lib/rpc/pouchdb/RpcPouchDBServer";
 import { RpcPouchDBProxy } from "@lib/rpc/pouchdb/RpcPouchDBProxy";
@@ -9,6 +9,7 @@ import type { P2PConnectionInfo } from "@lib/common/models/setting.type";
 import { normaliseP2PMaxWirePayloadBytes } from "@lib/common/models/setting.p2p";
 import { ConnectionStringParser } from "@lib/common/ConnectionString";
 import { compatGlobal } from "@lib/common/coreEnvFunctions";
+import { LOG_LEVEL_VERBOSE, Logger } from "@lib/common/logger";
 import { generateJoinRoomOptions } from "./trysteroUtils";
 import { subscribeTrysteroPeerEvents } from "./trysteroRoomEvents";
 
@@ -26,7 +27,7 @@ const AD_ACTION_NAME = "ad";
  * The `peerId` field MUST match the Trystero sender ID to prevent spoofing.
  */
 export type TrysteroAdvertisement = {
-    /** The Trystero `selfId` of the sending peer. */
+    /** The Trystero `peerId` of the sending peer. */
     peerId: string;
     /** Human-readable device / vault name. */
     name: string;
@@ -50,6 +51,19 @@ export type AdvertisementHandle = {
     stop(): void;
 };
 
+type TrysteroActionErrorKind = "timeout" | "disconnected" | "aborted" | "rejected";
+
+const TRYSTERO_ACTION_ERROR_KINDS: ReadonlySet<string> = new Set(["timeout", "disconnected", "aborted", "rejected"]);
+
+/** Read an allowlisted Trystero 0.27 `ActionError.kind` from an unknown send failure, if present. */
+function getActionErrorKind(error: unknown): TrysteroActionErrorKind | undefined {
+    if (typeof error !== "object" || error === null || !("kind" in error)) return undefined;
+    const kind = (error as { kind: unknown }).kind;
+    return typeof kind === "string" && TRYSTERO_ACTION_ERROR_KINDS.has(kind)
+        ? (kind as TrysteroActionErrorKind)
+        : undefined;
+}
+
 /**
  * Attach advertisement-based peer discovery to an already-joined Trystero room.
  *
@@ -58,7 +72,7 @@ export type AdvertisementHandle = {
  * - Removes entries when peers leave.
  *
  * @param room         An active Trystero room.
- * @param localPeerId  Your own Trystero `selfId`.
+ * @param localPeerId  Your own Trystero `peerId` (from `room.getSelf()`).
  * @param name         Human-readable name broadcast to other peers.
  * @param platform     Optional platform string (default `"unknown"`).
  */
@@ -76,10 +90,27 @@ export function attachAdvertisement(
     const sendAdvertisement = (toPeerId?: string): Promise<void> =>
         advertisementAction.send(localAd, toPeerId ? { target: toPeerId } : undefined);
 
+    let stopped = false;
     const disposePeerEvents = subscribeTrysteroPeerEvents(room, {
         // When a new peer joins, introduce ourselves to them specifically.
+        // Trystero 0.27 targeted sends reject with ActionError kinds:
+        // "disconnected" (peer left in the meantime) is only a debug note,
+        // and "aborted" is silent only when this handle itself stopped.
+        // Other failures stay diagnosable by kind; the remote rejection
+        // text and advertisement contents are never logged. Awaiting
+        // callers of sendAdvertisement still see the rejection.
         onJoin: (peerId) => {
-            void sendAdvertisement(peerId);
+            void sendAdvertisement(peerId).catch((error: unknown): void => {
+                const kind = getActionErrorKind(error);
+                if (kind === "disconnected") {
+                    Logger(`Advertisement to disconnected peer ${peerId} skipped`, LOG_LEVEL_VERBOSE);
+                    return;
+                }
+                if (kind === "aborted" && stopped) {
+                    return;
+                }
+                Logger(`Advertisement send failed (${kind ?? "unknown"}) to ${peerId}`, LOG_LEVEL_VERBOSE);
+            });
         },
         // Remove stale entries when a peer disconnects.
         onLeave: (peerId) => {
@@ -88,11 +119,11 @@ export function attachAdvertisement(
     });
 
     // Record incoming advertisements; reject spoofed ones where peerId ≠ sender.
-    advertisementAction.onMessage = (data, { peerId }) => {
+    const disposeAdvertisementMessages = advertisementAction.onMessage((data, { peerId }) => {
         if (data.peerId === localPeerId) return;
         if (data.peerId !== peerId) return;
         peerMap.set(peerId, data);
-    };
+    });
 
     return {
         get peers(): ReadonlyMap<string, TrysteroAdvertisement> {
@@ -100,8 +131,9 @@ export function attachAdvertisement(
         },
         sendAdvertisement,
         stop() {
+            stopped = true;
             disposePeerEvents();
-            advertisementAction.onMessage = null;
+            disposeAdvertisementMessages();
             peerMap.clear();
         },
     };
@@ -156,9 +188,9 @@ export function resolveTrysteroRpcOptions(
  * Wrap an already-joined Trystero `Room` as a `TransportAdapter` for `RpcRoom`.
  *
  * A dedicated Trystero action channel named `"rpc2"` is created on the room.
- * Note: Trystero does not expose per-handler unsubscription for `onPeerJoin`
- * / `onPeerLeave`, so the returned cleanup stubs are no-ops.  Close the
- * Trystero room via `leave()` when done.
+ * Each returned cleanup function unsubscribes only its own subscription.
+ * Targeted sends reject when the target peer is not connected (Trystero
+ * 0.27 `ActionError`), which `RpcRoom` propagates to the pending invocation.
  *
  * @param room  An active Trystero `Room` returned by `joinRoom()`.
  * @returns     A `TransportAdapter` that can be passed to `new RpcRoom(...)`.
@@ -172,10 +204,7 @@ export function wrapTrysteroRoom(room: Room): TransportAdapter {
         },
 
         onMessage(handler) {
-            rpcAction.onMessage = (data, { peerId }) => handler(data, peerId);
-            return () => {
-                rpcAction.onMessage = null;
-            };
+            return rpcAction.onMessage((data, { peerId }) => handler(data, peerId));
         },
 
         onPeerJoin(handler) {
@@ -196,7 +225,7 @@ export function wrapTrysteroRoom(room: Room): TransportAdapter {
 export type TrysteroRoomHandle = {
     /** `TransportAdapter` ready to pass to `new RpcRoom(...)`. */
     transport: TransportAdapter;
-    /** This peer's own ID (Trystero `selfId`). */
+    /** This peer's own ID (Trystero `peerId` from `room.getSelf()`). */
     peerId: string;
     /** Leave the Trystero room and release resources. */
     leave: () => Promise<void>;
@@ -206,12 +235,13 @@ export type TrysteroRoomHandle = {
      */
     advertise: (name: string, platform?: string) => AdvertisementHandle;
     /**
-     * Returns the current WebRTC peer connections keyed by peer ID.
-     * Equivalent to the Trystero `room.getPeers()` call.
-     * Treat these as diagnostic handles. Their lifecycle belongs to Trystero;
-     * call {@link TrysteroRoomHandle.leave} instead of closing them directly.
+     * Returns the current peer records keyed by peer ID.
+     * Equivalent to the Trystero `room.getPeers()` call; each record's
+     * `connection` is the diagnostic `RTCPeerConnection` handle (or `null`
+     * for multi-hop peers). Their lifecycle belongs to Trystero; call
+     * {@link TrysteroRoomHandle.leave} instead of closing them directly.
      */
-    getPeers: () => Record<string, RTCPeerConnection>;
+    getPeers: () => Record<string, PeerInfo>;
     /**
      * The underlying Trystero `Room` instance.
      * Use when you need raw access to Trystero APIs such as `makeAction`,
@@ -226,17 +256,28 @@ export type TrysteroRoomHandle = {
  *
  * The raw passphrase is hashed with `mixedHash` before being passed to
  * Trystero, matching the convention used by `TrysteroReplicatorP2PServer`.
+ *
+ * Trystero 0.27 generates the local identity lazily, so this helper resolves
+ * once `room.getSelf()` has produced this peer's `peerId`. If identity
+ * resolution fails the room is left before the rejection propagates.
+ * Joining a room that is already active in this process (same `appId` and
+ * room ID) rejects, matching Trystero 0.27; `await` the previous handle's
+ * `leave()` before rejoining.
  */
-export function joinTrysteroRoom(settings: P2PConnectionInfo): TrysteroRoomHandle {
+export async function joinTrysteroRoom(settings: P2PConnectionInfo): Promise<TrysteroRoomHandle> {
     const options = generateJoinRoomOptions(settings);
 
-    const room = joinRoom(options, settings.P2P_roomID, {
-        handshakeTimeoutMs: 30000,
-        onJoinError(error) {
-            console.error("Failed to join Trystero room:", error);
-        },
+    const room = joinRoom(options, settings.P2P_roomID);
+    room.onError((error) => {
+        console.error("Failed to join Trystero room:", error);
     });
-    const currentPeerId = selfId;
+    let currentPeerId: string;
+    try {
+        currentPeerId = (await room.getSelf()).peerId;
+    } catch (error) {
+        await room.leave().catch((): void => undefined);
+        throw error;
+    }
 
     return {
         transport: wrapTrysteroRoom(room),
@@ -257,13 +298,13 @@ export function joinTrysteroRoom(settings: P2PConnectionInfo): TrysteroRoomHandl
  *
  * @example
  * ```ts
- * const handle = joinTrysteroRoomFromUrl(
+ * const handle = await joinTrysteroRoomFromUrl(
  *     "sls+p2p://my-room?relays=wss://relay.example.com&appId=my-app"
  * );
  * const rpcRoom = new RpcRoom({ transport: handle.transport });
  * ```
  */
-export function joinTrysteroRoomFromUrl(url: string): TrysteroRoomHandle {
+export function joinTrysteroRoomFromUrl(url: string): Promise<TrysteroRoomHandle> {
     const result = ConnectionStringParser.parse(url);
     if (result.type !== "p2p") {
         throw new Error(`Expected a sls+p2p:// connection string, but got type: "${result.type}"`);
@@ -302,18 +343,18 @@ export type TrysteroDBServerHandle = {
  *
  * @example
  * ```ts
- * const server = serveTrysteroDB(settings, db);
+ * const server = await serveTrysteroDB(settings, db);
  * console.log("server peer ID:", server.peerId);
  * // Share server.peerId with the client out-of-band.
  * ```
  */
-export function serveTrysteroDB(
+export async function serveTrysteroDB(
     settings: P2PConnectionInfo,
     db: PouchDB.Database<object>,
     ns = "pdb",
     options?: TrysteroRoomOptions
-): TrysteroDBServerHandle {
-    const roomHandle = joinTrysteroRoom(settings);
+): Promise<TrysteroDBServerHandle> {
+    const roomHandle = await joinTrysteroRoom(settings);
     const rpcRoom = new RpcRoom({
         ...resolveTrysteroRpcOptions(settings),
         transport: roomHandle.transport,
@@ -361,19 +402,19 @@ export type TrysteroDBClientHandle = {
  *
  * @example
  * ```ts
- * const client = connectTrysteroDBClient(settings, serverPeerId, "my-db");
+ * const client = await connectTrysteroDBClient(settings, serverPeerId, "my-db");
  * await PouchDB.replicate(client.proxy, localDb, { live: false });
  * await client.close();
  * ```
  */
-export function connectTrysteroDBClient(
+export async function connectTrysteroDBClient(
     settings: P2PConnectionInfo,
     serverPeerId: string,
     dbName: string,
     ns = "pdb",
     options?: TrysteroRoomOptions
-): TrysteroDBClientHandle {
-    const roomHandle = joinTrysteroRoom(settings);
+): Promise<TrysteroDBClientHandle> {
+    const roomHandle = await joinTrysteroRoom(settings);
     const rpcRoom = new RpcRoom({
         ...resolveTrysteroRpcOptions(settings),
         transport: roomHandle.transport,
@@ -420,13 +461,15 @@ export async function collectTrysteroAdvertisements(
     timeoutMs: number,
     platform = "unknown"
 ): Promise<TrysteroAdvertisement[]> {
-    const roomHandle = joinTrysteroRoom(settings);
+    const roomHandle = await joinTrysteroRoom(settings);
     const adHandle = roomHandle.advertise(name, platform);
-    // Broadcast our presence immediately so others know we are here too.
-    await adHandle.sendAdvertisement();
-    await new Promise<void>((resolve) => compatGlobal.setTimeout(resolve, timeoutMs));
-    const peers = [...adHandle.peers.values()];
-    adHandle.stop();
-    await roomHandle.leave();
-    return peers;
+    try {
+        // Broadcast our presence immediately so others know we are here too.
+        await adHandle.sendAdvertisement();
+        await new Promise<void>((resolve) => compatGlobal.setTimeout(resolve, timeoutMs));
+        return [...adHandle.peers.values()];
+    } finally {
+        adHandle.stop();
+        await roomHandle.leave();
+    }
 }

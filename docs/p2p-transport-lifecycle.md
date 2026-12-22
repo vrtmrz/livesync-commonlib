@@ -192,13 +192,16 @@ and an unexpected feed error supplies a fixed failure reason when broadcasting
 stops. No diagnostic operation retries, reconnects, or alters a checkpoint.
 
 A room-opened observation means that the owned Trystero room is active. It does
-not establish that a Nostr relay accepted its advertisement. In the reviewed
-`@trystero-p2p/nostr` 0.26.0 API, relay `NOTICE`, rejected `OK`, and `CLOSED`
-messages are written internally to the console without an owned callback. The
-public socket getter is shared across rooms and replaces sockets during
-reconnection. This diagnostic stream therefore uses `relay-details-unobserved`
-and does not intercept console output or WebSocket globals, attach to shared
-sockets, or poll. Relay rejection text remains unavailable through this API.
+not establish that a Nostr relay accepted its advertisement. In
+`@trystero-p2p/nostr` 0.27.0, `room.onError` reports `relay-failed` only when
+every configured relay fails its initial connection or subscription; Commonlib
+maps that callback to the `room-join-error` diagnostic above. Individual relay
+`NOTICE`, rejected `OK`, and `CLOSED` messages are still written internally to
+the console without an owned callback. The public socket getter is shared
+across rooms and replaces sockets during reconnection. This diagnostic stream
+therefore uses `relay-details-unobserved` for per-relay detail and does not
+intercept console output or WebSocket globals, attach to shared sockets, or
+poll. Relay rejection text remains unavailable through this API.
 
 The existing detailed RTC failure subscription is also process-wide and supplies
 no peer or room attribution. Its typed failure reasons remain in the existing
@@ -263,7 +266,7 @@ Configuration exchange and diagnostic reads are session-scoped requests, but are
 
 The transport lifecycle view delegates an explicit disconnect to its module-level service operation. That operation sets the private disconnect veto, invalidates delayed automation, and asks `P2PRoomSessionOwner.close()` to clear every current demand and serialise retirement with any in-flight open operation. Retirement stops LiveSync-owned work, closes the RPC room, calls `room.leave()`, clears instance references, pauses relay reconnection, and closes the current Nostr relay WebSockets.
 
-Normal close deliberately does not call `close()` on the `RTCPeerConnection` values returned by `room.getPeers()`. Trystero 0.25 may share a physical peer across rooms. Leaving a room detaches its callbacks and action namespace, while Trystero may retain the idle physical peer for approximately 123 seconds for reuse. The retained peer cannot carry traffic for the departed room.
+Normal close deliberately does not call `close()` on the peer connections returned in the `connection` field by `room.getPeers()`. Trystero 0.25 may share a physical peer across rooms. Leaving a room detaches its callbacks and action namespace, while Trystero may retain the idle physical peer for approximately 123 seconds for reuse. The retained peer cannot carry traffic for the departed room.
 
 A host which constructs a raw `TrysteroReplicator` inside an admitted idle trial must call `dispose()` when it discards that object. `close()` releases the current transport while preserving host-lifetime subscriptions for a possible later open; `dispose()` performs that close and then releases those subscriptions permanently.
 
@@ -306,7 +309,7 @@ An additional-device Fetch uses one explicit peer-selection pass. The selected p
 
 ## Unsupported forced close
 
-Do not close the raw values returned by `room.getPeers()`. Both closing them before room departure and closing captured values after departure have prevented the same peer from being rediscovered within 60 seconds in the real-transport replacement test.
+Do not close the raw peer connections returned by `room.getPeers()`. Both closing them before room departure and closing captured values after departure have prevented the same peer from being rediscovered within 60 seconds in the real-transport replacement test.
 
 Commonlib consequently does not expose a forced physical-disconnection command. Such an operation requires a future Trystero API which removes and destroys peers through its shared-peer manager, followed by proof that immediate reconnection remains possible.
 

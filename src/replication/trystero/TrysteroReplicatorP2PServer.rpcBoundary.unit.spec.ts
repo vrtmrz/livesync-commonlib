@@ -7,7 +7,7 @@ import { defaultLogger, setGlobalLogFunction } from "@lib/common/logger";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import type { Confirm } from "@lib/interfaces/Confirm";
 import type { SimpleStore } from "@lib/common/utils";
-import type { JoinError, Room, joinRoom } from "@trystero-p2p/nostr";
+import type { Room, RoomError, joinRoom } from "@trystero-p2p/nostr";
 import { passthroughMessageTranslator } from "@lib/services/base/MessageTranslator";
 import {
     exposeDB,
@@ -31,27 +31,33 @@ import type { BindableObject, ReplicatorHostEnv } from "./types";
 
 PouchDB.plugin(MemoryAdapter);
 
-type FakeActionHandler = (data: unknown, context: { peerId: string }) => void | Promise<void>;
+type FakeActionHandler = (data: unknown, context: { peerId: string; userId: string }) => void | Promise<void>;
 type FakeAction = {
-    onMessage: FakeActionHandler | null;
+    handlers: Set<FakeActionHandler>;
     send(data: unknown, options?: { target?: string }): Promise<void>;
 };
 
 /** Minimal external Room boundary which routes named actions to a paired peer. */
 class FakeTrysteroRoom {
     peer?: FakeTrysteroRoom;
-    onPeerJoin: ((peerId: string) => void) | null = null;
-    onPeerLeave: ((peerId: string) => void) | null = null;
+    readonly connectedPeers = new Set<string>();
+    readonly joinHandlers = new Set<(context: { peerId: string; userId: string; roles: string[] }) => unknown>();
+    readonly leaveHandlers = new Set<(context: { peerId: string; userId: string }) => unknown>();
+    readonly errorHandlers = new Set<(error: RoomError) => unknown>();
     readonly sent: Array<{ action: string; message: unknown; target?: string }> = [];
     readonly actionHandlers = new Map<string, FakeAction>();
     readonly leave = vi.fn(async () => undefined);
     onSend?: (action: string, message: unknown) => void;
+    /** When set, getSelf() waits for it before resolving. */
+    getSelfGate?: Promise<void>;
+    getSelfCalls = 0;
 
     constructor(readonly id: string) {}
 
     makeAction<T>(name: string) {
+        const handlers = new Set<FakeActionHandler>();
         const action: FakeAction = {
-            onMessage: null,
+            handlers,
             send: async (message: unknown, options?: { target?: string }) => {
                 this.sent.push({ action: name, message, target: options?.target });
                 this.onSend?.(name, message);
@@ -59,30 +65,114 @@ class FakeTrysteroRoom {
                 if (!peer || (options?.target && options.target !== peer.id)) {
                     return;
                 }
-                await peer.actionHandlers.get(name)?.onMessage?.(message, { peerId: this.id });
+                await peer.deliverAction(name, message, this.id);
             },
         };
         this.actionHandlers.set(name, action);
-        return action as unknown as {
-            onMessage: ((data: T, context: { peerId: string }) => void | Promise<void>) | null;
-            send(data: T, options?: { target?: string }): Promise<void>;
+        return {
+            send: action.send as (data: T, options?: { target?: string }) => Promise<void>,
+            onMessage: (handler: (data: T, context: { peerId: string; userId: string }) => unknown) => {
+                handlers.add(handler as FakeActionHandler);
+                return () => {
+                    handlers.delete(handler as FakeActionHandler);
+                };
+            },
+            onReceiveProgress: () => () => undefined,
+            onReceive: () => () => undefined,
         };
     }
 
-    getPeers(): Record<string, RTCPeerConnection> {
+    async deliverAction(name: string, message: unknown, from: string) {
+        const action = this.actionHandlers.get(name);
+        if (!action) return;
+        for (const handler of [...action.handlers]) {
+            await handler(message, { peerId: from, userId: from });
+        }
+    }
+
+    onPeerJoin = (
+        handler: (context: { peerId: string; userId: string; roles: string[] }) => unknown,
+        options?: { replay?: boolean }
+    ) => {
+        this.joinHandlers.add(handler);
+        if (options?.replay) {
+            for (const peerId of [...this.connectedPeers]) {
+                handler({ peerId, userId: peerId, roles: [] });
+            }
+        }
+        return () => {
+            this.joinHandlers.delete(handler);
+        };
+    };
+
+    onPeerLeave = (handler: (context: { peerId: string; userId: string }) => unknown) => {
+        this.leaveHandlers.add(handler);
+        return () => {
+            this.leaveHandlers.delete(handler);
+        };
+    };
+
+    onError = (handler: (error: RoomError) => unknown) => {
+        this.errorHandlers.add(handler);
+        return () => {
+            this.errorHandlers.delete(handler);
+        };
+    };
+
+    getSelf = async () => {
+        this.getSelfCalls += 1;
+        if (this.getSelfGate) {
+            await this.getSelfGate;
+        }
+        return {
+            peerId: this.id,
+            userId: `${this.id}-user`,
+            identityPersistence: "none" as const,
+            roomId: this.id,
+            baseRoomId: this.id,
+            isAdmin: false,
+            roles: [],
+        };
+    };
+
+    getPeers(): Record<string, unknown> {
         return {};
     }
 
     triggerPeerLeave(peerId: string) {
-        this.onPeerLeave?.(peerId);
+        this.connectedPeers.delete(peerId);
+        for (const handler of [...this.leaveHandlers]) {
+            handler({ peerId, userId: peerId });
+        }
     }
 
     triggerPeerJoin(peerId: string) {
-        this.onPeerJoin?.(peerId);
+        this.connectedPeers.add(peerId);
+        for (const handler of [...this.joinHandlers]) {
+            handler({ peerId, userId: peerId, roles: [] });
+        }
+    }
+
+    triggerError(error: RoomError) {
+        for (const handler of [...this.errorHandlers]) {
+            handler(error);
+        }
     }
 
     action(name: string) {
         return this.actionHandlers.get(name);
+    }
+
+    peerJoinHandlerCount() {
+        return this.joinHandlers.size;
+    }
+
+    peerLeaveHandlerCount() {
+        return this.leaveHandlers.size;
+    }
+
+    actionHandlerCount(name: string) {
+        return this.actionHandlers.get(name)?.handlers.size ?? 0;
     }
 }
 
@@ -218,10 +308,12 @@ function rpcEnvelopes(room: FakeTrysteroRoom) {
 
 function deferred<T = void>() {
     let resolve!: (value: T | PromiseLike<T>) => void;
-    const promise = new Promise<T>((resolvePromise) => {
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((resolvePromise, rejectPromise) => {
         resolve = resolvePromise;
+        reject = rejectPromise;
     });
-    return { promise, resolve };
+    return { promise, resolve, reject };
 }
 
 function waitForAbort(signal: AbortSignal) {
@@ -281,14 +373,15 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
 
         expect(target.serverPeerId).toBe("target-peer");
         expect(targetFactory).toHaveBeenCalledOnce();
-        const [joinOptions, joinedRoomId, joinCallbacks] = targetFactory.mock.calls[0];
+        const [joinOptions, joinedRoomId] = targetFactory.mock.calls[0];
+        expect(targetFactory.mock.calls[0]).toHaveLength(2);
         expect(joinOptions).toMatchObject({
             appId: "snapshot-app",
-            relayConfig: { manualReconnection: true, urls: ["wss://snapshot-relay.example.test"] },
+            identity: "none",
+            relayConfig: { urls: ["wss://snapshot-relay.example.test"] },
         });
         expect(joinOptions.password).not.toBe("later-passphrase");
         expect(joinedRoomId).toBe("snapshot-room");
-        expect(joinCallbacks).toMatchObject({ handshakeTimeoutMs: 30000, onJoinError: expect.any(Function) });
         expect(order).toEqual(["before-advertisement", "send:ad"]);
 
         caller.sendAdvertisement(target.serverPeerId);
@@ -423,6 +516,362 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
         expect(targetRoom.sent.some(({ action }) => action === "ad")).toBe(false);
     });
 
+    it("leaves the room without binding services when closed while getSelf() is pending", async () => {
+        const room = new FakeTrysteroRoom("target-peer");
+        let releaseGetSelf!: () => void;
+        room.getSelfGate = new Promise<void>((resolve) => {
+            releaseGetSelf = resolve;
+        });
+        const host = createHost(makeEnvironment("Target"), room.id, createRoomFactory(room));
+
+        const starting = host.start();
+        await vi.waitFor(() => expect(room.getSelfCalls).toBe(1));
+        await host.close();
+        // close() must release the pending room immediately, without waiting
+        // for getSelf() to settle: Trystero reserves (appId, roomId) until leave.
+        expect(room.leave).toHaveBeenCalledOnce();
+        expect(room.errorHandlers.size).toBe(0);
+        releaseGetSelf();
+        await starting;
+
+        expect(host.room).toBeUndefined();
+        expect(host.rpcRoom).toBeUndefined();
+        expect(room.leave).toHaveBeenCalledOnce();
+        expect(room.sent.some(({ action }) => action === "ad")).toBe(false);
+        expect(room.actionHandlerCount("rpc2")).toBe(0);
+    });
+
+    it("does not join or advertise when closed immediately after start() is called", async () => {
+        const room = new FakeTrysteroRoom("target-peer");
+        const factory = createRoomFactory(room);
+        const host = createHost(makeEnvironment("Target"), room.id, factory);
+
+        const starting = host.start();
+        await host.close();
+        await starting;
+
+        expect(factory).not.toHaveBeenCalled();
+        expect(host.isServing).toBe(false);
+        expect(host.room).toBeUndefined();
+        expect(room.sent).toEqual([]);
+        expect((host as any)._sendAdvertisement).toBeUndefined();
+    });
+
+    it("releases an overlapping earlier start and serves advertisements only from the replacement room", async () => {
+        const firstRoom = new FakeTrysteroRoom("target-peer");
+        let releaseFirstGetSelf!: () => void;
+        firstRoom.getSelfGate = new Promise<void>((resolve) => {
+            releaseFirstGetSelf = resolve;
+        });
+        const secondRoom = new FakeTrysteroRoom("target-peer");
+        secondRoom.triggerPeerJoin("existing-peer");
+        const rooms = [firstRoom, secondRoom];
+        const activeRoomKeys = new Set<string>();
+        const factory = vi.fn<typeof joinRoom>((config, roomId) => {
+            const key = `${config.appId}\0${roomId}`;
+            if (activeRoomKeys.has(key)) {
+                throw new Error("already joined");
+            }
+            const room = rooms.shift();
+            if (!room) {
+                throw new Error("Unexpected extra Room creation");
+            }
+            activeRoomKeys.add(key);
+            room.leave.mockImplementation(async () => {
+                activeRoomKeys.delete(key);
+            });
+            return asTrysteroRoom(room);
+        });
+        const order: string[] = [];
+        secondRoom.onSend = (action) => order.push(`send:${action}`);
+        const host = createHost(makeEnvironment("Target"), "target-peer", factory);
+
+        const firstStart = host.start();
+        await vi.waitFor(() => expect(firstRoom.getSelfCalls).toBe(1));
+        firstRoom.sent.length = 0;
+
+        await host.start([{ echo: (value: string) => `echo:${value}` }], () => {
+            order.push("before-advertisement");
+        });
+
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(host.isServing).toBe(true);
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(firstRoom.sent).toEqual([]);
+        expect(order.indexOf("before-advertisement")).toBeGreaterThanOrEqual(0);
+        expect(order.indexOf("send:ad")).toBeGreaterThan(order.indexOf("before-advertisement"));
+        expect(secondRoom.sent).toContainEqual(expect.objectContaining({ action: "ad", target: undefined }));
+        expect(secondRoom.sent).not.toContainEqual(expect.objectContaining({ action: "ad", target: "existing-peer" }));
+
+        releaseFirstGetSelf();
+        await firstStart;
+
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(firstRoom.sent).toEqual([]);
+
+        secondRoom.triggerPeerJoin("late-peer");
+        await flushQueuedCallbacks();
+        expect(secondRoom.sent).toContainEqual(expect.objectContaining({ action: "ad", target: "late-peer" }));
+        expect(firstRoom.sent).toEqual([]);
+    });
+
+    it("does not target advertisements through the previous room on restart replay", async () => {
+        const firstRoom = new FakeTrysteroRoom("target-peer");
+        const secondRoom = new FakeTrysteroRoom("target-peer");
+        secondRoom.triggerPeerJoin("existing-peer");
+        const rooms = [firstRoom, secondRoom];
+        const factory = vi.fn<typeof joinRoom>(() => {
+            const room = rooms.shift();
+            if (!room) {
+                throw new Error("Unexpected extra Room creation");
+            }
+            return asTrysteroRoom(room);
+        });
+        const order: string[] = [];
+        secondRoom.onSend = (action) => order.push(`send:${action}`);
+        const host = createHost(makeEnvironment("Target"), "target-peer", factory);
+
+        await host.start();
+        expect(host.isServing).toBe(true);
+        firstRoom.sent.length = 0;
+        order.length = 0;
+
+        await host.start([{ echo: (value: string) => `echo:${value}` }], () => {
+            order.push("before-advertisement");
+        });
+
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(firstRoom.sent).toEqual([]);
+        expect(order.indexOf("send:ad")).toBeGreaterThan(order.indexOf("before-advertisement"));
+        expect(secondRoom.sent).toContainEqual(expect.objectContaining({ action: "ad", target: undefined }));
+        expect(secondRoom.sent).not.toContainEqual(expect.objectContaining({ action: "ad", target: "existing-peer" }));
+
+        secondRoom.triggerPeerJoin("late-peer");
+        await flushQueuedCallbacks();
+        expect(secondRoom.sent).toContainEqual(expect.objectContaining({ action: "ad", target: "late-peer" }));
+        expect(firstRoom.sent).toEqual([]);
+    });
+
+    it("does not start services or advertise after a close requested when getSelf() settles", async () => {
+        const room = new FakeTrysteroRoom("target-peer");
+        const events: string[] = [];
+        room.onSend = (action) => events.push(`send:${action}`);
+        const selfInfo = await room.getSelf();
+        const getSelfDeferred = deferred<Awaited<ReturnType<typeof room.getSelf>>>();
+        const getSelf = vi.fn(() => getSelfDeferred.promise);
+        room.getSelf = getSelf as typeof room.getSelf;
+        const host = createHost(makeEnvironment("Target"), room.id, createRoomFactory(room));
+
+        const starting = host.start([{ echo: (value: string) => `echo:${value}` }], () => {
+            events.push("before-advertisement");
+        });
+        await vi.waitFor(() => expect(getSelf).toHaveBeenCalledTimes(1));
+        // Attached after start() registered its await on the native promise,
+        // so this close runs after start() resumes but before any later
+        // continuation queued by that resume.
+        const closing = getSelfDeferred.promise.then(async () => {
+            events.push("close");
+            await host.close();
+        });
+
+        getSelfDeferred.resolve(selfInfo);
+        await closing;
+        await starting;
+
+        const closeIndex = events.indexOf("close");
+        expect(closeIndex).toBeGreaterThanOrEqual(0);
+        expect(events.slice(closeIndex + 1)).not.toContain("send:ad");
+        expect(events.slice(closeIndex + 1)).not.toContain("before-advertisement");
+        expect(host.isServing).toBe(false);
+        expect(host.room).toBeUndefined();
+        expect(room.leave).toHaveBeenCalledOnce();
+        expect(room.errorHandlers.size).toBe(0);
+    });
+
+    it("does not finish close() before a pending leave settles after getSelf() rejects", async () => {
+        const room = new FakeTrysteroRoom("target-peer");
+        const getSelfDeferred = deferred<Awaited<ReturnType<typeof room.getSelf>>>();
+        const getSelf = vi.fn(() => getSelfDeferred.promise);
+        room.getSelf = getSelf as typeof room.getSelf;
+        let releaseLeave!: () => void;
+        const leaveGate = new Promise<void>((resolve) => {
+            releaseLeave = resolve;
+        });
+        room.leave.mockImplementation(async () => {
+            await leaveGate;
+        });
+        const host = createHost(makeEnvironment("Target"), room.id, createRoomFactory(room));
+
+        const starting = host.start();
+        const startingRejected = expect(starting).rejects.toThrow("identity failed");
+        await vi.waitFor(() => expect(getSelf).toHaveBeenCalledTimes(1));
+
+        getSelfDeferred.reject(new Error("identity failed"));
+        await flushQueuedCallbacks();
+        await vi.waitFor(() => expect(room.leave).toHaveBeenCalledTimes(1));
+
+        let closeSettled = false;
+        const closing = host.close().then(() => {
+            closeSettled = true;
+        });
+        await flushQueuedCallbacks();
+        await flushQueuedCallbacks();
+        expect(closeSettled).toBe(false);
+
+        releaseLeave();
+        await closing;
+        await startingRejected;
+
+        expect(closeSettled).toBe(true);
+        expect(room.leave).toHaveBeenCalledOnce();
+        expect(room.errorHandlers.size).toBe(0);
+        expect(host.isServing).toBe(false);
+    });
+
+    it("waits for a blocked pending-room leave before replacing it and keeps the latest room serving", async () => {
+        const diagnostics: P2PDiagnosticEvent[] = [];
+        const firstRoom = new FakeTrysteroRoom("target-peer");
+        let releaseFirstGetSelf!: () => void;
+        firstRoom.getSelfGate = new Promise<void>((resolve) => {
+            releaseFirstGetSelf = resolve;
+        });
+        let releaseFirstLeave!: () => void;
+        const leaveGate = new Promise<void>((resolve) => {
+            releaseFirstLeave = resolve;
+        });
+        firstRoom.leave.mockImplementation(async () => {
+            await leaveGate;
+        });
+        const secondRoom = new FakeTrysteroRoom("target-peer");
+        const rooms = [firstRoom, secondRoom];
+        const factory = vi.fn<typeof joinRoom>(() => {
+            const room = rooms.shift();
+            if (!room) {
+                throw new Error("Unexpected extra Room creation");
+            }
+            return asTrysteroRoom(room);
+        });
+        const host = createHost(
+            makeEnvironment("Target", {}, (event) => {
+                diagnostics.push(event);
+            }),
+            "target-peer",
+            factory
+        );
+
+        const firstStart = host.start();
+        await vi.waitFor(() => expect(firstRoom.getSelfCalls).toBe(1));
+
+        const secondStart = host.start();
+        await vi.waitFor(() => expect(firstRoom.leave).toHaveBeenCalledTimes(1));
+
+        const thirdStart = host.start();
+        await flushQueuedCallbacks();
+        await flushQueuedCallbacks();
+        // While the first leave is blocked, no replacement may be created yet.
+        expect(factory).toHaveBeenCalledTimes(1);
+
+        releaseFirstLeave();
+        await secondStart;
+        await thirdStart;
+
+        expect(factory).toHaveBeenCalledTimes(2);
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(host.isServing).toBe(true);
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(secondRoom.leave).not.toHaveBeenCalled();
+        expect(secondRoom.errorHandlers.size).toBe(1);
+
+        secondRoom.triggerError({
+            code: "relay-failed",
+            message: "all relays failed",
+            appId: "rpc-boundary-test",
+            roomId: "rpc-boundary-room",
+        });
+        expect(diagnostics).toContainEqual(
+            expect.objectContaining({ category: "relay", code: "room-join-error", reason: "transport-error" })
+        );
+
+        releaseFirstGetSelf();
+        await firstStart;
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(secondRoom.leave).not.toHaveBeenCalled();
+
+        const stopA = host.close();
+        const stopB = host.close();
+        await Promise.all([stopA, stopB]);
+        expect(secondRoom.leave).toHaveBeenCalledOnce();
+        expect(host.isServing).toBe(false);
+    });
+
+    it("does not let a stale getSelf() rejection remove the replacement room's error reporting", async () => {
+        const diagnostics: P2PDiagnosticEvent[] = [];
+        const firstRoom = new FakeTrysteroRoom("target-peer");
+        let rejectGetSelf!: (reason: unknown) => void;
+        firstRoom.getSelfGate = new Promise<void>((_resolve, reject) => {
+            rejectGetSelf = reject;
+        });
+        const secondRoom = new FakeTrysteroRoom("target-peer");
+        const rooms = [firstRoom, secondRoom];
+        const activeRoomKeys = new Set<string>();
+        const factory = vi.fn<typeof joinRoom>((config, roomId) => {
+            const key = `${config.appId}\0${roomId}`;
+            if (activeRoomKeys.has(key)) {
+                throw new Error("already joined");
+            }
+            const room = rooms.shift();
+            if (!room) {
+                throw new Error("Unexpected extra Room creation");
+            }
+            activeRoomKeys.add(key);
+            room.leave.mockImplementation(async () => {
+                activeRoomKeys.delete(key);
+            });
+            return asTrysteroRoom(room);
+        });
+        const host = createHost(
+            makeEnvironment("Target", {}, (event) => {
+                diagnostics.push(event);
+            }),
+            "target-peer",
+            factory
+        );
+
+        const failingStart = host.start();
+        const failingStartRejected = expect(failingStart).rejects.toThrow("identity superseded");
+        await vi.waitFor(() => expect(firstRoom.getSelfCalls).toBe(1));
+
+        await host.start();
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+        expect(host.isServing).toBe(true);
+        // The replacement start released the first pending room before
+        // joining: its reservation is gone and its error handlers are
+        // removed, even though its getSelf() has not settled yet.
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(firstRoom.errorHandlers.size).toBe(0);
+
+        rejectGetSelf(new Error("identity superseded"));
+        await failingStartRejected;
+
+        expect(firstRoom.leave).toHaveBeenCalledOnce();
+        expect(firstRoom.errorHandlers.size).toBe(0);
+        expect(secondRoom.errorHandlers.size).toBe(1);
+        expect(host.room).toBe(asTrysteroRoom(secondRoom));
+
+        secondRoom.triggerError({
+            code: "relay-failed",
+            message: "all relays failed",
+            appId: "rpc-boundary-test",
+            roomId: "rpc-boundary-room",
+        });
+
+        expect(diagnostics).toEqual([
+            expect.objectContaining({ category: "relay", code: "room-join-error", reason: "transport-error" }),
+        ]);
+    });
+
     it.each([true, false])(
         "reports join failures and fences late diagnostics with managed ICE: %s",
         async (managedIce) => {
@@ -441,18 +890,17 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
                 reportDiagnostic
             );
             const host = createHost(env, room.id, createRoom);
-            const transportError: JoinError = {
-                error: "private transport diagnostic",
+            const transportError: RoomError = {
+                code: "relay-failed",
+                message: "private transport diagnostic",
                 appId: "rpc-boundary-test",
                 roomId: "rpc-boundary-room",
-                peerId: "unknown-peer",
             };
             setGlobalLogFunction((message) => logs.push(message));
 
             try {
                 await host.start();
-                const onJoinError = createRoom.mock.calls[0][2].onJoinError;
-                onJoinError(transportError);
+                room.triggerError(transportError);
 
                 expect(diagnostics).toHaveLength(1);
                 expect(diagnostics[0]).toMatchObject({
@@ -464,7 +912,7 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
                     expect(logs).toContain("Managed P2P transport error details were omitted.");
                     expect(logs).not.toContain(transportError);
                     expect(
-                        logs.some((message) => typeof message === "string" && message.includes(transportError.error))
+                        logs.some((message) => typeof message === "string" && message.includes(transportError.message))
                     ).toBe(false);
                 } else {
                     expect(logs).toContain(transportError);
@@ -472,7 +920,7 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
                 }
 
                 host.dispose();
-                onJoinError(transportError);
+                room.triggerError(transportError);
 
                 expect(diagnostics).toHaveLength(1);
             } finally {
@@ -794,7 +1242,7 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
         setGlobalLogFunction((message) => logs.push(message));
         try {
             await host.start([{ "!reqAuth": authenticate }]);
-            const receive = room.action("rpc2")?.onMessage;
+            const receive = [...(room.action("rpc2")?.handlers ?? [])][0];
             if (!receive) {
                 throw new Error("Expected the started room to register its RPC action");
             }
@@ -942,9 +1390,9 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
             expect(Object.prototype.hasOwnProperty.call(reason, "details")).toBe(true);
             expect(Object.prototype.hasOwnProperty.call(reason.toShape(), "details")).toBe(true);
 
-            expect(targetRoom.action("rpc2")?.onMessage).toBeNull();
-            expect(targetRoom.onPeerJoin).toBeNull();
-            expect(targetRoom.onPeerLeave).toBeNull();
+            expect(targetRoom.actionHandlerCount("rpc2")).toBe(0);
+            expect(targetRoom.peerJoinHandlerCount()).toBe(0);
+            expect(targetRoom.peerLeaveHandlerCount()).toBe(0);
         }
     );
 
@@ -974,16 +1422,15 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
         const client = caller.getConnection(target.serverPeerId);
         await expect(client.invokeRemoteFunction("version", [])).resolves.toBe("first");
 
-        const delayedRpcMessage = firstTargetRoom.action("rpc2")?.onMessage;
-        const delayedPeerLeave = firstTargetRoom.onPeerLeave;
-        expect(delayedRpcMessage).toBeTypeOf("function");
-        expect(delayedPeerLeave).toBeTypeOf("function");
+        expect(firstTargetRoom.actionHandlerCount("rpc2")).toBeGreaterThan(0);
 
         await target.start([{ version: replacementVersion }]);
         caller.sendAdvertisement(target.serverPeerId);
         await expect(client.invokeRemoteFunction("version", [])).resolves.toBe("replacement");
 
-        delayedRpcMessage?.(
+        // Delayed deliveries to the retired room must find no bound handlers.
+        await firstTargetRoom.deliverAction(
+            "rpc2",
             {
                 wire: "raw",
                 payload: JSON.stringify({
@@ -993,14 +1440,14 @@ describe("TrysteroReplicatorP2PServer RPC boundaries", () => {
                     args: [],
                 }),
             } satisfies RpcWireMessage,
-            { peerId: caller.serverPeerId }
+            caller.serverPeerId
         );
-        delayedPeerLeave?.(caller.serverPeerId);
+        firstTargetRoom.triggerPeerLeave(caller.serverPeerId);
         await flushQueuedCallbacks();
 
-        expect(firstTargetRoom.action("rpc2")?.onMessage).toBeNull();
-        expect(firstTargetRoom.onPeerJoin).toBeNull();
-        expect(firstTargetRoom.onPeerLeave).toBeNull();
+        expect(firstTargetRoom.actionHandlerCount("rpc2")).toBe(0);
+        expect(firstTargetRoom.peerJoinHandlerCount()).toBe(0);
+        expect(firstTargetRoom.peerLeaveHandlerCount()).toBe(0);
         expect(replacementVersion).toHaveBeenCalledOnce();
         expect(target.knownAdvertisements.map(({ peerId }) => peerId)).toContain(caller.serverPeerId);
         expect(targetFactory).toHaveBeenCalledTimes(2);

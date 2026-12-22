@@ -366,7 +366,7 @@ async function getPeerConnectionMetrics(
     context: P2PServiceContext,
     peerId: string
 ): Promise<P2PPeerConnectionMetrics | undefined> {
-    const peerConnection = context.compatibilityReplicator.rawHost?.room?.getPeers()[peerId];
+    const peerConnection = context.compatibilityReplicator.rawHost?.room?.getPeers()[peerId]?.connection ?? undefined;
     if (!peerConnection) return undefined;
     const metrics = await getPeerConnectionStats(`p2p-service-${peerId}`, peerConnection);
     return metrics ? projectP2PPeerConnectionMetrics(metrics) : undefined;

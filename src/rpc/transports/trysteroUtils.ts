@@ -1,4 +1,4 @@
-import type { BaseRoomConfig, RelayConfig } from "@trystero-p2p/nostr";
+import type { JoinRoomConfig, RelayConfig } from "@trystero-p2p/nostr";
 import type { P2PConnectionInfo, P2PSyncSetting } from "@lib/common/models/setting.type";
 import { P2PConnectionPaths } from "@lib/common/models/setting.const";
 import {
@@ -29,7 +29,7 @@ function copyIceServers(iceServers: readonly RTCIceServer[]): RTCIceServer[] {
 export function generateJoinRoomOptions(
     settings: P2PConnectionInfo &
         Partial<Pick<P2PSyncSetting, "P2P_iceServers" | "P2P_iceServersExpiresAt">>
-): BaseRoomConfig {
+): JoinRoomConfig {
     const passphraseNumbers = mixedHash(settings.P2P_passphrase, 0);
     const passphrase = passphraseNumbers[0].toString(36) + passphraseNumbers[1].toString(36);
 
@@ -55,12 +55,15 @@ export function generateJoinRoomOptions(
         throw new Error("Relay-only P2P requires a prepared TURN route.");
     }
     const relayConfig: RelayConfig = {
-        manualReconnection: true,
         urls: relays,
-        // ...(typeof rtcPolyfill === "function" ? { rtcPolyfill } : {}),
     };
-    const options: BaseRoomConfig = {
+    const options: JoinRoomConfig = {
         appId: settings.P2P_AppID || "self-hosted-livesync",
+        // Identity "none" uses no persistent storage (no IndexedDB), avoiding
+        // implicit browser persistence. The same Trystero client and appId may
+        // reuse the ephemeral identity in memory across rejoins within one
+        // process; no custom identity manager is used.
+        identity: "none",
         password: passphrase,
         relayConfig: relayConfig,
     };

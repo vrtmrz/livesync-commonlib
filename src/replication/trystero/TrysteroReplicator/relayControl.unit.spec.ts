@@ -1,5 +1,34 @@
-import { describe, expect, it, vi } from "vitest";
-import { disconnectRelay, type RelayControl } from "./relayControl";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const { mockGetRelaySockets, mockSetRelayConnectivity } = vi.hoisted(() => ({
+    mockGetRelaySockets: vi.fn(() => ({} as Record<string, WebSocket>)),
+    mockSetRelayConnectivity: vi.fn(() => "auto" as const),
+}));
+
+vi.mock("@trystero-p2p/nostr", () => ({
+    getRelaySockets: mockGetRelaySockets,
+    setRelayConnectivity: mockSetRelayConnectivity,
+}));
+
+import { defaultRelayControl, disconnectRelay, type RelayControl } from "./relayControl";
+
+describe("default relay control (Trystero 0.27 connectivity modes)", () => {
+    beforeEach(() => {
+        mockGetRelaySockets.mockClear();
+        mockSetRelayConnectivity.mockClear();
+    });
+
+    it("maps pause to offline, resume to online, and reads current sockets", () => {
+        const sockets = { "wss://relay.example.test": { close: vi.fn() } };
+        mockGetRelaySockets.mockReturnValue(sockets as unknown as Record<string, WebSocket>);
+
+        expect(defaultRelayControl.getSockets()).toBe(sockets);
+        defaultRelayControl.pauseReconnection();
+        defaultRelayControl.resumeReconnection();
+
+        expect(mockSetRelayConnectivity.mock.calls).toEqual([["offline"], ["online"]]);
+    });
+});
 
 describe("relay disconnection", () => {
     it("closes the captured sockets after pausing and starts the host stop without waiting", async () => {

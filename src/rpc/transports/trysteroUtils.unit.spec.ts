@@ -17,6 +17,13 @@ const MANUAL_SETTINGS: P2PConnectionInfo = {
 };
 
 describe("generateJoinRoomOptions ICE configuration", () => {
+    it("uses an ephemeral identity and plain relay URLs", () => {
+        const options = generateJoinRoomOptions(MANUAL_SETTINGS);
+
+        expect(options.identity).toBe("none");
+        expect(options.relayConfig).toEqual({ urls: ["wss://relay.example.com"] });
+    });
+
     it("preserves the existing manual TURN behaviour when no source result is supplied", () => {
         const options = generateJoinRoomOptions(MANUAL_SETTINGS);
 
