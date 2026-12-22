@@ -124,6 +124,28 @@ describe("ServiceFileAccessBase readFileAuto", () => {
         return { service, vaultAccess };
     }
 
+    it("retains the host Blob and refreshes the file metadata for ingestion", async () => {
+        const body = new Blob(["\ufeffa"], { type: "text/plain" });
+        const file = { kind: "file", path: "a.csv" };
+        const stub = {
+            path: "a.csv" as FilePath,
+            name: "a.csv",
+            stat: { type: "file" as const, ctime: 0, mtime: 1, size: 1 },
+        };
+        const current = { ...stub, stat: { ...stub.stat, size: 4 } };
+        const vaultReadBlob = vi.fn().mockResolvedValue(body);
+        const { service, vaultAccess } = createServiceForRead({
+            getAbstractFileByPath: vi.fn().mockResolvedValue(file),
+            nativeFileToUXFileInfoStub: () => current,
+            vaultReadBlob,
+        });
+        const result = await service.readStubContent(stub);
+        expect(result && result.body).toBe(body);
+        expect(result && result.stat.size).toBe(4);
+        expect(vaultReadBlob).toHaveBeenCalledExactlyOnceWith(file);
+        expect(vaultAccess.vaultReadAuto).not.toHaveBeenCalled();
+    });
+
     it("reads binary files through vaultReadAuto", async () => {
         const expected = Uint8Array.from([0xde, 0xad, 0xbe, 0xef]).buffer;
         const { service, vaultAccess } = createServiceForRead({

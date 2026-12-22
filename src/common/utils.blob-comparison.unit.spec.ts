@@ -165,7 +165,7 @@ describe("legacy Blob content comparison", () => {
         const replacement = { cmp: vi.fn(() => 0) };
         vi.stubGlobal("indexedDB", replacement);
 
-        expect(await isDocContentSame("same", "same")).toBe(true);
+        expect(await isDocContentSame(new Blob(["same"]), "same")).toBe(true);
         expect(original).not.toHaveBeenCalled();
         expect(replacement.cmp.mock.contexts[0]).toBe(replacement);
     });
@@ -212,7 +212,7 @@ describe("legacy Blob content comparison", () => {
         });
         const isDocContentSame = await loadComparison({ cmp });
 
-        await expect(isDocContentSame("same", "same")).rejects.toBe(error);
+        await expect(isDocContentSame(new Blob(["same"]), "same")).rejects.toBe(error);
         expect(cmp).toHaveBeenCalledTimes(1);
     });
 
@@ -250,7 +250,7 @@ describe("legacy Blob content comparison", () => {
         vi.stubGlobal("window", { fetch: globalThis.fetch });
         const { isDocContentSame } = await import("./utils");
 
-        await expect(isDocContentSame("same", "same")).rejects.toBe(error);
+        await expect(isDocContentSame(new Blob(["same"]), "same")).rejects.toBe(error);
         expect(encode).toHaveBeenCalledTimes(1);
     });
 });
