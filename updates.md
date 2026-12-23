@@ -1,5 +1,11 @@
 # Updates
 
+## Unreleased
+
+### Improved
+
+- Devices can record a chosen name for the joined-device list on CouchDB and Object Storage remotes. Hosts save the name under `SETTING_KEY_JOINED_DEVICE_NAME`; `read()` returns it as `name`. Names are stored as plain text and are absent until a user chooses one. A name is kept when a Fetch or Rebuild selects another local database. Device IDs and existing records remain unchanged. [Self-hosted LiveSync #1411](https://github.com/vrtmrz/obsidian-livesync/issues/1411)
+
 ## 0.12.0
 
 23rd December, 2026

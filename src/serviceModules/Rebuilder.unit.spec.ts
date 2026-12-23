@@ -7,7 +7,7 @@ import { ServiceRebuilder } from "./Rebuilder";
 import { createLiveSyncEventHub } from "@lib/hub/hub";
 import { EVENT_DATABASE_REBUILT } from "@lib/events/coreEvents";
 import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
-import { VERSIONING_DOCID } from "@lib/common/types";
+import { SETTING_KEY_JOINED_DEVICE_NAME, VERSIONING_DOCID } from "@lib/common/types";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import { DEFAULT_SETTINGS, type EntryDoc } from "@lib/common/types";
@@ -1196,6 +1196,22 @@ describe("ServiceRebuilder bounded remote activity", () => {
             label: "rebuild-fetch",
         });
     });
+});
+
+describe("ServiceRebuilder device name", () => {
+    it.each(["$fetchLocal", "$fetchLocalDBFast", "$rebuildEverything"] as const)(
+        "keeps the joined-device name when %s selects another database suffix",
+        async (operation) => {
+            fetchChangesForInitialSyncMock.mockReset().mockResolvedValue(undefined);
+            const { rebuilder, services, settings } = createRebuilder("old");
+            await services.setting.config.setValue(SETTING_KEY_JOINED_DEVICE_NAME, "Laptop");
+
+            await rebuilder[operation]();
+
+            expect(settings.additionalSuffixOfDatabaseName).toBe("app");
+            await expect(services.setting.config.getValue(SETTING_KEY_JOINED_DEVICE_NAME)).resolves.toBe("Laptop");
+        }
+    );
 });
 
 describe("ServiceRebuilder readiness boundary", () => {

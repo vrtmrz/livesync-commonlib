@@ -34,6 +34,7 @@ import type {
 import type { SimpleStore } from "@lib/common/utils.ts";
 
 import { getEffectiveTweakValues } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
+import { readJoinedDeviceName } from "@lib/replication/joinedDeviceName.ts";
 import { assertSupportedPathNormalizationVersion } from "@lib/common/pathNormalization.ts";
 import type { LiveSyncJournalReplicatorEnv } from "./LiveSyncJournalReplicatorEnv.ts";
 import { JournalStorageReadStatuses } from "./objectstore/JournalStorageAdapter.ts";
@@ -247,6 +248,7 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
                 device_name: this.env.services.vault.getVaultName(),
                 progress: progress,
                 platform: this.env.services.API.getPlatform(),
+                display_name: await readJoinedDeviceName(this.env.services.config),
             },
             async (info) => {
                 if (encryptedProof) info.encrypted_id_derivation_proof = encryptedProof;

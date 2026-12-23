@@ -142,6 +142,7 @@ export {
 export type { RemoteFeatureAssessment } from "../pouchdb/remoteFeatureCompatibility.ts";
 
 export type { JoinedDevice, JoinedDevicesSnapshot, ForgetJoinedDeviceResult } from "./joinedDevices.ts";
+export { JOINED_DEVICE_NAME_MAX_LENGTH, keepJoinedDeviceName, normaliseJoinedDeviceName } from "./joinedDeviceName.ts";
 
 export type {
     ReplicationStatics,

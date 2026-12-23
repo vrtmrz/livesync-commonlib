@@ -174,6 +174,50 @@ describe("LiveSyncCouchDBReplicator initialisation", () => {
         }
     );
 
+    it("registers the device name saved in device-local configuration", async () => {
+        const remoteDatabase = {
+            close: vi.fn().mockResolvedValue(undefined),
+            allDocs: vi.fn().mockResolvedValue({ rows: [] }),
+        };
+        const replicator = createOneShotReplicator(remoteDatabase);
+        vi.mocked(operations(replicator).openReplicationConnection).mockRestore();
+        Object.assign(replicator.env.services, {
+            API: {
+                addLog: Logger,
+                isMobile: () => false,
+                getAppVersion: () => "test",
+                getPluginVersion: () => "test",
+                getPlatform: () => "test",
+            },
+            config: { getValue: vi.fn(async () => " Laptop ") },
+            vault: { vaultName: () => "vault", getVaultName: () => "vault-suffix" },
+        });
+        vi.spyOn(operations(replicator), "openRemoteCouchDBWithSetting").mockResolvedValue({
+            db: remoteDatabase,
+            info: { update_seq: 0 },
+            close: remoteDatabase.close,
+        } as never);
+        const version = vi.spyOn(negotiation, "checkRemoteVersion").mockResolvedValue(true);
+        const admit = vi.spyOn(compatibility, "ensureDatabaseIsCompatible").mockResolvedValue("INCOMPATIBLE");
+        try {
+            await replicator.checkReplicationConnectivity(
+                {
+                    versionUpFlash: "",
+                    couchDB_URI: "https://example.test",
+                    couchDB_DBNAME: "db",
+                } as RemoteDBSettings,
+                false,
+                false,
+                false
+            );
+            expect(admit).toHaveBeenCalledOnce();
+            expect(admit.mock.calls[0][4]).toMatchObject({ device_name: "vault-suffix", display_name: "Laptop" });
+        } finally {
+            version.mockRestore();
+            admit.mockRestore();
+        }
+    });
+
     it("rejects a mismatched remote document ID before declaring the feature", async () => {
         const remoteDatabase = { close: vi.fn().mockResolvedValue(undefined) };
         const replicator = createOneShotReplicator(remoteDatabase);

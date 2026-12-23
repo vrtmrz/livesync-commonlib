@@ -101,6 +101,26 @@ describe("projectJoinedDevices", () => {
     });
 });
 
+describe("projectJoinedDevices names", () => {
+    it("returns only a chosen name and normalises text recorded by another device", () => {
+        const source = milestone({
+            node_info: {
+                blank: { display_name: "  ", device_name: "private device name" },
+                invalid: { display_name: { nested: true } },
+                named: { display_name: " Home\nserver ", device_name: "private device name" },
+                unnamed: { device_name: "private device name", vault_name: "private vault name" },
+            },
+        });
+
+        expect(projectJoinedDevices(source).devices).toEqual([
+            { id: "blank", accepted: false },
+            { id: "invalid", accepted: false },
+            { id: "named", accepted: false, name: "Home server" },
+            { id: "unnamed", accepted: false },
+        ]);
+    });
+});
+
 describe("forgetJoinedDevice", () => {
     it("removes only the requested device from each collection and preserves other milestone data", async () => {
         const original = {

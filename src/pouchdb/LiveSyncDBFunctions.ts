@@ -153,6 +153,15 @@ export async function ensureRemoteIsCompatible(
         remoteMilestone.node_info[deviceNodeID].platform = nodeDeviceInfo.platform;
         writeMilestone = true;
     }
+    if (nodeDeviceInfo.display_name === "") {
+        if ("display_name" in info) {
+            delete info.display_name;
+            writeMilestone = true;
+        }
+    } else if (nodeDeviceInfo.display_name !== undefined && info.display_name !== nodeDeviceInfo.display_name) {
+        info.display_name = nodeDeviceInfo.display_name;
+        writeMilestone = true;
+    }
 
     const diffLastConnected = now - (remoteMilestone.node_info[deviceNodeID].last_connected || 0);
     // Prevent updating last_connected too frequently

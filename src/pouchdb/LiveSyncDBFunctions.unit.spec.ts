@@ -199,3 +199,59 @@ describe("ensureRemoteIsCompatible", () => {
         ).resolves.toBe("OK");
     });
 });
+
+describe("ensureRemoteIsCompatible joined-device names", () => {
+    const tweak = { encrypt: false } as TweakValues;
+    const setting = { encrypt: false, disableCheckingConfigMismatch: true } as RemoteDBSettings;
+    const other = { ...DEVICE_INFO, display_name: "Other device", last_connected: 1 };
+
+    async function register(recordedName: string | undefined, name: string | undefined) {
+        const remote = milestone(tweak);
+        if (recordedName !== undefined) remote.node_info.local.display_name = recordedName;
+        remote.node_info.other = { ...other };
+        // The first registration settles unrelated compatibility values.
+        const unchanged = { ...DEVICE_INFO, display_name: undefined };
+        await ensureRemoteIsCompatible(remote, setting, "local", VERSION_RANGE, unchanged, async () => {});
+        const update = vi.fn(async () => {});
+        const info = { ...DEVICE_INFO, display_name: name };
+        await expect(ensureRemoteIsCompatible(remote, setting, "local", VERSION_RANGE, info, update)).resolves.toBe(
+            "OK"
+        );
+        expect(remote.node_info.other).toEqual(other);
+        expect(remote.node_info.local.device_name).toBe(DEVICE_INFO.device_name);
+        return { record: remote.node_info.local, writes: update.mock.calls.length };
+    }
+
+    it("records a new name and a changed name", async () => {
+        const added = await register(undefined, "Laptop");
+        expect(added.record.display_name).toBe("Laptop");
+        expect(added.writes).toBe(1);
+
+        const changed = await register("Laptop", "Desktop");
+        expect(changed.record.display_name).toBe("Desktop");
+        expect(changed.writes).toBe(1);
+    });
+
+    it("removes a cleared name", async () => {
+        const { record, writes } = await register("Laptop", "");
+        expect(record).not.toHaveProperty("display_name");
+        expect(writes).toBe(1);
+    });
+
+    it.each([
+        ["an unchanged name", "Laptop", "Laptop"],
+        ["an unreadable local name", "Laptop", undefined],
+        ["an unset name", undefined, ""],
+    ])("does not rewrite the milestone for %s", async (_label, recordedName, name) => {
+        const { record, writes } = await register(recordedName, name);
+        expect(record.display_name).toBe(recordedName);
+        expect(writes).toBe(0);
+    });
+
+    it("omits an unset name from a new device record", async () => {
+        const remote = milestone(tweak);
+        const info = { ...DEVICE_INFO, display_name: "" };
+        await ensureRemoteIsCompatible(remote, setting, "new-node", VERSION_RANGE, info, async () => {});
+        expect(remote.node_info["new-node"]).not.toHaveProperty("display_name");
+    });
+});

@@ -36,6 +36,11 @@ export interface DeviceInfo {
     plugin_version: string;
     progress: string;
     platform?: string;
+    /**
+     * Name chosen by the user for the joined-device list, stored as plain text.
+     * An absent value leaves the recorded name unchanged; an empty value removes it.
+     */
+    display_name?: string;
 }
 export interface NodeData extends DeviceInfo {
     /**
