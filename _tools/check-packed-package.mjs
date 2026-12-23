@@ -8,6 +8,8 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
 import { build } from "esbuild";
+import { advisory, checkConsumerAudit, pouchOverrides } from "./consumer-audit.mjs";
+import { assertIos15Compatible } from "./ios-compatibility.mjs";
 import { loadOctagonalWheelsCandidate } from "./packed-dependency-candidate.mjs";
 
 const octagonalWheelsCandidate = await loadOctagonalWheelsCandidate(process.argv.slice(2));
@@ -795,19 +797,44 @@ if (octagonalWheelsCandidate) {
     );
 }
 
-run(
-    "npm",
-    [
-        "install",
-        "--ignore-scripts",
-        "--no-audit",
-        "--no-fund",
-        "--package-lock=false",
-        "--prefer-offline",
-        "--loglevel=error",
-    ],
-    { cwd: consumerDirectory, capture: false }
+const installArgs = [
+    "install",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--package-lock=true",
+    "--prefer-offline",
+    "--loglevel=error",
+];
+run("npm", installArgs, { cwd: consumerDirectory, capture: false });
+
+// Keep the ordinary runtime checks on the default dependency tree. The second
+// fixture only needs a lockfile to verify the documented root overrides.
+function auditConsumer(cwd, explainUuid) {
+    const report = JSON.parse(run("npm", ["audit", "--json", "--audit-level=none", "--package-lock-only"], { cwd }));
+    checkConsumerAudit(report, explainUuid);
+    return report.metadata.vulnerabilities.total;
+}
+
+const affected = auditConsumer(consumerDirectory, () =>
+    JSON.parse(run("npm", ["explain", "uuid", "--json"], { cwd: consumerDirectory }))
 );
+if (affected) {
+    console.warn(`Known PouchDB 9.0.0 dependency on uuid 8.3.2 (${advisory}).`);
+} else {
+    console.warn("The ordinary consumer audit is clean. Review whether the README overrides can be removed.");
+}
+
+const overrideDirectory = resolve(consumerDirectory, "with-overrides");
+const consumer = JSON.parse(await readFile(resolve(consumerDirectory, "package.json"), "utf8"));
+await writeConsumerFile(
+    "with-overrides/package.json",
+    JSON.stringify({ ...consumer, overrides: { ...consumer.overrides, ...pouchOverrides } })
+);
+run("npm", [...installArgs, "--package-lock-only"], { cwd: overrideDirectory, capture: false });
+auditConsumer(overrideDirectory);
+console.log("The consumer audit with the README overrides passed.");
+
 if (octagonalWheelsCandidate) {
     const consumerRequire = createRequire(resolve(consumerDirectory, "package.json"));
     const commonlibRequire = createRequire(consumerRequire.resolve(packageName + "/compat/common/utils"));
@@ -989,6 +1016,18 @@ assert.equal(workerInputs.filter((path) => path.endsWith("/dist/worker/bgWorker.
 assert.ok(workerInputs.some((path) => path.endsWith("/@vrtmrz/rpc/dist/worker.js")));
 assert.match(workerSource, /new Blob\(/u);
 assert.match(workerSource, /new Worker\(/u);
+
+for (const [name, bundle] of Object.entries({
+    contextBundle,
+    pathBundle,
+    browserStorageBundle,
+    hashingBundle,
+    diagnosticsBundle,
+    workerBundle,
+})) {
+    assertIos15Compatible(bundle.outputFiles[0].text, name);
+}
+console.log("iOS 15 syntax checks passed for six browser bundles.");
 
 const manifest = JSON.parse(
     await readFile(resolve(consumerDirectory, "node_modules", "@vrtmrz", "livesync-commonlib", "package.json"), "utf8")

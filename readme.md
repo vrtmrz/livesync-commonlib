@@ -66,6 +66,32 @@ Commonlib 0.8.1 adds a host-backed result queue store to the `/replication` entr
 See [saving replication results in a CLI host](docs/storage-events-and-reflection.md#saving-replication-results-in-a-cli-host)
 for SQLite integration, legacy queue migration, and reset handling.
 
+## npm audit and PouchDB 9.0.0
+
+If `npm audit` reports [GHSA-w5hq-g745-h8pq](https://github.com/advisories/GHSA-w5hq-g745-h8pq),
+run `npm explain uuid` to check which packages installed `uuid@8.3.2`.
+Both `pouchdb-core@9.0.0` and `pouchdb-utils@9.0.0` request that version.
+The advisory concerns the v3, v5, and v6 functions when given an output buffer.
+These two PouchDB packages use v4.
+
+npm applies overrides from the root project. To use the patched version for
+these two dependencies, merge the following entries into your application's
+root `package.json`. Keep any unrelated overrides.
+
+```json
+{
+    "overrides": {
+        "pouchdb-core@9.0.0": { "uuid": "11.1.1" },
+        "pouchdb-utils@9.0.0": { "uuid": "11.1.1" }
+    }
+}
+```
+
+Run `npm install`, check `npm explain uuid` and `npm audit` again, and test your
+application before committing the updated lockfile. These overrides change the
+major version of `uuid`. After upgrading PouchDB, remove the entries when a
+fresh install without them no longer reports this advisory through PouchDB.
+
 ## Package entry points
 
 | Entry point                                        | Intended use                                                                      | Current contract status                                                                     |
