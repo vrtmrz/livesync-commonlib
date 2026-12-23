@@ -1,11 +1,25 @@
 # Updates
 
-## Unreleased
+## 0.12.0
+
+23rd December, 2026
+
+### Compatibility
+
+- Commonlib now requires Node.js 22 or later.
+- Upgrade all P2P peers together before resuming synchronisation. Trystero 0.27.0 cannot communicate with peers running 0.26.x or earlier.
 
 ### Fixed
 
-- Journal Sync sends a Chunk starting with literal `\f` and containing no line breaks as a V1 JSON record. When reading ambiguous compact records, the receiver checks both interpretations against the Chunk ID and retains the previous decoding if the check is inconclusive. Existing local Chunks remain unchanged. [Self-hosted LiveSync #1439](https://github.com/vrtmrz/obsidian-livesync/issues/1439)
-- After a hash algorithm change, file writes and Journal recovery now use the same refreshed Chunk ID calculation. Cached IDs from the previous algorithm are cleared.
+- A bidirectional one-shot sync can no longer interrupt continuous CouchDB replication between the initial pull and the start of live replication. Commonlib reports `replication-in-progress` as the reason for blocking the one-shot request. [Self-hosted LiveSync #1401](https://github.com/vrtmrz/obsidian-livesync/issues/1401)
+- P2P reconnection now waits for the previous room to close. A late callback from that room can no longer remove subscriptions from the new room.
+- Journal Sync preserves a literal `\f` at the start of a Chunk, for example in LaTeX `\frac`. New writes use a V1 JSON record for these Chunks when they contain no line breaks. For ambiguous older records, the receiver checks both readings against the Chunk ID and keeps the previous decoding if the result is inconclusive. Updating does not repair existing local Chunks. [Self-hosted LiveSync #1439](https://github.com/vrtmrz/obsidian-livesync/issues/1439)
+- After a hash algorithm change, file writes and Journal recovery use the same refreshed Chunk ID calculation. Commonlib clears cached IDs from the previous algorithm.
+
+### Improved
+
+- Hosts whose text readers strip the UTF-8 byte order mark can now preserve it during import and comparison before a write. Override `FileAccessBase.readTextContent()` to return the original bytes in a `text/plain` Blob. The default reader is unchanged. [Self-hosted LiveSync #1056](https://github.com/vrtmrz/obsidian-livesync/issues/1056)
+- The [README](https://github.com/vrtmrz/livesync-commonlib/blob/0.12.0/readme.md#npm-audit-and-pouchdb-900) explains how to apply scoped npm overrides for PouchDB 9.0.0. Package verification now audits consumer dependencies and checks representative browser bundles and the embedded Worker for iOS 15 syntax compatibility.
 
 ## 0.11.0
 
