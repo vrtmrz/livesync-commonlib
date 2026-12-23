@@ -363,19 +363,22 @@ const revMap = {
     "\\r": "\r",
     "\\\\": "\\",
 } as Record<string, string>;
+/** Two literal characters marking an escaped V1 string. */
+export const NEWLINE_ESCAPE_PREFIX = "\\f";
+
 export function escapeNewLineFromString(str: string) {
     if (str.indexOf("\n") === -1 && str.indexOf("\r") === -1) {
         return str;
     }
     const p = str.replace(/(\n|\r|\\)/g, (m) => `${map[m]}`);
-    return "\\f" + p;
+    return NEWLINE_ESCAPE_PREFIX + p;
 }
 
 export function unescapeNewLineFromString(str: string) {
-    if (!str.startsWith("\\f")) {
+    if (!str.startsWith(NEWLINE_ESCAPE_PREFIX)) {
         return str;
     }
-    const p = str.substring(2).replace(/(\\n|\\r|\\\\)/g, (m) => `${revMap[m]}`);
+    const p = str.substring(NEWLINE_ESCAPE_PREFIX.length).replace(/(\\n|\\r|\\\\)/g, (m) => `${revMap[m]}`);
     return p;
 }
 

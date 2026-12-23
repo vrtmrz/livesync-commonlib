@@ -114,7 +114,8 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
                 settings,
                 this.simpleStore,
                 this.env,
-                new MinioStorageAdapter(settings, this.env)
+                new MinioStorageAdapter(settings, this.env),
+                (piece) => this.database.computeChunkID(piece)
             );
         }
         return this._client;

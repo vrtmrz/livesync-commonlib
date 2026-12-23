@@ -63,8 +63,7 @@ export class LiveSyncManagers {
 
     async teardownManagers() {
         this.log("Teardown LiveSync Managers...", LOG_LEVEL_VERBOSE);
-        this.hashManager?.clearCaches();
-        this.entryManager?.hashManager?.clearCaches();
+        this.clearHashCaches();
         if (this.changeManager) {
             this.changeManager.teardown();
             this.changeManager = undefined!;
@@ -113,11 +112,15 @@ export class LiveSyncManagers {
             replicatorService: this.options.replicatorService,
             settingService: this.options.settingService,
         });
+        const owner = this;
         const entryManager = new EntryManager({
             log: createInstanceLogFunction("EntryManager", this._APIService),
             database,
             readScope,
-            hashManager: hashManager,
+            // Settings can replace the hash manager while this EntryManager remains active.
+            get hashManager() {
+                return owner.hashManager;
+            },
             chunkManager: chunkManager,
             splitter: splitter,
             pathService: this._pathService,
@@ -163,15 +166,20 @@ export class LiveSyncManagers {
         await this.initialise();
     }
 
+    private clearHashCaches() {
+        const entryHashManager = this.entryManager?.hashManager;
+        this.hashManager.clearCaches();
+        if (entryHashManager !== this.hashManager) entryHashManager?.clearCaches();
+    }
+
     clearCaches() {
         this.chunkManager?.clearCaches();
-        this.hashManager?.clearCaches();
-        this.entryManager?.hashManager?.clearCaches();
+        this.clearHashCaches();
     }
 
     async prepareHashFunction() {
-        this.hashManager?.clearCaches();
-        this.entryManager?.hashManager?.clearCaches();
+        // A reverse lookup by text can otherwise reuse an ID from the previous algorithm.
+        this.clearCaches();
         this.hashManager = new HashManager({
             settingService: this.options.settingService,
         });

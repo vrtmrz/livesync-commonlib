@@ -481,24 +481,24 @@ export function isTargetFile(
     }
     return true;
 }
+/** Derive the complete Chunk ID from the supplied text, independently of cached documents. */
+export async function computeChunkID(hashManager: HashManager, piece: string): Promise<DocumentID> {
+    return `${IDPrefixes.Chunk}${await hashManager.computeHash(piece)}` as DocumentID;
+}
+
 export async function prepareChunk(
     { chunkManager, hashManager }: NecessaryManagers<"chunkManager" | "hashManager">,
     piece: string
 ): Promise<GeneratedChunk> {
     if (hashManager.usesIndependentIdKey()) {
-        const id = `${IDPrefixes.Chunk}${await hashManager.computeHash(piece)}` as DocumentID;
+        const id = await computeChunkID(hashManager, piece);
         const cached = chunkManager.getCachedChunk(id);
         return { isNew: !cached || cached.data !== piece, id, piece };
     }
 
-    const cachedChunkId = chunkManager.getChunkIDFromCache(piece);
-    if (cachedChunkId !== false) {
-        return { isNew: false, id: cachedChunkId, piece: piece };
-    }
-
-    // Generate a new chunk ID based on the piece and the hashed passphrase.
-    const chunkId = (await hashManager.computeHash(piece)) as DocumentID;
-    return { isNew: true, id: `${IDPrefixes.Chunk}${chunkId}` as DocumentID, piece: piece };
+    const cachedID = chunkManager.getChunkIDFromCache(piece);
+    if (cachedID !== false) return { isNew: false, id: cachedID, piece };
+    return { isNew: true, id: await computeChunkID(hashManager, piece), piece };
 }
 
 export async function getDBEntryMetaByPath(
