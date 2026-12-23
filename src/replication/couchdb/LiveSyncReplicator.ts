@@ -57,6 +57,7 @@ import type { InitialFetchFastForwardResource } from "../RemoteResource.ts";
 import { ContentReadError, LiveSyncError, RemoteRequestError } from "@lib/common/LSError.ts";
 
 import { ensureDatabaseIsCompatible, getEffectiveTweakValues } from "@lib/pouchdb/LiveSyncDBFunctions.ts";
+import { readJoinedDeviceName } from "@lib/replication/joinedDeviceName.ts";
 import {
     LiveSyncAbstractReplicator,
     type LiveSyncReplicatorEnv,
@@ -1554,6 +1555,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     device_name: this.env.services.vault.getVaultName(),
                     progress: progress,
                     platform: this.env.services.API.getPlatform(),
+                    display_name: await readJoinedDeviceName(this.env.services.config),
                 } satisfies DeviceInfo;
 
                 let tweakAssessment: TweakAssessment | undefined;

@@ -1,8 +1,11 @@
 import { DEVICE_ID_PREFERRED, type EntryMilestoneInfo } from "@lib/common/types.ts";
+import { normaliseJoinedDeviceName } from "./joinedDeviceName.ts";
 
 export interface JoinedDevice {
     readonly id: string;
     readonly accepted: boolean;
+    /** Name chosen for this list. Vault and Customisation Sync names are never substituted. */
+    readonly name?: string;
     readonly platform?: string;
     readonly pluginVersion?: string;
     readonly appVersion?: string;
@@ -41,6 +44,7 @@ export function projectJoinedDevices(milestone: EntryMilestoneInfo | undefined):
         .sort()
         .map((id): JoinedDevice => {
             const nodeData = nodeInfo && hasOwn(nodeInfo, id) ? asRecord(nodeInfo[id]) : undefined;
+            const name = normaliseJoinedDeviceName(nodeData?.display_name);
             const platform = readString(nodeData, "platform");
             const pluginVersion = readString(nodeData, "plugin_version");
             const appVersion = readString(nodeData, "app_version");
@@ -49,6 +53,7 @@ export function projectJoinedDevices(milestone: EntryMilestoneInfo | undefined):
             return {
                 id,
                 accepted: accepted.has(id),
+                ...(name === "" ? {} : { name }),
                 ...(platform === undefined ? {} : { platform }),
                 ...(pluginVersion === undefined ? {} : { pluginVersion }),
                 ...(appVersion === undefined ? {} : { appVersion }),

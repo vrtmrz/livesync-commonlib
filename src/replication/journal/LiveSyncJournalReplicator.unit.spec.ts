@@ -543,6 +543,19 @@ describe("LiveSyncJournalReplicator compatibility milestone", () => {
         expect(uploadJson).toHaveBeenCalledOnce();
     });
 
+    it("registers the device name saved in device-local configuration", async () => {
+        const { replicator, uploadJson } = createReplicator({ status: "not-found" });
+        Object.assign(replicator.env.services, { config: { getValue: vi.fn(async () => " Laptop ") } });
+
+        await expect(replicator.ensureBucketIsCompatible("device-node", compatibilityVersionRange)).resolves.toBe("OK");
+
+        const milestone = (uploadJson.mock.calls as unknown[][])[0][1] as EntryMilestoneInfo;
+        expect(milestone.node_info["device-node"]).toMatchObject({
+            device_name: "device-name",
+            display_name: "Laptop",
+        });
+    });
+
     async function createKeyedJournalWithClearedTweaks(pathNormalizationVersion: 0 | 1) {
         const keyed = {
             ...DEFAULT_SETTINGS,

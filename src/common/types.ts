@@ -177,6 +177,7 @@ import type {
     UXStat,
 } from "./models/fileaccess.type.ts";
 import {
+    SETTING_KEY_JOINED_DEVICE_NAME,
     SETTING_KEY_P2P_DEVICE_NAME,
     configURIBase,
     configURIBaseQR,
@@ -496,6 +497,7 @@ export type { SyncParameters };
 export { DEFAULT_SYNC_PARAMETERS };
 
 export {
+    SETTING_KEY_JOINED_DEVICE_NAME,
     SETTING_KEY_P2P_DEVICE_NAME,
     configURIBase,
     configURIBaseQR,

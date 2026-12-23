@@ -42,7 +42,7 @@ import {
 } from "@lib/replication/UnencryptedContentRejectedError";
 import { isRemediationModeActive, parseHeaderValues } from "@lib/common/utils";
 import { sizeToHumanReadable } from "octagonal-wheels/number";
-import { REMOTE_RESOURCE_KINDS } from "@lib/replication";
+import { keepJoinedDeviceName, REMOTE_RESOURCE_KINDS } from "@lib/replication";
 import type { ReplicatorInstance } from "@lib/replication/ReplicatorInstance.ts";
 import type { InitialFetchFastForward, InitialFetchFastForwardResource } from "@lib/replication";
 
@@ -878,7 +878,9 @@ Are you sure you wish to proceed?`;
 
     async resetLocalDatabase() {
         const suffix = this.API.getAppID() || "";
-        await this.setting.applyPartial({ additionalSuffixOfDatabaseName: suffix });
+        await keepJoinedDeviceName(this.setting.config, () =>
+            this.setting.applyPartial({ additionalSuffixOfDatabaseName: suffix })
+        );
         const reset = await this.database.resetDatabaseForCurrentSettings((pouch) =>
             this.onLocalDatabaseRecreated(pouch)
         );
