@@ -938,6 +938,42 @@ function stubContinuousRemoteCompatibility(negotiationModule = negotiation, comp
     };
 }
 
+/** Hold the first matching replication connection at a deterministic boundary, then call through. */
+function gateReplicationConnection(
+    replicator: LiveSyncCouchDBReplicator,
+    shouldGate: (keepAlive: boolean) => boolean
+) {
+    const started = promiseWithResolvers<void>();
+    const release = promiseWithResolvers<void>();
+    const original = operations(replicator).openReplicationConnection;
+    let gated = false;
+    vi.spyOn(operations(replicator), "openReplicationConnection").mockImplementation(async (...args) => {
+        if (!gated && shouldGate(args[1])) {
+            gated = true;
+            started.resolve();
+            await release.promise;
+        }
+        return await Reflect.apply(original, replicator, args);
+    });
+    return { started: started.promise, release: () => release.resolve() };
+}
+
+/** Continuous-capable replicator whose sync transfers consume the precreated handles in order. */
+function createContinuousFiniteFixture(syncHandles: Array<ReturnType<typeof replicationHandle>>) {
+    const catchUpHandle = replicationHandle();
+    const localDatabase = {
+        get: vi.fn().mockRejectedValue({ status: 404, name: "not_found" }),
+        info: vi.fn().mockResolvedValue({ update_seq: 7 }),
+        replicate: { from: vi.fn(() => catchUpHandle) },
+        sync: vi.fn(() => syncHandles.shift() ?? replicationHandle()),
+    };
+    const remoteDatabase = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+    const { replicator } = createContinuousTestReplicator(localDatabase);
+    connectContinuousTestReplicator(replicator, remoteDatabase);
+    const restoreCompatibility = stubContinuousRemoteCompatibility();
+    return { catchUpHandle, localDatabase, remoteDatabase, replicator, restoreCompatibility };
+}
+
 describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
     it("settles joined starts at live handle handoff before the transfer ends", async () => {
         const catchUpHandle = replicationHandle();
@@ -1620,6 +1656,126 @@ describe("LiveSyncCouchDBReplicator continuous catch-up", () => {
         await expect(replicator.openContinuousReplication({} as RemoteDBSettings, false, false)).resolves.toBe(true);
 
         expect(remoteDatabase.close).toHaveBeenCalledOnce();
+    });
+
+    it("blocks a finite sync requested after catch-up while live connectivity is deferred (#1401)", async () => {
+        const liveHandle = replicationHandle();
+        const finiteHandle = replicationHandle();
+        const fixture = createContinuousFiniteFixture([liveHandle, finiteHandle]);
+        const { catchUpHandle, localDatabase, remoteDatabase, replicator } = fixture;
+        // Hold live connectivity: catch-up has finished, but no live controller exists yet.
+        const liveConnectivity = gateReplicationConnection(replicator, (keepAlive) => keepAlive);
+        const setting = continuousSettings();
+        const onStartSettled = vi.fn();
+        const continuousTask = replicator.openContinuousReplication(setting, false, false, onStartSettled);
+        let continuousSettled = false;
+        void continuousTask.then(
+            () => {
+                continuousSettled = true;
+            },
+            () => {
+                continuousSettled = true;
+            }
+        );
+        type FiniteAttempt = ReturnType<LiveSyncCouchDBReplicator["openOneShotReplicationWithOutcome"]>;
+        let blocked: FiniteAttempt | undefined;
+        let blockedSettled = false;
+        let finiteAfterStop: FiniteAttempt | undefined;
+
+        try {
+            await vi.waitFor(() => expect(catchUpHandle.listenerCount("complete")).toBeGreaterThan(0));
+            catchUpHandle.settle("complete");
+            await liveConnectivity.started;
+            expect(replicator.controller).toBeUndefined();
+
+            blocked = replicator.openOneShotReplicationWithOutcome(setting, false);
+            void blocked.then(() => {
+                blockedSettled = true;
+            });
+            // Settle blocked here, before live connectivity is released, or fail on the
+            // second transfer actually starting.
+            await vi.waitFor(() => expect(blockedSettled || localDatabase.sync.mock.calls.length > 0).toBe(true));
+            expect(localDatabase.sync).not.toHaveBeenCalled();
+            await expect(blocked).resolves.toEqual({ status: "blocked", reason: "replication-in-progress" });
+            expect(localDatabase.replicate.from).toHaveBeenCalledOnce();
+
+            liveConnectivity.release();
+            await vi.waitFor(() => expect(onStartSettled).toHaveBeenCalledExactlyOnceWith({ status: "started" }));
+            expect(localDatabase.sync).toHaveBeenCalledOnce();
+            expect(replicator.controller).toBeDefined();
+            expect(liveHandle.cancel).not.toHaveBeenCalled();
+            expect(continuousSettled).toBe(false);
+
+            await expect(Promise.all([continuousTask, replicator.terminateSync()])).resolves.toEqual([
+                false,
+                undefined,
+            ]);
+
+            // Positive control: an ordinary finite sync works again after continuous replication stops.
+            finiteAfterStop = replicator.openOneShotReplicationWithOutcome(setting, false);
+            await vi.waitFor(() => expect(localDatabase.sync).toHaveBeenCalledTimes(2));
+            finiteHandle.settle("complete");
+            await expect(finiteAfterStop).resolves.toEqual({ status: "completed" });
+        } finally {
+            liveConnectivity.release();
+            void replicator.terminateSync();
+            catchUpHandle.settle("complete");
+            liveHandle.settle("complete");
+            finiteHandle.settle("complete");
+            await Promise.allSettled([
+                continuousTask,
+                ...(blocked ? [blocked] : []),
+                ...(finiteAfterStop ? [finiteAfterStop] : []),
+            ]);
+            fixture.restoreCompatibility();
+            await remoteDatabase.destroy();
+        }
+    });
+
+    it("keeps an admitted finite sync when continuous catch-up joins it afterwards (#1401 reverse order)", async () => {
+        const syncHandle = replicationHandle();
+        const fixture = createContinuousFiniteFixture([syncHandle]);
+        const { catchUpHandle, localDatabase, remoteDatabase, replicator } = fixture;
+        // Hold finite connectivity after the shared slot has been acquired.
+        const finiteConnectivity = gateReplicationConnection(replicator, (keepAlive) => !keepAlive);
+        const setting = continuousSettings();
+        type FiniteAttempt = ReturnType<LiveSyncCouchDBReplicator["openOneShotReplicationWithOutcome"]>;
+        let pending: FiniteAttempt | undefined;
+        let continuousTask: Promise<boolean> | undefined;
+
+        try {
+            // The finite caller acquires the shared one-shot slot first (synchronously).
+            pending = replicator.openOneShotReplicationWithOutcome(setting, false);
+            await finiteConnectivity.started;
+            expect(localDatabase.sync).not.toHaveBeenCalled();
+
+            // Through the real shared lock the continuous catch-up joins this attempt
+            // instead of owning a slot; the admitted finite owner must not be
+            // preempted or suppressed by that later reservation.
+            continuousTask = replicator.openContinuousReplication(setting, false, false, vi.fn());
+            await Promise.resolve();
+
+            finiteConnectivity.release();
+            await vi.waitFor(() => expect(localDatabase.sync).toHaveBeenCalledOnce());
+            expect(localDatabase.replicate.from).not.toHaveBeenCalled();
+
+            syncHandle.settle("complete");
+            await expect(pending).resolves.toEqual({ status: "completed" });
+
+            // Only settlement of the joining continuous start is required here.
+            await Promise.allSettled([continuousTask]);
+        } finally {
+            finiteConnectivity.release();
+            void replicator.terminateSync();
+            catchUpHandle.settle("complete");
+            syncHandle.settle("complete");
+            await Promise.allSettled([
+                ...(pending ? [pending] : []),
+                ...(continuousTask ? [continuousTask] : []),
+            ]);
+            fixture.restoreCompatibility();
+            await remoteDatabase.destroy();
+        }
     });
 });
 

@@ -1117,6 +1117,10 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         if (cancellationRequested()) {
             return COUCHDB_REPLICATION_FAILED;
         }
+        // An ordinary bidirectional one-shot must not overlap continuous replication.
+        if (syncMode === "sync" && this.continuousTask) {
+            return ONE_SHOT_REPLICATION_ALREADY_RUNNING;
+        }
         let ownsSharedAttempt = false;
         let next: OneShotReplicationStep;
         try {
