@@ -5,6 +5,7 @@ import { chmod, cp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/prom
 import { basename, dirname, relative, resolve, sep } from "node:path";
 
 import { build } from "esbuild";
+import { assertIos15Compatible } from "./ios-compatibility.mjs";
 import { extractImportSpecifiers } from "./package-boundary.mjs";
 
 const root = resolve(new URL("..", import.meta.url).pathname);
@@ -57,6 +58,8 @@ async function bundleInlineWorker() {
         write: false,
     });
     const workerCode = workerResult.outputFiles[0].text;
+    // The host bundler sees only a string once this script is embedded.
+    assertIos15Compatible(workerCode, "bg.worker.ts (inline Worker)", "script");
     const inlineWorkerPlugin = {
         name: "commonlib-inline-worker",
         setup(buildContext) {

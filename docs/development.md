@@ -251,6 +251,20 @@ npm run test:package
 
 `test:package` builds the compiled package, packs it, installs the tarball into a clean consumer fixture, exercises Node imports, type-checks public entry points, and creates representative browser bundles. It also verifies that browser and context entry points do not pull in Node-only code, Svelte, or the complete language catalogue unintentionally.
 
+The package check needs access to an npm registry with audit support. It audits
+the ordinary consumer lockfile and checks the affected copies with `npm explain uuid`.
+Only [GHSA-w5hq-g745-h8pq](https://github.com/advisories/GHSA-w5hq-g745-h8pq)
+at moderate severity through the two PouchDB 9.0.0 dependencies documented in
+the README is allowed. A separate lockfile with the README overrides must have
+no findings. When the ordinary audit is clean, review the exception and the
+README together. Registry errors fail verification.
+
+The iOS 15 syntax check covers the six representative browser bundles and the
+Worker script before it is embedded as a string. It checks class static blocks,
+regular expression lookbehind, and the `v` flag in literals and direct
+`RegExp` calls with literal arguments. Hosts still need to check their final
+bundles, dynamically constructed patterns, and runtime API availability.
+
 The browser Worker bundle uses one RPC pool for chunking, encryption, and decryption. The Self-hosted LiveSync plug-in initialises it with the event hub for its own lifecycle. The package check exercises the existing compatibility entry and verifies that it and Commonlib's internal alias resolve to the same implementation for each runtime. Both runtimes return a synchronous factory for each Worker splitter. Node consumers can still `await` the factory and should use `await` when migrating a call that chained `.then()` on the former direct V1 or V2 result.
 
 Browser splitters send ordered arrays of whole chunks over a dedicated `MessagePort` transferred by RPC. The consumer returns byte credit when it advances past each array. A chunk larger than the initial grant travels alone once all earlier batches have been refunded. The public split iterator still yields individual chunks.
