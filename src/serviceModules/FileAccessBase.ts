@@ -1,6 +1,6 @@
 import { isPlainText } from "@lib/string_and_binary/path.ts";
 import type { FilePath, UXDataWriteOptions, UXFileInfoStub, UXFolderInfo } from "@lib/common/types.ts";
-import { createBinaryBlob, isDocContentSame } from "@lib/common/utils.ts";
+import { createBlob, isDocContentSame } from "@lib/common/utils.ts";
 import type { IStorageAccessManager } from "@lib/interfaces/StorageAccess.ts";
 import type { IAPIService, IPathService, ISettingService, IVaultService } from "@lib/services/base/IService.ts";
 import { createInstanceLogFunction } from "@lib/services/lib/logUtils.ts";
@@ -206,34 +206,48 @@ export class FileAccessBase<TAdapter extends IFileSystemAdapter<any, any, any, a
         return await this._readOp(path, async (path) => await this.adapter.vault.readBinary(file));
     }
 
+    /**
+     * Read text for storage or comparison inside the caller's file operation.
+     * Hosts must preserve the leading BOM and return text or a text/plain Blob.
+     * Use the adapter directly to avoid acquiring the same file lock again.
+     */
+    protected readTextContent(file: ExtractFile<TAdapter>): Promise<string | Blob> {
+        return this.adapter.vault.read(file);
+    }
+
+    /** Read bytes or an application/octet-stream Blob inside the caller's file operation. */
+    protected readBinaryContent(file: ExtractFile<TAdapter>): Promise<ArrayBuffer | Blob> {
+        return this.adapter.vault.readBinary(file);
+    }
+
+    /** Read the file once and retain its text or binary representation for ingestion. */
+    vaultReadBlob(file: ExtractFile<TAdapter>): Promise<Blob> {
+        return this._readOp(file, async (path) => {
+            const content = isPlainText(path) ? await this.readTextContent(file) : await this.readBinaryContent(file);
+            return createBlob(content);
+        });
+    }
+
     async vaultModify(
         file: ExtractFile<TAdapter>,
         data: string | ArrayBuffer | Uint8Array<ArrayBuffer>,
         options?: UXDataWriteOptions
     ) {
-        if (typeof data === "string") {
-            return await this._writeOp(file, async (path) => {
-                const oldData = await this.adapter.vault.read(file);
-                if (data === oldData) {
-                    const stat = await this.adapter.statFromNative(file);
-                    if (options && options.mtime) this.path.markChangesAreSame(path, stat.mtime, options.mtime);
-                    return true;
-                }
+        return await this._writeOp(file, async (path) => {
+            const oldData =
+                typeof data === "string" ? await this.readTextContent(file) : await this.readBinaryContent(file);
+            if (await isDocContentSame(oldData, data)) {
+                const stat = await this.adapter.statFromNative(file);
+                if (options && options.mtime) this.path.markChangesAreSame(path, stat.mtime, options.mtime);
+                return true;
+            }
+            if (typeof data === "string") {
                 await this.adapter.vault.modify(file, data, options);
-                return true;
-            });
-        } else {
-            return await this._writeOp(file, async (path) => {
-                const oldData = await this.adapter.vault.readBinary(file);
-                if (await isDocContentSame(createBinaryBlob(oldData), createBinaryBlob(data))) {
-                    const stat = await this.adapter.statFromNative(file);
-                    if (options && options.mtime) this.path.markChangesAreSame(path, stat.mtime, options.mtime);
-                    return true;
-                }
+            } else {
                 await this.adapter.vault.modifyBinary(file, toArrayBuffer(data), options);
-                return true;
-            });
-        }
+            }
+            return true;
+        });
     }
 
     async vaultCreate(

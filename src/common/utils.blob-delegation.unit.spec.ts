@@ -21,6 +21,21 @@ async function loadDelegation() {
 }
 
 describe("Blob comparison composition", () => {
+    it("short-circuits equal strings but keeps byte equality for different strings", async () => {
+        const { isDocContentSame, isBlobContentEqual } = await loadDelegation();
+        expect(await isDocContentSame("同じ", "同じ")).toBe(true);
+        expect(isBlobContentEqual).not.toHaveBeenCalled();
+        expect(await isDocContentSame("\ud800", "\ufffd")).toBe(true);
+        expect(await isDocContentSame("\ufeffa", "a")).toBe(false);
+    });
+
+    it("compares only the visible bytes of a typed array", async () => {
+        const { isDocContentSame } = await loadDelegation();
+        const view = new Uint8Array([0, 65, 0]).subarray(1, 2);
+        expect(await isDocContentSame(view, "A")).toBe(true);
+        expect(await isDocContentSame(view, view.buffer)).toBe(false);
+    });
+
     it("delegates the fallback with the original Blobs and a working legacy equality predicate", async () => {
         const { isDocContentSame, isBlobContentEqual } = await loadDelegation();
         const bytes = new Uint8Array(10_001).fill(128);
@@ -52,7 +67,7 @@ describe("Blob comparison composition", () => {
         vi.stubGlobal("indexedDB", indexedDB);
         const { isDocContentSame, isBlobContentEqual } = await loadDelegation();
 
-        expect(await isDocContentSame("same", "same")).toBe(true);
+        expect(await isDocContentSame(new Blob(["same"]), "same")).toBe(true);
         expect(cmp).toHaveBeenCalledTimes(1);
         expect(cmp.mock.contexts[0]).toBe(indexedDB);
         expect(isBlobContentEqual).not.toHaveBeenCalled();

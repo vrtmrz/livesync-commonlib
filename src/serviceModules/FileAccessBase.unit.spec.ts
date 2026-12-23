@@ -763,6 +763,53 @@ describe("FileAccessBase", () => {
             expect(content instanceof ArrayBuffer).toBe(true);
         });
 
+        it("uses the host text representation once per operation without re-entering the read lock", async () => {
+            const file: MockFile = {
+                path: "bom.csv",
+                name: "bom.csv",
+                stat: { ctime: 0, mtime: 100, size: 4, type: "file" },
+                content: "a",
+            };
+            const body = new Blob(["\ufeffa"], { type: "text/plain" });
+            const read = vi.fn().mockResolvedValue(body);
+            class Host extends FileAccessBase<MockFileSystemAdapter> {
+                protected override readTextContent(file: MockFile): Promise<Blob> {
+                    return read(file);
+                }
+            }
+            const host = new Host(adapter, dependencies);
+            const modify = vi.spyOn(adapter.vault, "modify");
+            expect(await host.vaultReadBlob(file)).toBe(body);
+            await host.vaultModify(file, "\ufeffa", { mtime: 200 });
+            expect(modify).not.toHaveBeenCalled();
+            expect(dependencies.pathService.markChangesAreSame).toHaveBeenCalledWith(file.path, 100, 200);
+            await host.vaultModify(file, "a");
+            expect(modify).toHaveBeenCalledExactlyOnceWith(file, "a", undefined);
+            expect(read).toHaveBeenCalledTimes(3);
+            expect(dependencies.storageAccessManager.processReadFile).toHaveBeenCalledTimes(1);
+            expect(dependencies.storageAccessManager.processWriteFile).toHaveBeenCalledTimes(2);
+        });
+
+        it("keeps binary Blobs intact for ingestion and comparison", async () => {
+            const file: MockFile = {
+                path: "a.bin",
+                name: "a.bin",
+                stat: { ctime: 0, mtime: 100, size: 1, type: "file" },
+                content: "a",
+            };
+            const body = new Blob(["a"], { type: "application/octet-stream" });
+            class Host extends FileAccessBase<MockFileSystemAdapter> {
+                protected override readBinaryContent(): Promise<Blob> {
+                    return Promise.resolve(body);
+                }
+            }
+            const host = new Host(adapter, dependencies);
+            const modify = vi.spyOn(adapter.vault, "modifyBinary");
+            expect(await host.vaultReadBlob(file)).toBe(body);
+            await host.vaultModify(file, new Uint8Array([0, 97, 0]).subarray(1, 2));
+            expect(modify).not.toHaveBeenCalled();
+        });
+
         it("should modify text file through vault", async () => {
             const file: MockFile = {
                 path: "modify.md",

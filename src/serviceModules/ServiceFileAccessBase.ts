@@ -18,7 +18,7 @@ import type { IStorageAccessManager, StorageAccess } from "@lib/interfaces/Stora
 import type { AppLifecycleService } from "@lib/services/base/AppLifecycleService";
 import type { FileProcessingService } from "@lib/services/base/FileProcessingService";
 import { StorageEventManager } from "@lib/interfaces/StorageEventManager.ts";
-import { createBlob, fireAndForget, type CustomRegExp } from "@lib/common/utils";
+import { fireAndForget, type CustomRegExp } from "@lib/common/utils";
 import type { VaultService } from "@lib/services/base/VaultService";
 import type { SettingService } from "@lib/services/base/SettingService";
 import type { FileAccessBase, ExtractFile, ExtractFolder } from "@lib/serviceModules/FileAccessBase";
@@ -265,11 +265,11 @@ export class ServiceFileAccessBase<TAdapter extends IFileSystemAdapter<any, any,
             this._log(`Could not read file (Possibly does not exist or a folder): ${stub.path}`, LOG_LEVEL_VERBOSE);
             return false;
         }
-        const data = await this.vaultAccess.vaultReadAuto(file);
+        const body = await this.vaultAccess.vaultReadBlob(file);
         return {
             ...stub,
             ...this.vaultAccess.nativeFileToUXFileInfoStub(file),
-            body: createBlob(data),
+            body,
         };
     }
     async getStub(path: string): Promise<UXFileInfoStub | UXFolderInfo | null> {

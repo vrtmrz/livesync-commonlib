@@ -147,7 +147,9 @@ async function isArrayBufferContentEqual(left: ArrayBuffer, right: ArrayBuffer):
  * @param docB - The second content value in any supported representation.
  * @returns Whether the normalised inputs contain equal bytes, ignoring MIME types.
  * @remarks
- * Inputs are normalised with {@link createBlob}. Different sizes return false
+ * Equal strings return immediately. All other inputs are normalised with
+ * {@link createBlob}, including distinct strings with identical UTF-8 bytes.
+ * Different sizes return false
  * without reading content. IndexedDB comparison availability is selected at
  * module import; that path resolves the current method and receiver before
  * reading both complete Blobs sequentially, including empty inputs.
@@ -157,9 +159,10 @@ async function isArrayBufferContentEqual(left: ArrayBuffer, right: ArrayBuffer):
  * without reads. Read and comparison failures propagate unchanged.
  */
 export async function isDocContentSame(
-    docA: string | string[] | Blob | ArrayBuffer,
-    docB: string | string[] | Blob | ArrayBuffer
+    docA: string | string[] | Blob | ArrayBuffer | Uint8Array<ArrayBuffer>,
+    docB: string | string[] | Blob | ArrayBuffer | Uint8Array<ArrayBuffer>
 ) {
+    if (typeof docA === "string" && docA === docB) return true;
     const blob1 = createBlob(docA);
     const blob2 = createBlob(docB);
     if (isIndexDBCmpExist) {
