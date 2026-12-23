@@ -1,6 +1,6 @@
 import { reportP2PDiagnostic } from "@lib/p2p/p2pDiagnostics";
 import { parsePeerPatterns } from "./peerPatterns";
-import { type Room, selfId, joinRoom } from "@trystero-p2p/nostr";
+import { type Room, joinRoom } from "@trystero-p2p/nostr";
 import { LOG_LEVEL_INFO, LOG_LEVEL_NOTICE, type P2PSyncSetting } from "@lib/common/types";
 import { LOG_LEVEL_VERBOSE, Logger } from "@lib/common/logger";
 import {
@@ -104,6 +104,14 @@ export class TrysteroReplicatorP2PServer {
     private _platformUnloadCleanup: (() => void) | undefined;
     private _sessionPeerHandlers: P2PSessionPeerHandlers | undefined;
     private _hostLifetimeEnded = false;
+    private _roomErrorUnsubscribe: (() => void) | undefined = undefined;
+    /** Release hook for a room whose identity is still resolving; close() awaits it. */
+    private _pendingRoomRelease: (() => Promise<void>) | undefined = undefined;
+    private _advertisementUnsubscribe: (() => void) | undefined = undefined;
+    /** Bumped by close/start so a superseded start cannot bind a stale room. */
+    private _lifecycleGeneration = 0;
+    /** True only after services and the beforeAdvertisement callback are registered. */
+    private _roomReady = false;
     private readonly createRoom: typeof joinRoom;
     private readonly peerAdmission: ReturnType<typeof createPeerAdmission> = createPeerAdmission({
         isEnabled: () => this.isEnabled,
@@ -148,6 +156,8 @@ export class TrysteroReplicatorP2PServer {
 
     async ensureLeaved() {
         if (this._room) {
+            this._roomErrorUnsubscribe?.();
+            this._roomErrorUnsubscribe = undefined;
             try {
                 await this._room?.leave();
             } catch (ex) {
@@ -161,20 +171,87 @@ export class TrysteroReplicatorP2PServer {
             this._env.events.emitEvent(EVENT_P2P_DISCONNECTED);
         }
     }
+    /**
+     * Release a not-yet-published room owned by an in-flight start. Real
+     * Trystero reserves (appId, roomId) until leave settles, so close() must
+     * await this instead of waiting for getSelf() to settle. The release runs
+     * at most once per pending room.
+     */
+    private async releasePendingRoom(): Promise<void> {
+        const release = this._pendingRoomRelease;
+        if (!release) return;
+        // The hook stays installed until the memoised release settles, so
+        // concurrent callers share the same in-flight leave.
+        await release();
+    }
+
     async setRoom(room: Room) {
+        this._roomErrorUnsubscribe?.();
+        this._roomErrorUnsubscribe = undefined;
         await this._room?.leave();
         this._room = room;
+    }
+
+    private _transportReleasePromise: Promise<void> | undefined = undefined;
+
+    /**
+     * Share one in-flight transport release across overlapping operations so
+     * a slow pending leave is awaited by every waiter instead of being
+     * bypassed (the pending hook is already cleared), and each room is left
+     * at most once through this path.
+     */
+    private releaseTransportResources(): Promise<void> {
+        if (!this._transportReleasePromise) {
+            const release = this.doReleaseTransportResources().finally(() => {
+                if (this._transportReleasePromise === release) {
+                    this._transportReleasePromise = undefined;
+                }
+            });
+            this._transportReleasePromise = release;
+        }
+        return this._transportReleasePromise;
+    }
+
+    /** Release every transport binding except lifecycle cancellation itself. */
+    private async doReleaseTransportResources(): Promise<void> {
+        await this.releasePendingRoom();
+        this._advertisementUnsubscribe?.();
+        this._advertisementUnsubscribe = undefined;
+        this._sendAdvertisement = undefined;
+        this._roomReady = false;
+        this.assignedFunctions.clear();
+        this.clients.forEach((client) => client.close());
+        this.clients.clear();
+        this._rpcRoom?.close();
+        this._rpcRoom = undefined;
+        // Trystero owns the underlying WebRTC peer and may share it across rooms.
+        // Leaving the room detaches this room's RPC and advertisement bindings safely.
+        await this.ensureLeaved();
+        this._activeRoomId = "";
+        this._knownAdvertisements.clear();
+        this._peerConnectionEventCleanup();
+    }
+
+    private logTransportReleaseFailure(error: unknown): void {
+        Logger(`Some error has been occurred while shutting down the server`, LOG_LEVEL_INFO);
+        this.logTransportError(error);
+    }
+
+    /** Release the previous transport for a new start without cancelling that start. */
+    private async releaseForRestart(): Promise<void> {
+        try {
+            await this.releaseTransportResources();
+            await this.dispatchConnectionStatus();
+        } catch (ex) {
+            this.logTransportReleaseFailure(ex);
+        }
     }
 
     async shutdown() {
         try {
             await this.close();
-            await this.ensureLeaved();
-            this._rpcRoom?.close();
-            this._rpcRoom = undefined;
         } catch (ex) {
-            Logger(`Some error has been occurred while shutting down the server`, LOG_LEVEL_INFO);
-            this.logTransportError(ex);
+            this.logTransportReleaseFailure(ex);
         }
     }
 
@@ -208,7 +285,7 @@ export class TrysteroReplicatorP2PServer {
         });
     }
 
-    constructor(env: ReplicatorHostEnv, _serverPeerId = selfId, options: P2PServerOptions = {}) {
+    constructor(env: ReplicatorHostEnv, _serverPeerId = "", options: P2PServerOptions = {}) {
         this._env = env;
         this._serverPeerId = _serverPeerId;
         this.createRoom = options.createRoom ?? joinRoom;
@@ -287,7 +364,9 @@ export class TrysteroReplicatorP2PServer {
         };
         if (this._sendAdvertisement) {
             Logger(`peerId: ${this.serverPeerId} Sending Advertisement to ${peerId ?? "All"}`, LOG_LEVEL_VERBOSE);
-            void this._sendAdvertisement(data, peerId);
+            // Trystero 0.27 rejects targeted sends to disconnected peers; a
+            // peer which left after joining must not surface as an unhandled rejection.
+            void this._sendAdvertisement(data, peerId).catch((error: unknown) => this.logTransportError(error));
         }
     }
 
@@ -393,6 +472,9 @@ export class TrysteroReplicatorP2PServer {
             return;
         }
         Logger(`Peer joined: ${peerId}`, LOG_LEVEL_VERBOSE);
+        // Replayed peers arrive while services are still registering; their
+        // advertisement is the broadcast sent when the room becomes ready.
+        if (!this._roomReady) return;
         this.sendAdvertisement(peerId);
     }
     private _onPeerLeave(peerId: string) {
@@ -411,18 +493,26 @@ export class TrysteroReplicatorP2PServer {
         Logger(`Initializing...`, LOG_LEVEL_VERBOSE);
         const room = this.room;
         if (!room) throw new Error("This server has been already disconnected");
+        // Install this room's advertisement sender before creating the RPC
+        // room: replayed peer joins during its construction must never send
+        // through the previous room's sender.
+        this._roomReady = false;
+        const advertisementAction = room.makeAction<Advertisement>("ad");
+        this._advertisementUnsubscribe?.();
+        this._sendAdvertisement = (data, peerId) =>
+            advertisementAction.send(data, peerId ? { target: peerId } : undefined);
+        this._advertisementUnsubscribe = advertisementAction.onMessage((data, { peerId }) => {
+            void this.onAdvertisement(data, peerId);
+        });
         const rpcAction = room.makeAction<RpcWireMessage>("rpc2");
         const transport: TransportAdapter = {
             send: (message, peerId) => {
                 return rpcAction.send(message, { target: peerId });
             },
             onMessage: (handler) => {
-                rpcAction.onMessage = (data, { peerId }) => {
+                return rpcAction.onMessage((data, { peerId }) => {
                     handler(data, peerId);
-                };
-                return () => {
-                    rpcAction.onMessage = null;
-                };
+                });
             },
             onPeerJoin: (handler) => {
                 return subscribeTrysteroPeerEvents(room, {
@@ -453,14 +543,6 @@ export class TrysteroReplicatorP2PServer {
                 Logger(`RPC Protocol warning${peerId ? ` from ${peerId}` : ""}: ${message}`, LOG_LEVEL_VERBOSE);
             },
         });
-        const advertisementAction = room.makeAction<Advertisement>("ad");
-
-        this._sendAdvertisement = (data, peerId) =>
-            advertisementAction.send(data, peerId ? { target: peerId } : undefined);
-        advertisementAction.onMessage = (data, { peerId }) => {
-            void this.onAdvertisement(data, peerId);
-        };
-
         this._env.events.emitEvent(EVENT_P2P_CONNECTED);
         void this.dispatchConnectionStatus();
     }
@@ -478,40 +560,130 @@ export class TrysteroReplicatorP2PServer {
         // Allow a caller to replace an ordinary binding with a specialised
         // handler before peers are told that this room is ready.
         beforeAdvertisement?.();
+        this._roomReady = true;
         await Promise.resolve(this.sendAdvertisement());
     }
 
+    /** Subscribe attempt-scoped diagnostic collectors; the returned cleanup only removes this attempt's subscriptions. */
+    private subscribeAttemptDiagnostics(): () => void {
+        this._peerConnectionEventCleanup();
+        const statusCleanup = subscribeConnectionStatus((status) => {
+            // Subscribe for statics
+            this._diagStats = status;
+            void this.dispatchConnectionStatus();
+        });
+        this._peerStatusEventCleanup = statusCleanup;
+        const failureCleanup = subscribeFailureDiagnosis((status) => {
+            Logger(`[P2P] Connection failure detected: ${status.userMessage}`, LOG_LEVEL_NOTICE);
+        });
+        this._peerFailureAnalysisCleanup = failureCleanup;
+        return () => {
+            if (this._peerStatusEventCleanup === statusCleanup) {
+                statusCleanup();
+                this._peerStatusEventCleanup = undefined;
+            }
+            if (this._peerFailureAnalysisCleanup === failureCleanup) {
+                failureCleanup();
+                this._peerFailureAnalysisCleanup = undefined;
+            }
+        };
+    }
+
+    /**
+     * Acquire one room synchronously: create it, register error reporting
+     * before any await, and install the scoped pending-release hook. The
+     * caller awaits getSelf() itself so ownership can be checked and handed
+     * off inline, with no await after the check and no ownership gap.
+     */
+    private acquireRoomForStart(
+        options: ReturnType<typeof generateJoinRoomOptions>,
+        roomId: string
+    ): { room: Room; unsubscribeRoomError: () => void; releasePendingRoomNow: () => Promise<void> } {
+        const room = this.createRoom(options, roomId);
+        const unsubscribeRoomError = room.onError((error) => {
+            if (!this._hostLifetimeEnded)
+                reportP2PDiagnostic(this._env.reportDiagnostic, {
+                    category: "relay",
+                    code: "room-join-error",
+                    reason: "transport-error",
+                });
+            Logger("Some peer Failed to join Trystero room");
+            this.logTransportError(error);
+        });
+        const releaseRoomErrorSubscription = (): void => {
+            unsubscribeRoomError();
+            if (this._roomErrorUnsubscribe === unsubscribeRoomError) {
+                this._roomErrorUnsubscribe = undefined;
+            }
+        };
+        let pendingReleasePromise: Promise<void> | undefined;
+        const releasePendingRoomNow = (): Promise<void> => {
+            pendingReleasePromise ??= (async (): Promise<void> => {
+                releaseRoomErrorSubscription();
+                try {
+                    await room.leave().catch((): void => undefined);
+                } finally {
+                    if (this._pendingRoomRelease === releasePendingRoomNow) {
+                        this._pendingRoomRelease = undefined;
+                    }
+                }
+            })();
+            return pendingReleasePromise;
+        };
+        this._pendingRoomRelease = releasePendingRoomNow;
+        return { room, unsubscribeRoomError, releasePendingRoomNow };
+    }
+
     async start(bindings: BindableObject[] = [], beforeAdvertisement?: () => void) {
-        await this.shutdown();
+        // Establish this operation's generation before the first await so a
+        // close() issued immediately after start() cancels it. Releasing the
+        // previous transport below must not bump the generation (that would
+        // cancel this very start); only the latest operation may publish.
+        const generation = ++this._lifecycleGeneration;
+        await this.releaseForRestart();
+        if (generation !== this._lifecycleGeneration || this._hostLifetimeEnded) {
+            return;
+        }
         if (!this.settings.P2P_Enabled) {
             Logger(this._env.translate("P2P.NotEnabled"), LOG_LEVEL_NOTICE);
             return;
         }
         const options = generateJoinRoomOptions(this.settings);
         const roomId = this.settings.P2P_roomID;
-        this._peerConnectionEventCleanup();
-        this._peerStatusEventCleanup = subscribeConnectionStatus((status) => {
-            // Subscribe for statics
-            this._diagStats = status;
-            void this.dispatchConnectionStatus();
-        });
-        this._peerFailureAnalysisCleanup = subscribeFailureDiagnosis((status) => {
-            Logger(`[P2P] Connection failure detected: ${status.userMessage}`, LOG_LEVEL_NOTICE);
-        });
-        const room = this.createRoom(options, roomId, {
-            handshakeTimeoutMs: 30000,
-            onJoinError: (error) => {
-                if (!this._hostLifetimeEnded)
-                    reportP2PDiagnostic(this._env.reportDiagnostic, {
-                        category: "relay",
-                        code: "room-join-error",
-                        reason: "transport-error",
-                    });
-                Logger("Some peer Failed to join Trystero room");
-                this.logTransportError(error);
-            },
-        });
-        await this.setRoom(room);
+        const cleanupAttemptDiagSubscriptions = this.subscribeAttemptDiagnostics();
+        let acquired;
+        try {
+            acquired = this.acquireRoomForStart(options, roomId);
+        } catch (error) {
+            cleanupAttemptDiagSubscriptions();
+            throw error;
+        }
+        // Trystero 0.27 generates this peer's identity lazily; the peerId is
+        // only known once getSelf() resolves. Peers may join during this
+        // await, so subscriptions registered at handoff replay existing
+        // peers. The room is not published as serving until the check below.
+        let peerId: string;
+        try {
+            peerId = (await acquired.room.getSelf()).peerId;
+        } catch (error) {
+            await acquired.releasePendingRoomNow();
+            cleanupAttemptDiagSubscriptions();
+            throw error;
+        }
+        if (generation !== this._lifecycleGeneration || this._hostLifetimeEnded) {
+            await acquired.releasePendingRoomNow();
+            cleanupAttemptDiagSubscriptions();
+            return;
+        }
+        // Synchronous handoff with no await after the generation check: the
+        // pending hook stays installed until ownership is published here, so
+        // a close issued in any earlier gap still releases this room.
+        this._room = acquired.room;
+        if (this._pendingRoomRelease === acquired.releasePendingRoomNow) {
+            this._pendingRoomRelease = undefined;
+        }
+        this._roomErrorUnsubscribe = acquired.unsubscribeRoomError;
+        this._serverPeerId = peerId;
         this._activeRoomId = roomId;
         this.onAfterJoinRoom();
         void this.dispatchConnectionStatus();
@@ -602,17 +774,10 @@ export class TrysteroReplicatorP2PServer {
         }
     }
     async close() {
-        this.assignedFunctions.clear();
-        this.clients.forEach((client) => client.close());
-        this.clients.clear();
-        this._rpcRoom?.close();
-        this._rpcRoom = undefined;
-        // Trystero owns the underlying WebRTC peer and may share it across rooms.
-        // Leaving the room detaches this room's RPC and advertisement bindings safely.
-        await this.ensureLeaved();
-        this._activeRoomId = "";
-        this._knownAdvertisements.clear();
-        this._peerConnectionEventCleanup();
+        this._lifecycleGeneration += 1;
+        // A room still resolving its identity is not published yet; release
+        // it now so its (appId, roomId) reservation frees before close returns.
+        await this.releaseTransportResources();
         await this.dispatchConnectionStatus();
     }
 

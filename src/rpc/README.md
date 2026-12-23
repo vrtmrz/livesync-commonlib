@@ -402,8 +402,8 @@ roomB.close();
 
 ### Trystero (WebRTC / Nostr)
 
-The unreleased transport update uses Trystero 0.26.0. Its action wire format
-is incompatible with Trystero 0.25.x: update every communicating peer,
+The unreleased transport update uses Trystero 0.27.0. Its protocol is
+incompatible with Trystero 0.26.x and earlier: update every communicating peer,
 including Obsidian, CLI, and WebPeer clients, before resuming P2P transfer.
 This dependency update retains the existing RPC payload presets and does not
 add application-specific `onReceive` admission rules.
@@ -431,7 +431,7 @@ import {
 import { RpcRoom } from "./rpc";
 
 // From a P2PConnectionInfo object:
-const handle = joinTrysteroRoom({
+const handle = await joinTrysteroRoom({
     P2P_Enabled: true,
     P2P_roomID: "my-room",
     P2P_passphrase: "shared-secret",
@@ -443,7 +443,7 @@ const handle = joinTrysteroRoom({
     P2P_turnUsername: "",
     P2P_turnCredential: "",
 });
-// handle.peerId  — this peer's Trystero selfId
+// handle.peerId  — this peer's Trystero `peerId`, resolved via `room.getSelf()`
 // handle.transport — TransportAdapter ready for RpcRoom
 // handle.leave() — leaves the Trystero room
 
@@ -465,7 +465,7 @@ From a `sls+p2p://` connection string (Self-hosted LiveSync URL scheme):
 ```ts
 import { joinTrysteroRoomFromUrl } from "./rpc/transports/TrysteroTransport";
 
-const handle = joinTrysteroRoomFromUrl(
+const handle = await joinTrysteroRoomFromUrl(
     "sls+p2p://my-room?relays=wss%3A%2F%2Frelay.example.com&appId=my-app",
 );
 ```
@@ -481,7 +481,7 @@ calls.
 import { serveTrysteroDB } from "./rpc/transports/TrysteroTransport";
 
 const db = new PouchDB("server-db");
-const server = serveTrysteroDB(settings, db);
+const server = await serveTrysteroDB(settings, db);
 
 console.log("server peer ID:", server.peerId);
 // Share server.peerId with the client out-of-band
@@ -501,7 +501,7 @@ import replication from "pouchdb-replication";
 PouchDB.plugin(replication);
 
 // serverPeerId was obtained from the server out-of-band.
-const client = connectTrysteroDBClient(settings, serverPeerId, "server-db");
+const client = await connectTrysteroDBClient(settings, serverPeerId, "server-db");
 
 const localDb = new PouchDB("local-db");
 
@@ -519,10 +519,13 @@ await replicateShim(
 await client.close();
 ```
 
-> **Note on peer discovery**: Trystero assigns `selfId` automatically; neither
-> side knows the other's ID before joining. You must share the server's `peerId`
-> out-of-band (e.g. via the LiveSync advertisement mechanism, a separate relay
-> message, or static configuration).
+> **Note on peer discovery**: Trystero assigns each peer its own `peerId`
+> automatically when joining, and the helpers above resolve it via
+> `room.getSelf()`; neither side knows the other's ID before joining. You must
+> share the server's `peerId` out-of-band (e.g. via the LiveSync advertisement
+> mechanism, a separate relay message, or static configuration). The join
+> helpers pass `identity: 'none'`, so Trystero stores no persistent identity
+> for this peer.
 
 ### PouchDB replication over an in-process transport
 

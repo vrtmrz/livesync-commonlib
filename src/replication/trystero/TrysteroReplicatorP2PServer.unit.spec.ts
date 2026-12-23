@@ -205,11 +205,22 @@ describe("P2PHost peer decisions and RPC admission", () => {
         const onPeerLeft = vi.fn();
         const peerLeftEvent = vi.fn();
         const advertisement = { peerId: "peer-a", name: "Device A", platform: "test" };
+        const leaveHandlers = new Set<(context: { peerId: string; userId: string }) => unknown>();
         const room = {
-            makeAction: vi.fn(() => ({ send: vi.fn(async () => undefined), onMessage: null })),
+            makeAction: vi.fn(() => ({
+                send: vi.fn(async () => undefined),
+                onMessage: () => () => undefined,
+                onReceiveProgress: () => () => undefined,
+                onReceive: () => () => undefined,
+            })),
             leave: vi.fn(async () => undefined),
-            onPeerJoin: null as ((peerId: string) => void) | null,
-            onPeerLeave: null as ((peerId: string) => void) | null,
+            onPeerJoin: () => () => undefined,
+            onPeerLeave: (handler: (context: { peerId: string; userId: string }) => unknown) => {
+                leaveHandlers.add(handler);
+                return () => {
+                    leaveHandlers.delete(handler);
+                };
+            },
         } as unknown as Room;
         events.onEvent(EVENT_DEVICE_LEAVED, peerLeftEvent);
         host.setSessionPeerHandlers({ onAdvertisement: vi.fn(), onPeerLeft });
@@ -221,7 +232,9 @@ describe("P2PHost peer decisions and RPC admission", () => {
             transport: { onPeerLeave: (handler: (peerId: string) => void) => () => void };
         };
         const unsubscribe = options.transport.onPeerLeave(vi.fn());
-        room.onPeerLeave?.(advertisement.peerId);
+        for (const handler of [...leaveHandlers]) {
+            handler({ peerId: advertisement.peerId, userId: advertisement.peerId });
+        }
         await Promise.resolve();
 
         expect(host.knownAdvertisements).toEqual([]);
@@ -484,7 +497,13 @@ describe("P2PHost transport configuration and ownership", () => {
         } as any);
         (host as any)._room = {
             getPeers: () => ({
-                "peer-a": { close: closePeerConnection },
+                "peer-a": {
+                    userId: "peer-a-user",
+                    connection: { close: closePeerConnection },
+                    direct: true,
+                    hops: 1,
+                    roles: [],
+                },
             }),
             leave,
         };
@@ -509,10 +528,12 @@ describe("P2PHost transport configuration and ownership", () => {
         (host as any)._room = {
             makeAction: vi.fn(() => ({
                 send: vi.fn(async () => undefined),
-                onMessage: null,
+                onMessage: () => () => undefined,
+                onReceiveProgress: () => () => undefined,
+                onReceive: () => () => undefined,
             })),
-            onPeerJoin: null,
-            onPeerLeave: null,
+            onPeerJoin: () => () => undefined,
+            onPeerLeave: () => () => undefined,
         };
 
         host.onAfterJoinRoom();

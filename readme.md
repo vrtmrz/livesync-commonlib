@@ -35,7 +35,7 @@ Commonlib is pre-1.0. The compatibility policy described here begins with 0.2.0 
 
 Treat every `compat/*` subpath as a migration-only interface. A source-directory import, Git submodule, or consumer-defined TypeScript alias is not a supported package boundary.
 
-The package is ESM-only and declares Node 20 or later. Browser entry points are built with browser conditions, but the host remains responsible for checking the availability of browser capabilities such as the File System Access API.
+The package is ESM-only and declares Node 22 or later. Browser entry points are built with browser conditions, but the host remains responsible for checking the availability of browser capabilities such as the File System Access API.
 
 Fast Fetch imports all current leaf revisions listed by CouchDB, including
 deleted conflict leaves. A host may supply the optional

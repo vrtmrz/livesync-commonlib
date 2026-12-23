@@ -43,7 +43,7 @@
     "@smithy/middleware-apply-body-checksum": "^4.3.9",
     "@smithy/types": "^4.14.3",
     "@smithy/util-retry": "^4.4.5",
-    "@trystero-p2p/nostr": "0.26.0",
+    "@trystero-p2p/nostr": "0.27.0",
     "@vrtmrz/rpc": "0.1.0",
     "@vrtmrz/value-store": "0.2.0",
     "diff-match-patch": "^1.0.5",
@@ -91,7 +91,7 @@
     "vitest": "^4.1.12"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "overrides": {
     "pouchdb-core": {

@@ -2,53 +2,41 @@ import type { Room } from "@trystero-p2p/nostr";
 
 type PeerHandler = (peerId: string) => void;
 
-type RoomEventSubscribers = {
-    join: Set<PeerHandler>;
-    leave: Set<PeerHandler>;
-};
-
-const subscribersByRoom = new WeakMap<Room, RoomEventSubscribers>();
-
-function getSubscribers(room: Room): RoomEventSubscribers {
-    const existing = subscribersByRoom.get(room);
-    if (existing) return existing;
-
-    const subscribers: RoomEventSubscribers = {
-        join: new Set(),
-        leave: new Set(),
-    };
-    subscribersByRoom.set(room, subscribers);
-    room.onPeerJoin = (peerId) => {
-        for (const handler of [...subscribers.join]) handler(peerId);
-    };
-    room.onPeerLeave = (peerId) => {
-        for (const handler of [...subscribers.leave]) handler(peerId);
-    };
-    return subscribers;
-}
-
 /**
- * Subscribe multiple consumers to Trystero's single peer-event callback slots.
+ * Subscribe one consumer to Trystero peer events.
  *
- * Trystero 0.25 exposes `onPeerJoin` and `onPeerLeave` as nullable callback
- * properties. This adapter preserves the library's multi-subscriber transport
- * contract and returns a disposer for each subscription.
+ * Trystero 0.27 supports multiple independent listeners and returns an
+ * unsubscribe function per subscription, so no room-level multiplexing is
+ * needed. Join subscriptions replay peers that connected before this call:
+ * the consumers of this adapter (RPC handshakes and advertisements) must
+ * also reach peers which joined while this room session was still starting
+ * (identity resolution is asynchronous in 0.27). Leave events have no
+ * replay equivalent.
  */
 export function subscribeTrysteroPeerEvents(
     room: Room,
     handlers: { onJoin?: PeerHandler; onLeave?: PeerHandler }
 ): () => void {
-    const subscribers = getSubscribers(room);
-    if (handlers.onJoin) subscribers.join.add(handlers.onJoin);
-    if (handlers.onLeave) subscribers.leave.add(handlers.onLeave);
-
+    const unsubscribes: Array<() => void> = [];
+    if (handlers.onJoin) {
+        const onJoin = handlers.onJoin;
+        unsubscribes.push(
+            room.onPeerJoin(({ peerId }) => {
+                onJoin(peerId);
+            }, { replay: true })
+        );
+    }
+    if (handlers.onLeave) {
+        const onLeave = handlers.onLeave;
+        unsubscribes.push(
+            room.onPeerLeave(({ peerId }) => {
+                onLeave(peerId);
+            })
+        );
+    }
     return () => {
-        if (handlers.onJoin) subscribers.join.delete(handlers.onJoin);
-        if (handlers.onLeave) subscribers.leave.delete(handlers.onLeave);
-        if (subscribers.join.size === 0 && subscribers.leave.size === 0) {
-            room.onPeerJoin = null;
-            room.onPeerLeave = null;
-            subscribersByRoom.delete(room);
+        for (const unsubscribe of unsubscribes) {
+            unsubscribe();
         }
     };
 }
