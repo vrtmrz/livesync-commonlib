@@ -148,7 +148,7 @@ async function createFixture(caseSensitive = false) {
             database: { localDatabase },
             vault: { isTargetFile: async () => true, isFileSizeTooLarge: () => false },
             storageAccess,
-            conflict: { queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
+            conflict: { reportConflictStatus: vi.fn(), queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
             fileReflectionProvenance: {
                 get: async (key: FilePathWithPrefix) => provenance.get(key),
                 set: async (key: FilePathWithPrefix, value: FileReflectionProvenanceRecord) => {

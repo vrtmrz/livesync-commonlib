@@ -1,3 +1,4 @@
+import type { DispatchReplicationState, OutgoingStatus } from "./outgoingStatus.ts";
 import type { LocalDatabaseIdentityComparison } from "@lib/pouchdb/localDatabaseIdentity";
 import type { ValueStore, ValueDeleter } from "@vrtmrz/value-store";
 import type { FetchHttpHandler } from "@smithy/fetch-http-handler";
@@ -333,6 +334,8 @@ export interface IFileProcessingService {
     batched: ReactiveSource<number>;
     processing: ReactiveSource<number>;
     totalQueued: ReactiveSource<number>;
+    /** Distinct paths awaiting file processing, including both sides of a rename. */
+    pendingFiles: ReactiveSource<number>;
     totalStorageFileEventCount: number;
     onStorageFileEvent(): void;
 }
@@ -410,6 +413,8 @@ export interface IReplicatorService {
      */
     hasActiveReplicator(): boolean;
     readonly replicationStatics: ReplicationStaticsSource;
+    readonly outgoingStatus: ReactiveSource<OutgoingStatus>;
+    readonly dispatchState: DispatchReplicationState;
     /** Number of finite remote operations currently in progress. */
     boundedRemoteActivityCount: ReactiveSource<number>;
     /** Number of finite replication operations which can still deliver database documents. */
@@ -552,6 +557,13 @@ export interface IRemoteService {
     get hadLastPostFailedBySize(): boolean;
 }
 export interface IConflictService {
+    readonly unresolvedConflictCount: ReactiveSource<number | undefined>;
+    reportConflictStatus(path: FilePathWithPrefix, conflicted: boolean): void;
+    scanConflictStatus(
+        paths: AsyncIterable<FilePathWithPrefix>,
+        signal: AbortSignal
+    ): Promise<ReadonlySet<FilePathWithPrefix> | undefined>;
+    resetConflictStatus(): void;
     getOptionalConflictCheckMethod(path: FilePathWithPrefix): Promise<boolean | undefined | "newer">;
     resolveByUserInteraction: (
         filename: FilePathWithPrefix,

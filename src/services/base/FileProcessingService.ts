@@ -36,6 +36,8 @@ export class FileProcessingService<T extends ServiceContext = ServiceContext>
     readonly commitPendingFileEvents = handlers<IFileProcessingService>().bailFirstFailure("commitPendingFileEvents");
     batched = reactiveSource(0);
     totalQueued = reactiveSource(0);
+    /** Distinct paths awaiting file processing, including both sides of a rename. */
+    pendingFiles = reactiveSource(0);
     processing = reactiveSource(0);
     totalStorageFileEventCount: number = 0;
     onStorageFileEvent() {

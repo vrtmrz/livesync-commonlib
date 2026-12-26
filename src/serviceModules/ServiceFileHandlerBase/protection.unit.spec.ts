@@ -42,6 +42,7 @@ describe("incoming storage protection", () => {
         const error = new ContentReadError({ documentId: entry._id, revision: "1-history", resources: ["local-database"], cause: new Error("unreadable history") });
         db.fetchEntry.mockRejectedValue(error);
         await expect(preserveUnsyncedStorageAsConflict(ctx, path, makeFileStub(path), entry)).resolves.toEqual({ preserved: true });
+        expect(ctx.conflict.reportConflictStatus).toHaveBeenCalledExactlyOnceWith(path, true);
         expect(db.storeIndependentRevision).toHaveBeenCalledOnce();
         expect(storage.writeFileAuto).not.toHaveBeenCalled();
     });
@@ -132,6 +133,7 @@ describe("incoming storage protection", () => {
             recheckIncomingStorage(ctx, path, makeMetaEntry(path, "2-incoming"), "incoming bytes", false)
         ).resolves.toEqual({ preserved: true });
 
+        expect(ctx.conflict.reportConflictStatus).toHaveBeenCalledExactlyOnceWith(path, true);
         expect(db.getConflictedRevs).toHaveBeenCalledExactlyOnceWith(path);
         expect(conflict.queueCheckForIfOpen).toHaveBeenCalledExactlyOnceWith(path);
         expect(storage.writeFileAuto).not.toHaveBeenCalled();

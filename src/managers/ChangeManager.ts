@@ -1,5 +1,6 @@
 import { LOG_LEVEL_VERBOSE, Logger } from "@lib/common/logger.ts";
 import { FallbackWeakRef } from "octagonal-wheels/common/polyfill";
+import { noop } from "octagonal-wheels/promises";
 
 /**
  * Options for configuring the ChangeManager.
@@ -9,6 +10,8 @@ export interface ChangeManagerOptions {
      * The PouchDB database instance to monitor for changes.
      */
     database: PouchDB.Database<object>;
+    /** Called only when the current live feed rejects, not when a consumer throws. */
+    onFeedError?: () => void;
 }
 
 export type ChangeManagerCallback<T extends object = object> = (
@@ -25,6 +28,7 @@ export class ChangeManager<T extends object = object> {
      * The PouchDB database instance being monitored.
      */
     _database: PouchDB.Database<T>;
+    private readonly onFeedError: () => void;
 
     /**
      * Creates a new instance of the ChangeManager.
@@ -33,6 +37,7 @@ export class ChangeManager<T extends object = object> {
      */
     constructor(options: ChangeManagerOptions) {
         this._database = options.database as PouchDB.Database<T>;
+        this.onFeedError = options.onFeedError ?? noop;
         this.setupListener();
     }
 
@@ -108,9 +113,12 @@ export class ChangeManager<T extends object = object> {
         void changes.on("error", (err) => {
             Logger("ChangeManager Error watching changes");
             Logger(err, LOG_LEVEL_VERBOSE);
-            // void this.restartWatch();
         });
         this._changes = changes;
+        // Callback exceptions also emit "error" but leave the feed running.
+        void changes.catch(() => {
+            if (this._changes === changes) this.onFeedError();
+        });
     }
 
     /**

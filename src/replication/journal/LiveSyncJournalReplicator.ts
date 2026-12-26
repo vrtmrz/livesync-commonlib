@@ -648,6 +648,7 @@ export class LiveSyncJournalReplicator extends LiveSyncAbstractReplicator {
         assertSupportedPathNormalizationVersion(setting.pathNormalizationVersion);
         this.closeReplication();
         try {
+            this.env.services.replicator.dispatchState("remote-reset");
             if (!(await this.client.resetBucket())) {
                 throw new Error("Could not reset remote bucket");
             }
