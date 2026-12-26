@@ -120,7 +120,7 @@ async function createScenario(scenario: Scenario, revsLimit = 1000, onDemand = f
             triggerFileEvent: vi.fn(),
             deleteVaultItem: async () => { storage = undefined; },
         };
-        const conflict = { queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() };
+        const conflict = { reportConflictStatus: vi.fn(), queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() };
         const services = {
             API,
             path: pathService,

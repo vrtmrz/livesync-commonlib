@@ -41,6 +41,7 @@ function fixture(localDatabase: object = {}, statisticsOwner = new ReplicationSt
                 },
             },
             replicator: {
+                dispatchState: vi.fn(),
                 replicationStatics: statistics,
                 runFiniteReplicationActivity: async <T>(run: () => Promise<T>) => await run(),
             },
@@ -79,6 +80,34 @@ describe("replication statistics publication", () => {
 });
 
 describe("CouchDB checkpoint statistics", () => {
+    it.each([
+        ["sync", "push", true],
+        ["sync", "pull", false],
+        ["pushOnly", undefined, true],
+        ["pullOnly", undefined, false],
+    ] as const)("reports only outgoing denials immediately in %s (%s)", async (mode, direction, denied) => {
+        const { replicator } = fixture();
+        const { dispatchState } = replicator.env.services.replicator;
+        const sync = handler();
+        const task = replicator.processSync(sync as never, false, 0, 0, mode, false);
+        sync.emit("denied", direction ? { direction, doc: {} } : {});
+        if (denied) expect(dispatchState).toHaveBeenCalledWith("push-denied");
+        else expect(dispatchState).not.toHaveBeenCalled();
+        expect(await task).toBe("FAILED");
+    });
+
+    it("retains a push denial when the transfer stops before the inbox drains", async () => {
+        const { replicator } = fixture();
+        const { dispatchState } = replicator.env.services.replicator;
+        const sync = handler();
+        const task = replicator.processSync(sync as never, false, 0, 0, "sync", false, false);
+        sync.emit("active");
+        sync.emit("denied", { direction: "push", doc: {} });
+        await replicator.terminateSync();
+        expect(await task).toBe("CANCELLED");
+        expect(dispatchState).toHaveBeenCalledExactlyOnceWith("push-denied");
+    });
+
     it("publishes batched matching progress and an opaque position without receiving documents", async () => {
         vi.useFakeTimers();
         const { replicator, statistics } = fixture();
@@ -107,6 +136,27 @@ describe("CouchDB checkpoint statistics", () => {
 });
 
 describe("PouchDB checkpoint observation through processSync", () => {
+    it("only confirms a completed push, including an empty one", async () => {
+        const local = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const remote = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
+        const { replicator } = fixture(local);
+        const { dispatchState } = replicator.env.services.replicator;
+        try {
+            await replicator.processSync(local.replicate.from(remote), false, 0, 0, "pullOnly", false);
+            expect(dispatchState).not.toHaveBeenCalled();
+            await replicator.processSync(local.sync(remote), false, 0, 0, "sync", false);
+            expect(dispatchState).toHaveBeenCalledWith("push-confirmed", { seq: 0 });
+            const cancelled = handler();
+            const task = replicator.processSync(cancelled as never, false, 0, 0, "pushOnly", false);
+            cancelled.emit("complete", { status: "cancelled", ok: true, doc_write_failures: 0 });
+            await task;
+            expect(dispatchState).toHaveBeenCalledOnce();
+        } finally {
+            await local.destroy();
+            await remote.destroy();
+        }
+    });
+
     it("compares existing history before receiving a missing document with unchanged transfer counts", async () => {
         const local = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
         const remote = new PouchDB<EntryDoc>(crypto.randomUUID(), { adapter: "memory" });
@@ -214,6 +264,7 @@ describe("checkpoint publication lifetime", () => {
             sync: vi.fn(() => live),
         };
         const { replicator, statistics } = fixture(local);
+        const { dispatchState } = replicator.env.services.replicator;
         replicator.nodeid = "phase-fixture";
         vi.spyOn(replicator, "getReplicationPBKDF2Salt").mockResolvedValue(new Uint8Array([1]));
         Object.assign(replicator.env.services.API, {
@@ -276,6 +327,14 @@ describe("checkpoint publication lifetime", () => {
             expect(statistics.value.arrived).toBe(1);
             expect(phases).toContain("catch-up");
             expect(phases).toContain("continuous");
+            live.pull.emit("paused");
+            live.push.emit("paused", new Error("offline"));
+            expect(dispatchState).not.toHaveBeenCalled();
+            live.push.emit("paused");
+            expect(dispatchState).toHaveBeenCalledWith("push-confirmed", { seq: 3 });
+            live.push.emit("checkpoint", { checkpoint: 4 });
+            live.push.emit("paused");
+            expect(dispatchState).toHaveBeenLastCalledWith("push-confirmed", { seq: 4 });
         } finally {
             try {
                 await replicator.terminateSync();

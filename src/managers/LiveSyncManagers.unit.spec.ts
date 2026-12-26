@@ -8,9 +8,15 @@ const receivedOptions = vi.hoisted(() => ({
     entries: [] as { log?: LogFunction }[],
 }));
 
-vi.mock("@lib/managers/ChangeManager.ts", () => ({ ChangeManager: class {} }));
+vi.mock("@lib/managers/ChangeManager.ts", () => ({
+    ChangeManager: class {
+        addCallback = vi.fn();
+        teardown = vi.fn();
+    },
+}));
 vi.mock("@lib/managers/ChunkFetcher.ts", () => ({
     ChunkFetcher: class {
+        destroy = vi.fn();
         constructor(options: { log?: LogFunction }) {
             receivedOptions.fetchers.push(options);
         }
@@ -18,6 +24,7 @@ vi.mock("@lib/managers/ChunkFetcher.ts", () => ({
 }));
 vi.mock("@lib/managers/ChunkManager.ts", () => ({
     ChunkManager: class {
+        destroy = vi.fn();
         constructor(options: { log?: LogFunction }) {
             receivedOptions.chunks.push(options);
         }
@@ -37,7 +44,11 @@ vi.mock("@lib/managers/HashManager/HashManager.ts", () => ({
         initialise = vi.fn().mockResolvedValue(true);
     },
 }));
-vi.mock("@lib/ContentSplitter/ContentSplitters.ts", () => ({ ContentSplitter: class {} }));
+vi.mock("@lib/ContentSplitter/ContentSplitters.ts", () => ({
+    ContentSplitter: class {
+        initialise = vi.fn();
+    },
+}));
 
 import { LiveSyncManagers } from "./LiveSyncManagers";
 
@@ -113,6 +124,26 @@ describe("LiveSyncManagers", () => {
         await managers.teardownManagers();
         expect(managers.hashManager.clearCaches).toHaveBeenCalledTimes(1);
         expect(entryHashManager.clearCaches).toHaveBeenCalledTimes(3);
+    });
+
+    it("keeps the change position source across manager rebuilds", async () => {
+        const managers = new LiveSyncManagers({
+            database: {} as never,
+            databaseService: {} as never,
+            settingService: {} as never,
+            pathService: {} as never,
+            replicatorService: {} as never,
+            APIService: { addLog() {} } as never,
+        });
+        const source = managers.latestChangeSeq;
+        const notify = (seq: number) =>
+            vi.mocked(managers.changeManager.addCallback).mock.calls[0][0]({ seq } as never);
+        await notify(1);
+        expect(source.value).toBe(1);
+        await managers.reinitialise();
+        expect(managers.latestChangeSeq).toBe(source);
+        await notify(2);
+        expect(source.value).toBe(2);
     });
 
     it("uses the database instance supplied by its owner", () => {

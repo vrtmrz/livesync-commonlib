@@ -877,7 +877,10 @@ describe("LiveSyncJournalReplicator remote mutation outcomes", () => {
     );
 
     it("rejects an incomplete remote reset without recreating the remote database", async () => {
-        const replicator = new LiveSyncJournalReplicator({} as never);
+        const dispatchState = vi.fn();
+        const replicator = new LiveSyncJournalReplicator({
+            services: { replicator: { dispatchState } },
+        } as never);
         const resetBucket = vi.fn().mockResolvedValue(false);
         vi.spyOn(replicator, "setupJournalSyncClient").mockReturnValue({ resetBucket } as never);
         vi.spyOn(replicator, "closeReplication").mockImplementation(() => undefined);
@@ -885,6 +888,7 @@ describe("LiveSyncJournalReplicator remote mutation outcomes", () => {
 
         await expect(replicator.tryResetRemoteDatabase(DEFAULT_SETTINGS)).rejects.toBeDefined();
 
+        expect(dispatchState).toHaveBeenCalledWith("remote-reset");
         expect(resetBucket).toHaveBeenCalledOnce();
         expect(recreate).not.toHaveBeenCalled();
     });

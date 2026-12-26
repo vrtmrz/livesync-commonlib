@@ -36,6 +36,10 @@ export const EVENT_ON_UNRESOLVED_ERROR = "on-unresolved-error";
 
 export const EVENT_REQUEST_CHECK_REMOTE_SIZE = "request-check-remote-size";
 export const EVENT_CONFLICT_CANCELLED = "conflict-cancelled";
+/** A previously untracked path has a confirmed conflict. */
+export const EVENT_CONFLICT_DETECTED = "conflict-detected";
+/** A previously conflicted path has no remaining conflicting revisions. */
+export const EVENT_CONFLICT_RESOLVED = "conflict-resolved";
 
 // export const EVENT_FILE_CHANGED = "file-changed";
 
@@ -65,5 +69,7 @@ declare global {
         [EVENT_ON_UNRESOLVED_ERROR]: undefined;
         [EVENT_REQUEST_CHECK_REMOTE_SIZE]: undefined;
         [EVENT_CONFLICT_CANCELLED]: FilePathWithPrefix;
+        [EVENT_CONFLICT_DETECTED]: FilePathWithPrefix;
+        [EVENT_CONFLICT_RESOLVED]: FilePathWithPrefix;
     }
 }

@@ -63,6 +63,7 @@ function fixture() {
     };
     const conflict = {
         queueCheckFor: vi.fn().mockResolvedValue(undefined),
+        reportConflictStatus: vi.fn(),
         queueCheckForIfOpen: vi.fn().mockResolvedValue(undefined),
     };
     const fileHandler = vi.fn();

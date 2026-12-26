@@ -111,12 +111,16 @@ export class JournalSyncCore {
     _settings: BucketSyncSetting;
     storage: IJournalStorage;
 
+    private get services() {
+        return this.env.services;
+    }
+
     get db() {
-        return this.env.services.database.localDatabase.localDatabase;
+        return this.services.database.localDatabase.localDatabase;
     }
 
     get currentSettings() {
-        return this.env.services.setting.currentSettings();
+        return this.services.setting.currentSettings();
     }
 
     hash = "";
@@ -298,8 +302,8 @@ export class JournalSyncCore {
     }
 
     updateInfo(info: Partial<ReplicationStat>) {
-        const old = this.env.services.replicator.replicationStatics.value;
-        this.env.services.replicator.replicationStatics.value = {
+        const old = this.services.replicator.replicationStatics.value;
+        this.services.replicator.replicationStatics.value = {
             sent: info.sent ?? old.sent,
             arrived: info.arrived ?? old.arrived,
             maxPullSeq: info.maxPullSeq ?? old.maxPullSeq,
@@ -764,6 +768,7 @@ export class JournalSyncCore {
     async sendLocalJournal(showMessage = false) {
         return await shareRunningResult(this.sendJournalTaskKey, async () => {
             this.requestedStop = false;
+            const dispatchState = this.services.replicator.dispatchState;
             this.updateInfo({ syncStatus: "JOURNAL_SEND" });
             const logLevel = showMessage ? LOG_LEVEL_NOTICE : LOG_LEVEL_INFO;
             const MSG_KEY = "pack_journal";
@@ -826,6 +831,7 @@ export class JournalSyncCore {
                 } else {
                     Logger(`Packing Journal: No journals to be packed!`, logLevel, MSG_KEY);
                 }
+                dispatchState("push-confirmed", { seq: lastReadSeq });
                 this.updateInfo({ syncStatus: "COMPLETED" });
                 return true;
             } catch (ex) {
@@ -895,7 +901,7 @@ export class JournalSyncCore {
 
         const chunkWrites = assessChunkWrites(saveChunks, chunkResults);
         chunkWrites.persisted.forEach((entry) =>
-            this.env.services.context.events.emitEvent(REMOTE_CHUNK_FETCHED, entry as EntryLeaf)
+            this.services.context.events.emitEvent(REMOTE_CHUNK_FETCHED, entry as EntryLeaf)
         );
         if (chunkWrites.failed) {
             throw new JournalReceiveFailure("chunk-write", key);

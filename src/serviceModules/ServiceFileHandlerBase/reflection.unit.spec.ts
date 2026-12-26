@@ -173,6 +173,7 @@ describe("database-to-storage reflection", () => {
             applyDatabaseEntryToStorage(deletionFixture.ctx, makeMetaEntry(path, "3-deleted", { deleted: true }), null)
         ).resolves.toEqual({ status: "completed" });
 
+        expect(deletionFixture.conflict.reportConflictStatus).toHaveBeenCalledWith(path, false);
         expect(deletionFixture.provenance.delete).toHaveBeenCalledExactlyOnceWith(path);
         expect(deletionFixture.storage.deleteVaultItem).not.toHaveBeenCalled();
         expect(deletionFixture.db.delete).not.toHaveBeenCalled();
@@ -192,6 +193,8 @@ describe("database-to-storage reflection", () => {
         db.fetchEntryFromMeta.mockResolvedValue(loaded(entry, "incoming bytes"));
 
         await expect(applyDatabaseEntryToStorage(ctx, entry, null, forceWrite)).resolves.toEqual({ status: writeConflicted ? "completed" : "policy" });
+
+        expect(ctx.conflict.reportConflictStatus).toHaveBeenCalledExactlyOnceWith(path, true);
 
         if (writeConflicted) {
             expect(storage.writeFileAuto).toHaveBeenCalledExactlyOnceWith(path, "incoming bytes", expect.any(Object));

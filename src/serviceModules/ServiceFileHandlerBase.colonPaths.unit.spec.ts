@@ -111,7 +111,7 @@ async function fixture(usePathObfuscation: boolean) {
         database: { localDatabase },
         vault: { isTargetFile: async () => true, isFileSizeTooLarge: () => false },
         storageAccess,
-        conflict: { queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
+        conflict: { reportConflictStatus: vi.fn(), queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
         fileProcessing: { processFileEvent: { addHandler: vi.fn() } },
         replication: { processSynchroniseResult: { addHandler: vi.fn() } },
     } as unknown as ServiceFileHandlerDependencies & ServiceDatabaseFileAccessDependencies;
