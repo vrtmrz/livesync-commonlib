@@ -1,3 +1,4 @@
+import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 import type { LocalDatabaseReadScope } from "@lib/pouchdb/LocalDatabaseReadScope.ts";
 import { LOG_LEVEL_VERBOSE, type EntryDoc } from "@lib/common/types";
 import { ContentSplitter } from "@lib/ContentSplitter/ContentSplitters.ts";
@@ -36,6 +37,12 @@ export class LiveSyncManagers {
     hashManager: HashManager;
     chunkFetcher: ChunkFetcher;
     changeManager: ChangeManager<EntryDoc>;
+    /** Undefined before any change, null if changes may have been missed. */
+    readonly latestChangeSeq = reactiveSource<number | string | null | undefined>(undefined);
+    // ChangeManager holds weak references. Keep this callback across manager rebuilds.
+    private readonly observeChange = (change: PouchDB.Core.ChangesResponseChange<EntryDoc>) => {
+        if (this.latestChangeSeq.value !== null) this.latestChangeSeq.value = change.seq;
+    };
     chunkManager: ChunkManager;
     splitter: ContentSplitter;
     entryManager: EntryManager;
@@ -87,7 +94,12 @@ export class LiveSyncManagers {
 
         const changeManager = new ChangeManager<EntryDoc>({
             database,
+            onFeedError: () => {
+                this.latestChangeSeq.value = null;
+            },
         });
+
+        changeManager.addCallback(this.observeChange);
 
         const hashManager = new HashManager({
             settingService: this.options.settingService,

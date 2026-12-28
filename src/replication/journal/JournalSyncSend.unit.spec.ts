@@ -57,6 +57,7 @@ function createCore(
             database: { localDatabase: { localDatabase: db } },
             setting: { currentSettings: () => settings },
             replicator: {
+                dispatchState: vi.fn(),
                 replicationStatics: {
                     value: {
                         sent: 0,
@@ -184,7 +185,9 @@ describe("JournalSyncCore send checkpoint recovery", () => {
         await f.db.bulkDocs(docs);
         f.failedUploadAttempts.add(2);
 
-        await expect(f.createCore().sendLocalJournal()).resolves.toBe(false);
+        const interrupted = f.createCore();
+        await expect(interrupted.sendLocalJournal()).resolves.toBe(false);
+        expect(interrupted.env.services.replicator.dispatchState).not.toHaveBeenCalled();
         expect(f.checkpoint.lastLocalSeq).toBe(200);
         expect(f.checkpoint.sentIDs.size).toBe(251);
         expect((await readUploadedDocuments(f.uploadAttempts[0])).map((doc) => doc._id)).toHaveLength(251);
@@ -193,6 +196,7 @@ describe("JournalSyncCore send checkpoint recovery", () => {
         const restart = f.createCore();
         const firstRetry = f.uploadAttempts.length;
         await expect(restart.sendLocalJournal()).resolves.toBe(true);
+        expect(restart.env.services.replicator.dispatchState).toHaveBeenCalledWith("push-confirmed", { seq: 300 });
 
         const retried = await Promise.all(f.uploadAttempts.slice(firstRetry).map(readUploadedDocuments));
         expect(retried.flat().map((doc) => doc._id)).toEqual(docs.slice(251).map((doc) => doc._id));

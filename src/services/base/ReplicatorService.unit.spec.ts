@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
+import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
+import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { ReplicatorService, type ReplicatorServiceDependencies } from "./ReplicatorService.ts";
 import { ServiceContext } from "./ServiceBase.ts";
 import type { AsyncActivityOptions, AsyncActivityRunner } from "@lib/interfaces/AsyncActivityRunner.ts";
@@ -83,6 +85,7 @@ function createService(activityRunner?: AsyncActivityRunner) {
 
 function createLifecycleService(currentSettings: () => { remoteType: string; activeConfigurationId?: string }) {
     let realiseSettings!: () => Promise<boolean>;
+    let initialiseDatabase!: (db: Pick<LiveSyncLocalDB, "latestChangeSeq">) => Promise<boolean>;
     let suspendReplication: () => Promise<boolean> = async () => true;
     let unloadReplicator: () => Promise<boolean> = async () => true;
     const onSuspending = {
@@ -111,16 +114,22 @@ function createLifecycleService(currentSettings: () => { remoteType: string; act
         },
         databaseEventService: {
             onResetDatabase: eventHook(),
-            onDatabaseInitialisation: eventHook(),
+            onDatabaseInitialisation: {
+                addHandler: vi.fn((handler: typeof initialiseDatabase) => {
+                    initialiseDatabase = handler;
+                }),
+            },
             onDatabaseInitialised: eventHook(),
             onDatabaseHasReady: eventHook(),
         },
     } as unknown as ReplicatorServiceDependencies;
+    const service = new TestReplicatorService(new ServiceContext(), dependencies);
     return {
         dependencies,
+        initialiseDatabase,
         onUnload,
         realiseSettings: () => realiseSettings(),
-        service: new TestReplicatorService(new ServiceContext(), dependencies),
+        service,
         suspendReplication: () => suspendReplication(),
         unloadReplicator: () => unloadReplicator(),
     };
@@ -158,6 +167,35 @@ function createProviderFixture(
 }
 
 describe("ReplicatorService lifecycle", () => {
+    it("keeps observing the current database if replication cannot close", async () => {
+        const { service, initialiseDatabase } = createLifecycleService(() => ({ remoteType: REMOTE_COUCHDB }));
+        const latestChangeSeq = reactiveSource<number | string | null | undefined>(undefined);
+        await expect(initialiseDatabase({ latestChangeSeq })).resolves.toBe(true);
+
+        vi.spyOn(service, "onCloseActiveReplication").mockResolvedValueOnce(false);
+        const next = reactiveSource<number | string | null | undefined>(null);
+        await expect(initialiseDatabase({ latestChangeSeq: next })).resolves.toBe(false);
+        expect(service.outgoingStatus.value).toBe("unverified");
+        latestChangeSeq.value = 1;
+        expect(service.outgoingStatus.value).toBe("pending");
+    });
+
+    it("detaches the change feed and retires pending confirmations as soon as unload starts", async () => {
+        const { service, initialiseDatabase, unloadReplicator } = createLifecycleService(() => ({
+            remoteType: REMOTE_COUCHDB,
+        }));
+        const latestChangeSeq = reactiveSource<number | string | null | undefined>(1);
+        await initialiseDatabase({ latestChangeSeq });
+        const dispatch = service.dispatchState;
+        expect(service.outgoingStatus.value).toBe("pending");
+
+        const unloading = unloadReplicator();
+        latestChangeSeq.value = 2;
+        dispatch("push-confirmed", { seq: 2 });
+        expect(service.outgoingStatus.value).toBe("unverified");
+        await expect(unloading).resolves.toBe(true);
+    });
+
     it("resets replication statistics to the initial state when replacing a replicator", async () => {
         let currentSettings = { remoteType: REMOTE_COUCHDB, activeConfigurationId: "profile-a" };
         const lifecycle = createProviderFixture(() => currentSettings);

@@ -8,7 +8,9 @@ import type { AppLifecycleService } from "./AppLifecycleService";
 import { UnresolvedErrorManager } from "./UnresolvedErrorManager";
 import { yieldMicrotask } from "octagonal-wheels/promises";
 import type { DatabaseEventService } from "./DatabaseEventService";
+import type { LiveSyncLocalDB } from "@lib/pouchdb/LiveSyncLocalDB.ts";
 import { LOG_LEVEL_NOTICE, LOG_LEVEL_VERBOSE } from "@lib/common/logger";
+import { createOutgoingStatus } from "./outgoingStatus.ts";
 import { ReplicationStaticsOwner } from "./ReplicationStaticsOwner.ts";
 import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
 import {
@@ -59,6 +61,11 @@ export abstract class ReplicatorService<T extends ServiceContext = ServiceContex
 {
     readonly boundedRemoteActivityCount = reactiveSource(0);
     readonly finiteReplicationActivityCount = reactiveSource(0);
+    private readonly outgoing = createOutgoingStatus();
+    readonly outgoingStatus = this.outgoing.state;
+    get dispatchState() {
+        return this.outgoing.dispatchState;
+    }
     #replicationStaticsOwner = new ReplicationStaticsOwner();
     get replicationStatics() {
         return this.#replicationStaticsOwner.source;
@@ -86,11 +93,11 @@ export abstract class ReplicatorService<T extends ServiceContext = ServiceContex
         this.databaseEventService = dependencies.databaseEventService;
         if (dependencies.registerLifecycleHandlers ?? true) {
             this.settingService.onRealiseSetting.addHandler(this._initialiseReplicator.bind(this));
-            this.databaseEventService.onDatabaseInitialisation.addHandler(this.onCloseActiveReplication.bind(this));
+            this.databaseEventService.onDatabaseInitialisation.addHandler(this.handleDatabaseInitialisation.bind(this));
             this.databaseEventService.onDatabaseInitialised.addHandler(this.reinitialiseReplicator.bind(this));
             this.databaseEventService.onDatabaseHasReady.addHandler(this.reinitialiseReplicator.bind(this));
             this.appLifecycleService.onSuspending.addHandler(this.suspendReplication.bind(this));
-            this.appLifecycleService.onUnload.addHandler(this.onCloseActiveReplication.bind(this));
+            this.appLifecycleService.onUnload.addHandler(this.handleUnload.bind(this));
         }
     }
 
@@ -130,6 +137,19 @@ export abstract class ReplicatorService<T extends ServiceContext = ServiceContex
             }
             this.boundedRemoteActivityCount.value--;
         }
+    }
+
+    /** Switch change feeds only after the previous replication has closed. */
+    private async handleDatabaseInitialisation(db: LiveSyncLocalDB): Promise<boolean> {
+        const closed = await this.onCloseActiveReplication();
+        if (closed) this.outgoing.observe(db.latestChangeSeq);
+        return closed;
+    }
+
+    /** Detach the change feed before waiting for active work to drain. */
+    private handleUnload(): Promise<boolean> {
+        this.outgoing.observe();
+        return this.onCloseActiveReplication();
     }
 
     /** Request a reversible transfer stop without retiring the active publication. */
@@ -184,6 +204,7 @@ export abstract class ReplicatorService<T extends ServiceContext = ServiceContex
     private async quiesceActiveReplicator(): Promise<ActiveReplicatorRetirement | undefined> {
         const retirement = this._activeReplicatorState.beginRetirement();
         if (!retirement) return undefined;
+        this.outgoing.invalidate();
 
         await this.requestPublicationTransferStop(retirement.publication, "retirement");
         await retirement.waitForDemandSettlement();

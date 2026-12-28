@@ -248,17 +248,16 @@ export async function applyDatabaseEntryToStorage(
     const mode = file == null ? "create" : "modify";
     const path = ctx.host.getPath(docEntry);
     const settings = ctx.setting.currentSettings();
-    const revs = await ctx.host.db().readConflictedRevs(path);
-    if (revs.length > 0 && !allowExistingConflicts) {
-        // Some conflicts are exist.
-        if (settings.writeDocumentsIfConflicted) {
-            // If configured to write the document even if conflicted, then it should be written.
-            // NO OP
-        } else {
-            // If not, then it should be checked. and will be processed later (i.e., after the conflict is resolved).
+    const conflictedRevs = await ctx.host.db().readConflictedRevs(path);
+    if (conflictedRevs.length > 0) {
+        ctx.conflict.reportConflictStatus(path, true);
+        if (!allowExistingConflicts && !settings.writeDocumentsIfConflicted) {
             await queueConflictCheckFor(ctx, path, true);
             return FILE_REFLECTION_POLICY;
         }
+    } else {
+        // Another device may have resolved the conflict without a local queue entry.
+        ctx.conflict.reportConflictStatus(path, false);
     }
     const existOnDB = !isDeletedEntry(docEntry);
     let existDoc = await ctx.host.storage().getStub(path);

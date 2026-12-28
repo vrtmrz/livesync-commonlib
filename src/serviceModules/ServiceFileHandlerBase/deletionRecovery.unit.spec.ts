@@ -150,7 +150,7 @@ async function createPeer() {
         },
         storageAccess: storage,
         vault,
-        conflict: { queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
+        conflict: { reportConflictStatus: vi.fn(), queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() },
         fileReflectionProvenance: provenance,
         fileProcessing: { processFileEvent: { addHandler: vi.fn() } },
         replication: { processSynchroniseResult: { addHandler: vi.fn() } },

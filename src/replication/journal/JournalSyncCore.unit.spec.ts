@@ -87,6 +87,7 @@ describe("JournalSyncCore", () => {
                     currentSettings: () => ({ ...DEFAULT_SETTINGS }),
                 },
                 replicator: {
+                    dispatchState: vi.fn(),
                     replicationStatics: new ReplicationStaticsOwner().source,
                 },
             },
@@ -332,6 +333,14 @@ describe("JournalSyncCore", () => {
     });
 
     describe("sendLocalJournal", () => {
+        it("confirms the scanned position only after a successful send, including an empty scan", async () => {
+            const { dispatchState } = env.services.replicator;
+            await expect(core.receiveRemoteJournal()).resolves.toBe(true);
+            expect(dispatchState).not.toHaveBeenCalled();
+            await expect(core.sendLocalJournal()).resolves.toBe(true);
+            expect(dispatchState).toHaveBeenCalledWith("push-confirmed", { seq: (await localDB.info()).update_seq });
+        });
+
         it("should upload chunk properly via streams", async () => {
             // Insert some documents into local DB
             await localDB.bulkDocs([

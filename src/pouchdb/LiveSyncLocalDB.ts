@@ -101,6 +101,10 @@ export class LiveSyncLocalDB {
 
     private readScope = new LocalDatabaseReadScope();
     private _managers?: LiveSyncManagers;
+    get latestChangeSeq() {
+        return this.managers.latestChangeSeq;
+    }
+
     get managers() {
         if (!this._managers) {
             throw new Error("Managers are not ready yet.");

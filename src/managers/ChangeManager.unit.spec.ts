@@ -28,6 +28,15 @@ describe("ChangeManager", () => {
         await db.destroy();
     });
 
+    it("reports a failed live feed, ignoring a retired feed's rejection", async () => {
+        changeManager.teardown();
+        const onFeedError = vi.fn();
+        vi.spyOn(db, "info").mockRejectedValueOnce(new Error("retired")).mockRejectedValueOnce(new Error("active"));
+        changeManager = new ChangeManager({ database: db, onFeedError });
+        changeManager.restartWatch();
+        await vi.waitFor(() => expect(onFeedError).toHaveBeenCalledTimes(1));
+    });
+
     it("should initialise with a database", () => {
         expect(changeManager._database).toBe(db);
         expect(changeManager._callbacks).toEqual([]);
@@ -386,6 +395,9 @@ describe("ChangeManager", () => {
     });
 
     it("should handle callback exceptions gracefully", async () => {
+        changeManager.teardown();
+        const onFeedError = vi.fn();
+        changeManager = new ChangeManager({ database: db, onFeedError });
         const errorCallback: ChangeManagerCallback = () => {
             throw new Error("Test error");
         };
@@ -399,5 +411,6 @@ describe("ChangeManager", () => {
 
         // Normal callback should still be called even if one callback throws an error
         expect(normalCallback).toHaveBeenCalledTimes(1);
+        expect(onFeedError).not.toHaveBeenCalled();
     });
 });

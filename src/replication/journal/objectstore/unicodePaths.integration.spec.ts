@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import PouchDB from "pouchdb-core";
 import MemoryAdapter from "pouchdb-adapter-memory";
 import { reactiveSource } from "octagonal-wheels/dataobject/reactive";
@@ -81,7 +81,7 @@ describe.each([false, true])("NFC Journal transport with encryption and obfuscat
                         },
                     },
                     replication: { parseSynchroniseResult: async () => true },
-                    replicator: { replicationStatics: reactiveSource({}) },
+                    replicator: { replicationStatics: reactiveSource({}), dispatchState: vi.fn() },
                     setting: { currentSettings: () => config },
                     vault: { getVaultName: () => node, vaultName: () => node },
                 },
@@ -114,6 +114,9 @@ describe.each([false, true])("NFC Journal transport with encryption and obfuscat
         };
         const sendAndReceive = async () => {
             expect(await sender.replicateAllToServer(settings)).toBe(true);
+            expect(sender.env.services.replicator.dispatchState).toHaveBeenLastCalledWith("push-confirmed", {
+                seq: (await source.info()).update_seq,
+            });
             expect(await receiver.replicateAllFromServer(settings)).toBe(true);
         };
         try {
@@ -230,6 +233,9 @@ describe.each([false, true])("NFC Journal transport with encryption and obfuscat
             }
             await sender.tryResetRemoteDatabase(settings);
             expect(await sender.replicateAllToServer(settings)).toBe(true);
+            expect(sender.env.services.replicator.dispatchState).toHaveBeenLastCalledWith("push-confirmed", {
+                seq: (await source.info()).update_seq,
+            });
             const rebuilt = new PouchDB<EntryDoc>(`nfc-rebuilt-${nonce}`, { adapter: "memory" });
             try {
                 const rebuiltReceiver = createReplicator(rebuilt, new Map(), settings, "rebuilt");

@@ -171,10 +171,22 @@ type EventParamArray<T extends {}> =
     | ["paused", unknown]
     | ["finally"];
 
+interface ReplicationEventContext {
+    signal: AbortSignal;
+    log: LogFunction;
+    /** Only a bidirectional PouchDB Sync supplies a direction. */
+    onDenied: (event: { direction?: "push" | "pull" }) => void;
+}
+
+function completedPush(
+    result: PouchDB.Replication.SyncResultComplete<EntryDoc> | PouchDB.Replication.ReplicationResultComplete<EntryDoc>
+) {
+    return result && ("status" in result ? result : result.push);
+}
+
 async function* genReplication(
     s: PouchDB.Replication.Sync<EntryDoc> | PouchDB.Replication.Replication<EntryDoc>,
-    signal: AbortSignal,
-    log: LogFunction
+    { signal, log, onDenied }: ReplicationEventContext
 ) {
     const inbox = new StreamInbox<EventParamArray<EntryDoc>>({ capacity: 10000 });
     const push = function (e: EventParamArray<EntryDoc>) {
@@ -193,7 +205,11 @@ async function* genReplication(
     //@ts-ignore
     void s.on("change", (result) => push(["change", result]));
     void s.on("active", () => push(["active"]));
-    void s.on("denied", (err) => push(["denied", err]));
+    void s.on("denied", (err) => {
+        // Cancellation can stop the consumer before it reaches the queued denial.
+        if (!signal.aborted) onDenied(err);
+        push(["denied", err]);
+    });
     void s.on("error", (err) => push(["error", err]));
     void s.on("paused", (err) => push(["paused", err]));
     // With retries enabled, PouchDB emits requestError before pausing. The
@@ -657,7 +673,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        initialPushSeq?: number | string
     ): Promise<SyncProcessingResult> {
         const outcome = await this.runSyncTransfer(
             syncHandler,
@@ -666,7 +683,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             docArrivedOnStart,
             syncMode,
             retrying,
-            reportCancelledAsDone
+            reportCancelledAsDone,
+            initialPushSeq
         );
         return outcome instanceof UnsupportedEncryptedDocumentFormatError ? outcome : outcome.action;
     }
@@ -688,7 +706,8 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
         docArrivedOnStart: number,
         syncMode: "sync" | "pullOnly" | "pushOnly",
         retrying: boolean,
-        reportCancelledAsDone = true
+        reportCancelledAsDone = true,
+        initialPushSeq?: number | string
     ): Promise<SyncTransferResult> {
         const databaseOwner = this.env.services.database?.localDatabaseDirect;
         const controller = new AbortController();
@@ -696,6 +715,12 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             this.controller.abort();
         }
         this.controller = controller;
+        const dispatchState = this.env.services.replicator.dispatchState;
+        const confirmPush = (seq = initialPushSeq) => {
+            if (syncMode !== "pullOnly" && seq !== undefined && !controller.signal.aborted) {
+                dispatchState("push-confirmed", { seq });
+            }
+        };
         const progress = observeReplicationProgress(
             syncHandler,
             syncMode,
@@ -705,9 +730,18 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                 if (this.controller !== controller) return;
                 this.couchDBProgress = snapshot;
                 this.updateInfo();
-            }
+            },
+            confirmPush
         );
-        const gen = genReplication(syncHandler, controller.signal, this.log.bind(this));
+        const gen = genReplication(syncHandler, {
+            signal: controller.signal,
+            log: this.log.bind(this),
+            onDenied: (event) => {
+                if (syncMode === "pushOnly" || (syncMode === "sync" && event?.direction === "push")) {
+                    dispatchState("push-denied");
+                }
+            },
+        });
         try {
             for await (const [type, e] of gen) {
                 // Pacing replication.
@@ -756,9 +790,14 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                             }
                         }
                         break;
-                    case "complete":
+                    case "complete": {
+                        const push = completedPush(e);
+                        if (push?.ok && push.status === "complete" && push.doc_write_failures === 0) {
+                            confirmPush(push.last_seq);
+                        }
                         this.replicationCompleted(showResult);
                         return { action: "DONE" };
+                    }
                     case "active":
                         this.replicationActivated(showResult);
                         break;
@@ -1801,11 +1840,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                     }
                     this.syncStatus = "STARTED";
                     this.maxPullSeq = Number(`${ret.info.update_seq}`.split("-")[0]);
-                    this.maxPushSeq = Number(
-                        `${(await this.readLocalDatabase(localOwner, (pouch) => pouch.info())).update_seq}`.split(
-                            "-"
-                        )[0]
-                    );
+                    const initialPushSeq = (await this.readLocalDatabase(localOwner, (pouch) => pouch.info()))
+                        .update_seq;
+                    this.maxPushSeq = Number(`${initialPushSeq}`.split("-")[0]);
                     if (this.continuousStopRequested) {
                         return COUCHDB_REPLICATION_FAILED;
                     }
@@ -1831,7 +1868,9 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
                         docSentOnStart,
                         docArrivedOnStart,
                         syncMode,
-                        retrying
+                        retrying,
+                        true,
+                        initialPushSeq
                     );
 
                     if (this.continuousStopRequested) {
@@ -1918,6 +1957,7 @@ export class LiveSyncCouchDBReplicator extends LiveSyncAbstractReplicator {
             throw new Error(con);
         }
         try {
+            this.env.services.replicator.dispatchState("remote-reset");
             await con.db.destroy();
             this.log(this.translate("liveSyncReplicator.remoteDbDestroyed"), LOG_LEVEL_NOTICE);
         } catch (ex) {

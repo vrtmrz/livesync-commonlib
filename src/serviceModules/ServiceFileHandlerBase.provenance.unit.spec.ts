@@ -101,7 +101,7 @@ async function fixture(revsLimit = 1000) {
         touched: async () => {},
         triggerFileEvent: vi.fn(),
     };
-    const conflict = { queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() };
+    const conflict = { reportConflictStatus: vi.fn(), queueCheckFor: vi.fn(), queueCheckForIfOpen: vi.fn() };
     const services = {
         API: { addLog: vi.fn() },
         path: pathService,

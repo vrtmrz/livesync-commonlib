@@ -115,11 +115,18 @@ class MockStatusAdapter implements IStorageEventStatusAdapter {
     batched = 0;
     processing = 0;
     totalQueued = 0;
+    pendingFiles = 0;
 
-    updateStatus(status: { batched: number; processing: number; totalQueued: number }): void {
+    updateStatus(status: {
+        batched: number;
+        processing: number;
+        totalQueued: number;
+        pendingFiles: number;
+    }): void {
         this.batched = status.batched;
         this.processing = status.processing;
         this.totalQueued = status.totalQueued;
+        this.pendingFiles = status.pendingFiles;
     }
 }
 
@@ -723,6 +730,62 @@ describe("StorageEventManagerBase", () => {
             );
             expect(pending.store.remove.mock.calls).toEqual([["legacy"], ["later-buffer"]]);
             expect(pending.read()).toEqual([]);
+        });
+
+        it("counts distinct replayed target paths and retains a failed path in the ordered store", async () => {
+            const firstEvent: FileEventItem = {
+                type: "CHANGED",
+                key: "first-member",
+                args: { file: adapter.converter.toFileInfo(createMockFile("ordered.md", "ordered.md", 1000)) },
+            };
+            const secondEvent: FileEventItem = {
+                type: "CHANGED",
+                key: "second-member",
+                args: { file: adapter.converter.toFileInfo(createMockFile("ordered.md", "ordered.md", 2000)) },
+            };
+            const pending = createPendingBufferStore([{ key: "buffer", events: [firstEvent, secondEvent] }]);
+            Object.assign(adapter, { pendingEventStore: pending.store });
+            manager = new TestStorageEventManager(adapter, dependencies);
+
+            const firstStarted = promiseWithResolvers<void>();
+            const releaseFirst = promiseWithResolvers<void>();
+            const secondStarted = promiseWithResolvers<void>();
+            const releaseSecond = promiseWithResolvers<void>();
+            vi.mocked(dependencies.fileProcessing.processFileEvent).mockImplementation(async (event) => {
+                if (event.key === "first-member") {
+                    firstStarted.resolve();
+                    await releaseFirst.promise;
+                    return true;
+                }
+                if (event.key === "second-member") {
+                    secondStarted.resolve();
+                    await releaseSecond.promise;
+                    return false;
+                }
+                return true;
+            });
+
+            const replay = manager.restoreState();
+            try {
+                await firstStarted.promise;
+                expect(adapter.status.totalQueued).toBe(2);
+                expect(adapter.status.pendingFiles).toBe(1);
+
+                releaseFirst.resolve();
+                await secondStarted.promise;
+                // The first member's acknowledgement already decremented the queued count.
+                expect(adapter.status.totalQueued).toBe(1);
+                expect(adapter.status.pendingFiles).toBe(1);
+            } finally {
+                releaseFirst.resolve();
+                releaseSecond.resolve();
+            }
+            await replay;
+
+            // The succeeded member is acknowledged; the failed member stays retained for the same path.
+            expect(adapter.status.totalQueued).toBe(1);
+            expect(adapter.status.pendingFiles).toBe(1);
+            expect(pending.read()).toEqual([{ key: "buffer", events: [firstEvent, secondEvent] }]);
         });
 
         it("replays a whole failed buffer on the next manager and removes it only after every member succeeds", async () => {
@@ -2426,6 +2489,39 @@ describe("StorageEventManagerBase", () => {
                 release(true);
                 await vi.waitFor(() => expect(adapter.status.processing).toBe(0));
             }
+        });
+
+        it("counts distinct pending target paths separately from queued operations", async () => {
+            const write = promiseWithResolvers<boolean>();
+            vi.mocked(dependencies.fileProcessing.processFileEvent).mockReturnValue(write.promise);
+            try {
+                manager.enqueue(event("shared.md", "first"));
+                manager.enqueue(event("shared.md", "second"));
+                await vi.waitFor(() => expect(adapter.status.totalQueued).toBe(2));
+                expect(adapter.status.pendingFiles).toBe(1);
+
+                manager.enqueue(event("other.md"));
+                await vi.waitFor(() => expect(adapter.status.totalQueued).toBe(3));
+                expect(adapter.status.pendingFiles).toBe(2);
+
+                manager.enqueue({
+                    type: "RENAME",
+                    key: "rename",
+                    skipBatchWait: true,
+                    args: {
+                        file: adapter.converter.toFileInfo(createMockFile("renamed.md", "renamed.md")),
+                        oldPath: "previous.md" as FilePath,
+                    },
+                });
+                await vi.waitFor(() => expect(adapter.status.totalQueued).toBe(4));
+                // A rename owns both paths.
+                expect(adapter.status.pendingFiles).toBe(4);
+            } finally {
+                write.resolve(true);
+                await manager.waitForIdle();
+            }
+            expect(adapter.status.totalQueued).toBe(0);
+            expect(adapter.status.pendingFiles).toBe(0);
         });
 
         it("waits for an in-progress write even when no batch timer remains", async () => {

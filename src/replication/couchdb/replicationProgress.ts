@@ -33,7 +33,8 @@ export function observeReplicationProgress(
     mode: "sync" | "pullOnly" | "pushOnly",
     phase: Exclude<CouchDBReplicationPhase, "idle">,
     signal: AbortSignal,
-    publish: (progress: CouchDBReplicationProgress) => void
+    publish: (progress: CouchDBReplicationProgress) => void,
+    onPushIdle?: (position?: string | number) => void
 ): { dispose(): void } {
     const progress: Partial<Record<Direction, MutableProgress>> = {};
     const detach: (() => void)[] = [];
@@ -100,7 +101,14 @@ export function observeReplicationProgress(
         };
         // Transfer and pause are boundaries; publish pending values without waiting for the timer.
         listen(emitter, "change", stopChecking);
-        listen(emitter, "paused", stopChecking);
+        listen(emitter, "paused", (error) => {
+            stopChecking();
+            // The outer Sync drops retry errors. Only a clean directional
+            // pause covers the initial live scan, even for an empty feed.
+            if (direction === "push" && phase === "continuous" && !error && !disposed && !signal.aborted) {
+                onPushIdle?.(value.lastSeq);
+            }
+        });
     };
     const dispose = () => {
         if (disposed) return;

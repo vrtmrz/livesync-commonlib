@@ -1805,6 +1805,7 @@ function createOneShotReplicator(remoteDatabase: { close: () => Promise<void> })
             API: { addLog: Logger },
             context: createServiceContext(),
             database: { localDatabase: localDatabaseOwner(localDatabase) },
+            replicator: {},
         },
     } as unknown as LiveSyncCouchDBReplicator["env"];
     replicator.docArrived = 0;

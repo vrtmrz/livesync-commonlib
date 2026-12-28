@@ -256,6 +256,7 @@ export function createFileHandlerFixture(options: FileHandlerFixtureOptions = {}
     };
     const conflict = {
         queueCheckFor: vi.fn(async (_path: FilePathWithPrefix) => {}),
+        reportConflictStatus: vi.fn(),
         queueCheckForIfOpen: vi.fn(async (_path: FilePathWithPrefix) => {}),
     };
     const provenance = {

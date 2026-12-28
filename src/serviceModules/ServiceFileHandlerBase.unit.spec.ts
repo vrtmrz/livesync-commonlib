@@ -109,6 +109,7 @@ function createHandler(
     };
     const conflict = {
         queueCheckFor: vi.fn().mockResolvedValue(undefined),
+        reportConflictStatus: vi.fn(),
         queueCheckForIfOpen: vi.fn().mockResolvedValue(undefined),
     };
     const pathService = {
@@ -525,6 +526,7 @@ function createRestoredEventHandler(
     };
     const conflict = {
         queueCheckFor: vi.fn().mockResolvedValue(undefined),
+        reportConflictStatus: vi.fn(),
         queueCheckForIfOpen: vi.fn().mockResolvedValue(undefined),
     };
     const dependencies = {
@@ -663,6 +665,7 @@ function createConflictedOperationHandler() {
     };
     const conflict = {
         queueCheckFor: vi.fn().mockResolvedValue(undefined),
+        reportConflictStatus: vi.fn(),
         queueCheckForIfOpen: vi.fn().mockResolvedValue(undefined),
     };
     const pathService = {

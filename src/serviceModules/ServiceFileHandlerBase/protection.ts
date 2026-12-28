@@ -144,6 +144,7 @@ async function preserveStorageSnapshot(
         return { preserved: false };
     }
     ctx.host.log(`Preserved unsynchronised local changes as a conflict for ${path}`, LOG_LEVEL_NOTICE);
+    ctx.conflict.reportConflictStatus(path, true);
     await queueConflictCheckFor(ctx, path);
     return { preserved: true };
 }
@@ -196,6 +197,7 @@ export async function recheckIncomingStorage(
         !ctx.setting.currentSettings().writeDocumentsIfConflicted &&
         (await ctx.host.db().readConflictedRevs(path)).length > 0
     ) {
+        ctx.conflict.reportConflictStatus(path, true);
         await queueConflictCheckFor(ctx, path, true);
         return { preserved: true };
     }

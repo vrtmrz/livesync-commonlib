@@ -362,6 +362,7 @@ export abstract class StorageEventManagerBase<
     protected updateStatus(): void {
         this.adapter.status.updateStatus({
             batched: this._waitingMap.size,
+            pendingFiles: this.eventState.latestByPath.size,
             processing: this.processingCount,
             totalQueued:
                 this.eventState.ordered?.pendingOperations ??
