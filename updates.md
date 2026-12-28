@@ -1,5 +1,20 @@
 # Updates
 
+## 0.13.0
+
+28th December, 2026
+
+### Compatibility
+
+- Hosts and test doubles that implement the service interfaces directly must add `outgoingStatus` and `dispatchState` to `IReplicatorService`, `pendingFiles` to `IFileProcessingService`, and `unresolvedConflictCount`, `reportConflictStatus()`, `scanConflictStatus()`, and `resetConflictStatus()` to `IConflictService`. The standard services already provide these members.
+- Include `pendingFiles` when calling `IStorageEventStatusAdapter.updateStatus()`. Adapters that only read the existing fields can continue to do so.
+
+### Improved
+
+- Hosts can now show whether CouchDB or Journal Sync has checked the latest observed local changes for upload. Edits made after the last check remain pending. A rejected push or a failed local changes feed leaves the status unknown. Confirmation does not tell us whether another device has applied the changes.
+- Hosts can show how many files have known unresolved conflicts and receive notifications when a conflict appears or clears. Each path counts once, even when several revisions conflict.
+- Hosts can show how many distinct file paths await processing. A rename counts both the old and new paths. `totalQueued` still counts operations.
+
 ## 0.12.0
 
 23rd December, 2026
